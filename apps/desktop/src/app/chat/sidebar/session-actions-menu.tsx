@@ -1,3 +1,4 @@
+import { LOCAL_CONNECTION_ID } from '@hermes/shared'
 import { useStore } from '@nanostores/react'
 import type * as React from 'react'
 import { useEffect, useRef, useState } from 'react'
@@ -30,6 +31,7 @@ import { useI18n } from '@/i18n'
 import { triggerHaptic } from '@/lib/haptics'
 import { ArchiveOff } from '@/lib/icons'
 import { isSubmitEnter } from '@/lib/ime'
+import { browserLaunchProfileOrDefault, isBrowserHostedDesktop } from '@/lib/platform'
 import { PROFILE_SWATCHES } from '@/lib/profile-color'
 import { exportSession } from '@/lib/session-export'
 import { useStoreSelector, useStoresSelector } from '@/lib/use-session-slice'
@@ -70,6 +72,7 @@ import {
   $sessions,
   $unreadFinishedSessionIds,
   applySessionTitle,
+  getSessionOwnerHints,
   markSessionRead,
   ownerLookupSessionRows,
   sessionMatchesStoredId,
@@ -85,6 +88,8 @@ import { usePortalShell } from '@/store/shell-variant'
 import { canOpenSessionInTerminal, canOpenSessionWindow, openSessionInTerminal } from '@/store/windows'
 
 import type { SessionTitleResponse } from '../../types'
+
+import { SessionTerminalHandoffDialog } from './session-terminal-handoff-dialog'
 
 // Rename a session, preferring the gateway's session.title RPC over REST.
 //
@@ -524,6 +529,56 @@ function openInNewTabMenuItem({
   }
 }
 
+function terminalHandoffContext(sessionId: string, profile: string | undefined, connectionMode?: string) {
+  const browserHosted = isBrowserHostedDesktop()
+  const session = $sessions.get().find(candidate => sessionMatchesStoredId(candidate, sessionId))
+
+  const owners = [session?.connection_id, ...getSessionOwnerHints(sessionId).map(owner => owner.connectionId)]
+    .map(owner => owner?.trim())
+    .filter((owner): owner is string => Boolean(owner))
+
+  const onServingHost = owners.length ? owners.every(owner => owner === LOCAL_CONNECTION_ID) : connectionMode !== 'remote'
+
+  return {
+    available: browserHosted && onServingHost,
+    profile: profile?.trim() || session?.profile?.trim() || (browserHosted ? browserLaunchProfileOrDefault() : '')
+  }
+}
+
+function terminalHandoffMenuItems(
+  available: boolean,
+  sessionId: string,
+  profile: string,
+  label: string,
+  onSelect: () => void
+): ActionItemSpec[] {
+  if (!available) {
+    return []
+  }
+
+  return [{ disabled: !sessionId || !profile, icon: 'terminal', label, onSelect }]
+}
+
+function renderTerminalHandoffDialog({
+  available,
+  open,
+  onOpenChange,
+  profile,
+  sessionId
+}: {
+  available: boolean
+  open: boolean
+  onOpenChange: (open: boolean) => void
+  profile: string
+  sessionId: string
+}): React.ReactNode {
+  if (!available) {
+    return null
+  }
+
+  return <SessionTerminalHandoffDialog onOpenChange={onOpenChange} open={open} profile={profile} sessionId={sessionId} />
+}
+
 function useSessionActions({
   sessionId,
   title,
@@ -552,6 +607,7 @@ function useSessionActions({
 
   const actionScope = sessionActionScope(ownerRoute, profile, ambientOnly, scope.profile)
   const [renameOpen, setRenameOpen] = useState(false)
+  const [terminalHandoffOpen, setTerminalHandoffOpen] = useState(false)
   // The rename item opens a Dialog. When a menu closes, Radix restores focus to
   // its trigger — for a sidebar row that trigger is the row's own <button>, so
   // focus lands there instead of the dialog's input: Space then activates the
@@ -560,7 +616,9 @@ function useSessionActions({
   // action leaves the restore alone (it's the correct behavior for them). Mirrors
   // the project menu's appearance-popover guard.
   const suppressCloseFocusRef = useRef(false)
-  const isRemote = useStore($connection)?.mode === 'remote'
+  const connection = useStore($connection)
+  const isRemote = connection?.mode === 'remote'
+  const terminalHandoff = terminalHandoffContext(sessionId, profile, connection?.mode)
   // The row's finished-unread dot is cleared by opening the session (main or
   // tile) — this menu item is the explicit escape hatch for the rest. Read as
   // this row's own flag, so a click elsewhere re-renders no row's menus.
@@ -635,7 +693,14 @@ function useSessionActions({
             }
           })
         ]
-      : [])
+      : []),
+    ...terminalHandoffMenuItems(terminalHandoff.available, sessionId, terminalHandoff.profile, r.useTerminalHandoff, () => {
+      triggerHaptic('selection')
+      // Keep Radix from restoring focus to the session-row trigger
+      // while the resume dialog is taking focus.
+      suppressCloseFocusRef.current = true
+      setTerminalHandoffOpen(true)
+    })
   ]
 
   // IDENTITY — name/mark/reference the session. Rename is omitted (not
@@ -930,7 +995,15 @@ function useSessionActions({
     }
   }
 
-  return { onCloseAutoFocus, renameDialog, renderItems }
+  const terminalHandoffDialog = renderTerminalHandoffDialog({
+    available: terminalHandoff.available,
+    open: terminalHandoffOpen,
+    onOpenChange: setTerminalHandoffOpen,
+    profile: terminalHandoff.profile,
+    sessionId
+  })
+
+  return { onCloseAutoFocus, renameDialog, renderItems, terminalHandoffDialog }
 }
 
 interface SessionActionsMenuProps
@@ -953,7 +1026,7 @@ export function SessionActionsMenu({
   ...actions
 }: SessionActionsMenuProps) {
   const { t } = useI18n()
-  const { onCloseAutoFocus, renameDialog, renderItems } = useSessionActions(actions)
+  const { onCloseAutoFocus, renameDialog, renderItems, terminalHandoffDialog } = useSessionActions(actions)
   const menuWidth = SESSION_MENU_WIDTH[usePortalShell() ? 'portal' : 'classic']
 
   return (
@@ -972,6 +1045,7 @@ export function SessionActionsMenu({
         {children}
       </ActionsMenu>
       {renameDialog}
+      {terminalHandoffDialog}
     </>
   )
 }
@@ -982,7 +1056,7 @@ interface SessionContextMenuProps extends SessionActions {
 
 export function SessionContextMenu({ children, ...actions }: SessionContextMenuProps) {
   const { t } = useI18n()
-  const { onCloseAutoFocus, renameDialog, renderItems } = useSessionActions(actions)
+  const { onCloseAutoFocus, renameDialog, renderItems, terminalHandoffDialog } = useSessionActions(actions)
   const menuWidth = SESSION_MENU_WIDTH[usePortalShell() ? 'portal' : 'classic']
 
   return (
@@ -996,6 +1070,7 @@ export function SessionContextMenu({ children, ...actions }: SessionContextMenuP
         {children}
       </ActionsContextMenu>
       {renameDialog}
+      {terminalHandoffDialog}
     </>
   )
 }

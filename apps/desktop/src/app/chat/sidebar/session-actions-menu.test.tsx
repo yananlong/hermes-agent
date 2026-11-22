@@ -39,6 +39,11 @@ afterEach(() => {
   $selectedStoredSessionId.set(null)
   $sessionTiles.set([])
   windowState.canOpenSessionWindow = false
+  sessionOwnerMocks.get.mockReturnValue([])
+  browserTransportMocks.browserApi.mockClear()
+  browserTransportMocks.browserBootstrap.mockClear()
+  delete window.document.documentElement.dataset.hermesDesktopHost
+  delete (HTMLElement.prototype as { scrollIntoView?: () => void }).scrollIntoView
 })
 
 // Exercises the real SessionActionsMenu end-to-end (no DropdownMenu mock) so
@@ -86,6 +91,9 @@ vi.mock('@/i18n', () => ({
         cancel: 'Cancel',
         close: 'Close',
         confirm: 'Confirm',
+        copy: 'Copy',
+        copyFailed: 'Copy failed',
+        copied: 'Copied',
         delete: 'Delete',
         done: 'Done',
         loading: 'Loading…',
@@ -116,6 +124,22 @@ vi.mock('@/i18n', () => ({
           openInNewTabAlreadyOpen: 'Open in new tab, unavailable, already open',
           export: 'Export',
           hideTabBar: 'Hide tab bar',
+          useTerminalHandoff: 'Use a terminal on this host…',
+          terminalHandoffTitle: 'Resume this chat in a terminal on the Hermes host',
+          terminalHandoffInstructions: 'Connect to the same Hermes host, then paste this command.',
+          terminalHandoffOwnerWarning: 'Exit the browser TUI and wait for it to end first.',
+          terminalHandoffShellLabel: 'Shell on the Hermes host',
+          terminalHandoffLoginShell: 'SSH login shell',
+          terminalHandoffZsh: 'zsh (this launch only)',
+          terminalHandoffBash: 'bash (this launch only)',
+          terminalHandoffShellNote: 'zsh or bash must already be installed on the Hermes host.',
+          terminalHandoffIdentityNote:
+            'Use the same Unix account and profile configuration as the Webapp. The command sets the Webapp’s Hermes home for this run so it opens the same session database.',
+          terminalHandoffPathNote: 'The command uses hermes from the remote shell PATH.',
+          terminalHandoffLoading: 'Loading Hermes host settings…',
+          terminalHandoffLoadFailed: 'Could not load Hermes host settings.',
+          terminalHandoffHomeUnsupported: 'This Hermes home path cannot be quoted safely.',
+          terminalHandoffCopy: 'Copy resume command',
           markRead: 'Mark as read',
           pin: 'Pin',
           rename: 'Rename',
@@ -160,7 +184,7 @@ vi.mock('@/store/session', () => ({
   $sessions: atom<unknown[]>([]),
   $unlistedSessionOwnerRows: atom<unknown[]>([]),
   $unreadFinishedSessionIds: atom<string[]>([]),
-  getSessionOwnerHints: vi.fn(() => []),
+  getSessionOwnerHints: sessionOwnerMocks.get,
   markSessionRead: vi.fn(),
   ownerLookupSessionRows: vi.fn(() => []),
   sessionMatchesStoredId: vi.fn(() => false),
@@ -213,6 +237,69 @@ describe('SessionActionsMenu', () => {
     expect(await screen.findByRole('menu')).toBeTruthy()
     expect(screen.getByRole('menuitem', { name: /rename/i })).toBeTruthy()
     expect(screen.getByRole('menuitem', { name: /archive/i })).toBeTruthy()
+    expect(screen.queryByRole('menuitem', { name: 'Use a terminal on this host…' })).toBeNull()
+  })
+
+  it('uses only the login shell when an older host cannot report shell availability', async () => {
+    window.document.documentElement.dataset.hermesDesktopHost = 'browser'
+    clipboardMocks.writeClipboardText.mockClear()
+    browserTransportMocks.browserApi.mockRejectedValueOnce(new Error('404: Not Found'))
+    const sessionId = '20260814_101010_abc123'
+    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', {
+      configurable: true,
+      value: vi.fn()
+    })
+
+    render(
+      <SessionActionsMenu profile="work" sessionId={sessionId} title="My session">
+        <button aria-label="Session actions" type="button">
+          ⋮
+        </button>
+      </SessionActionsMenu>
+    )
+
+    const trigger = screen.getByRole('button', { name: 'Session actions' })
+    fireEvent.pointerDown(trigger, { button: 0, pointerType: 'mouse' })
+    fireEvent.pointerUp(trigger, { button: 0, pointerType: 'mouse' })
+    fireEvent.click(trigger)
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Use a terminal on this host…' }))
+
+    const dialog = await screen.findByRole('dialog')
+    expect(dialog.contains(window.document.activeElement)).toBe(true)
+    expect(dialog.textContent).toContain('Exit the browser TUI and wait for it to end first.')
+    expect(dialog.textContent).toContain('Use the same Unix account and profile configuration as the Webapp.')
+    const loginCommand = `env HERMES_HOME='/home/apps/.hermes' hermes --profile work --tui --resume ${sessionId}`
+    await waitFor(() => {
+      expect(dialog.querySelector('code')?.textContent).toBe(loginCommand)
+    })
+    expect(browserTransportMocks.browserApi).toHaveBeenNthCalledWith(2, expect.anything(), {
+      method: 'GET',
+      path: '/api/status'
+    })
+
+    const shellSelect = within(dialog).getByRole('combobox', { name: 'Shell on the Hermes host' })
+    fireEvent.keyDown(shellSelect, { key: 'ArrowDown' })
+    expect(screen.queryByRole('option', { name: 'zsh (this launch only)' })).toBeNull()
+    expect(screen.queryByRole('option', { name: 'bash (this launch only)' })).toBeNull()
+    fireEvent.keyDown(shellSelect, { key: 'Escape' })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Copy resume command' }))
+    await waitFor(() => {
+      expect(clipboardMocks.writeClipboardText).toHaveBeenCalledWith(loginCommand)
+    })
+  })
+
+  it('hides the browser-host handoff for a session owned by another connection', async () => {
+    window.document.documentElement.dataset.hermesDesktopHost = 'browser'
+    sessionOwnerMocks.get.mockReturnValue([{ connectionId: 'ssh-other', profile: 'work' }])
+    renderMenu()
+
+    const trigger = screen.getByRole('button', { name: 'Session actions' })
+    fireEvent.pointerDown(trigger, { button: 0, pointerType: 'mouse' })
+    fireEvent.pointerUp(trigger, { button: 0, pointerType: 'mouse' })
+    fireEvent.click(trigger)
+
+    expect(await screen.findByRole('menu')).toBeTruthy()
+    expect(screen.queryByRole('menuitem', { name: 'Use a terminal on this host…' })).toBeNull()
   })
 
   it('leads an unopened row menu with an enabled Open in new tab, above New window', async () => {
