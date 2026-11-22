@@ -2,15 +2,22 @@ import { atom } from 'nanostores'
 
 import { browserUiScale } from '@/lib/browser-zoom'
 
-export const BASE_TERMINAL_FONT_SIZE = 11
-
 export const DEFAULT_TERMINAL_FONT_FAMILY = "'JetBrains Mono', 'Cascadia Code', 'SF Mono', Menlo, Consolas, monospace"
+export const DEFAULT_TERMINAL_FONT_SIZE = 11
+export const MIN_TERMINAL_FONT_SIZE = 8
+export const MAX_TERMINAL_FONT_SIZE = 32
+/** Browser zoom scales the configured size (see scaledTerminalFontSize); this is its default. */
+export const BASE_TERMINAL_FONT_SIZE = DEFAULT_TERMINAL_FONT_SIZE
 
 /**
  * Resolve the emulator font size for the active Webapp UI scale. Because
  * `[data-xterm-host]` counter-zooms back to effective 1× CSS zoom so xterm's
  * WebGL canvas and pointer mapper stay in 1:1 coordinate space, scaling the
  * font size preserves perceived size with native-DPI glyph rendering.
+ *
+ * The base being scaled is the profile-configured size ($terminalFontSize,
+ * default DEFAULT_TERMINAL_FONT_SIZE), not a fixed constant: the live font
+ * setting and browser zoom must compose, so zoom multiplies whatever is set.
  */
 export function scaledTerminalFontSize(scale?: number): number {
   // Read `--browser-ui-scale` (via element-less browserUiScale()), not
@@ -20,7 +27,11 @@ export function scaledTerminalFontSize(scale?: number): number {
   const resolved = scale ?? (typeof document === 'undefined' ? 1 : browserUiScale())
   const factor = Number.isFinite(resolved) && resolved > 0 ? resolved : 1
 
-  return Math.max(1, Math.round(BASE_TERMINAL_FONT_SIZE * factor * 100) / 100)
+  // The configured size, not BASE_TERMINAL_FONT_SIZE: a user size outside the
+  // default must survive a zoom change instead of snapping back to the default.
+  const base = normalizeTerminalFontSize($terminalFontSize.get())
+
+  return Math.max(1, Math.round(base * factor * 100) / 100)
 }
 
 export const TERMINAL_FONT_SUGGESTIONS = [
@@ -38,6 +49,7 @@ export const TERMINAL_FONT_SUGGESTIONS = [
 
 /** The profile-backed value as written in config.yaml. Empty means bundled default. */
 export const $terminalFontFamily = atom('')
+export const $terminalFontSize = atom(DEFAULT_TERMINAL_FONT_SIZE)
 
 export function normalizeTerminalFontFamily(value: unknown): string {
   return typeof value === 'string' ? value.trim() : ''
@@ -64,6 +76,20 @@ export function setTerminalFontFamilyFromConfig(value: unknown): void {
   $terminalFontFamily.set(normalizeTerminalFontFamily(value))
 }
 
+/** Keep persisted values within xterm's readable desktop range. */
+export function normalizeTerminalFontSize(value: unknown): number {
+  return typeof value === 'number' &&
+    Number.isInteger(value) &&
+    value >= MIN_TERMINAL_FONT_SIZE &&
+    value <= MAX_TERMINAL_FONT_SIZE
+    ? value
+    : DEFAULT_TERMINAL_FONT_SIZE
+}
+
+export function setTerminalFontSizeFromConfig(value: unknown): void {
+  $terminalFontSize.set(normalizeTerminalFontSize(value))
+}
+
 let terminalFontPrewarmStarted = false
 
 /** Start warming the configured terminal face as soon as the shell is up.
@@ -79,7 +105,7 @@ export function startTerminalFontPrewarm(): void {
   terminalFontPrewarmStarted = true
 
   const warmCurrent = () => {
-    void warmTerminalFontFamily(resolveTerminalFontFamily($terminalFontFamily.get()))
+    void warmTerminalFontFamily(resolveTerminalFontFamily($terminalFontFamily.get()), $terminalFontSize.get())
   }
 
   // subscribe() calls the listener once right away: that is the boot warm.
@@ -137,6 +163,7 @@ function facesToWarm(fontFamily: string): string[] {
  *  bundled face decide the metrics. */
 export async function warmTerminalFontFamily(
   fontFamily: string,
+  fontSize = DEFAULT_TERMINAL_FONT_SIZE,
   fontSet: FontFaceLoader | undefined = browserFontSet()
 ): Promise<void> {
   if (!fontSet?.load) {
@@ -147,7 +174,7 @@ export async function warmTerminalFontFamily(
 
   for (const face of facesToWarm(fontFamily)) {
     for (const descriptor of ['400', '700', 'italic 400']) {
-      const spec = `${descriptor} 11px ${face}`
+      const spec = `${descriptor} ${fontSize}px ${face}`
 
       // check() throws on a spec it cannot parse. Treat that as not ready:
       // load() below reports it inside allSettled, so the open path goes on.
@@ -182,31 +209,35 @@ export async function warmTerminalFontFamily(
 export async function prepareTerminalFontFamily(
   getLatest: () => string,
   isCurrent: () => boolean,
-  warm: (fontFamily: string) => Promise<void> = warmTerminalFontFamily
+  warm: (fontFamily: string, fontSize: number) => Promise<void> = warmTerminalFontFamily,
+  getLatestFontSize: () => number = () => DEFAULT_TERMINAL_FONT_SIZE
 ): Promise<string | null> {
   let candidate = getLatest()
+  let candidateSize = getLatestFontSize()
 
   while (isCurrent()) {
-    await warm(candidate)
+    await warm(candidate, candidateSize)
 
     if (!isCurrent()) {
       return null
     }
 
     const latest = getLatest()
+    const latestSize = getLatestFontSize()
 
-    if (latest === candidate) {
+    if (latest === candidate && latestSize === candidateSize) {
       return candidate
     }
 
     candidate = latest
+    candidateSize = latestSize
   }
 
   return null
 }
 
 export interface TerminalFontTarget {
-  options: { fontFamily?: string }
+  options: { fontFamily?: string; fontSize?: number }
   rows: number
   refresh: (start: number, end: number) => void
 }
@@ -215,27 +246,30 @@ interface ApplyTerminalFontOptions {
   clearTextureAtlas: () => void
   fit: () => void
   fontFamily: string
+  fontSize: number
   isCurrent: () => boolean
   term: TerminalFontTarget
-  warm?: (fontFamily: string) => Promise<void>
+  warm?: (fontFamily: string, fontSize: number) => Promise<void>
 }
 
 /** Apply a live font change without recreating the xterm instance or its PTY. */
-export async function applyTerminalFontFamily({
+export async function applyTerminalFont({
   clearTextureAtlas,
   fit,
   fontFamily,
+  fontSize,
   isCurrent,
   term,
   warm = warmTerminalFontFamily
 }: ApplyTerminalFontOptions): Promise<boolean> {
-  await warm(fontFamily)
+  await warm(fontFamily, fontSize)
 
   if (!isCurrent()) {
     return false
   }
 
   term.options.fontFamily = fontFamily
+  term.options.fontSize = fontSize
   fit()
 
   try {

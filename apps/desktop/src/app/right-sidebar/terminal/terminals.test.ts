@@ -361,7 +361,7 @@ describe('shared WebGL atlas refresh fan-out', () => {
     registerWebglRefresh(caller as never, getWebgl)
     registerWebglRefresh(sibling as never, getWebgl)
 
-    // A font change clears the caller inline (applyTerminalFontFamily), so the
+    // A font change clears the caller inline (applyTerminalFont), so the
     // fan-out must not re-clear it — only the siblings sharing the atlas.
     redrawAllTerminals(caller as never)
     await new Promise<void>(resolve => {
