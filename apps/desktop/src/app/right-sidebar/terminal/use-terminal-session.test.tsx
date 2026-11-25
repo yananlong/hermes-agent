@@ -19,6 +19,7 @@ const emulator = vi.hoisted(() => ({
   input: (_data: string) => {},
   output: '',
   latestFontFamilyRef: { current: 'monospace' },
+  latestFontSizeRef: { current: 15 },
   mountedRef: { current: false },
   opens: 0,
   fits: 0,

@@ -143,7 +143,11 @@ export function useTerminalSession({
     }
   }, [active])
 
-  const { latestFontFamilyRef, mountedRef } = useTerminalFontController({ fitRef, termRef, webglRef })
+  const { latestFontFamilyRef, latestFontSizeRef, mountedRef } = useTerminalFontController({
+    fitRef,
+    termRef,
+    webglRef
+  })
   const [status, setStatus] = useState<TerminalStatus>('starting')
   const [selection, setSelection] = useState('')
   const [selectionStyle, setSelectionStyle] = useState<CSSProperties | null>(null)
@@ -696,7 +700,9 @@ export function useTerminalSession({
 
     void prepareTerminalFontFamily(
       () => latestFontFamilyRef.current,
-      () => !disposed && host.isConnected
+      () => !disposed && host.isConnected,
+      undefined,
+      () => latestFontSizeRef.current
     ).then(fontFamily => {
       if (boot && boot.fontDone === undefined) {
         boot.fontDone = performance.now()
@@ -718,10 +724,13 @@ export function useTerminalSession({
           if (host.isConnected) {
             void prepareTerminalFontFamily(
               () => latestFontFamilyRef.current,
-              () => !disposed && host.isConnected
+              () => !disposed && host.isConnected,
+              undefined,
+              () => latestFontSizeRef.current
             ).then(next => {
               if (next && !disposed && !mounted && host.isConnected) {
                 term.options.fontFamily = next
+                term.options.fontSize = scaledTerminalFontSize()
                 mount()
               }
             })
@@ -764,7 +773,7 @@ export function useTerminalSession({
     // doesn't re-create the shell — it just satisfies the deps check for the
     // store writes keyed by it.
     // `apiStage` re-runs it once: when the connection list arrives, or the machine is removed.
-  }, [addSelectionToChat, apiStage, cwd, id, latestFontFamilyRef, mountedRef])
+  }, [addSelectionToChat, apiStage, cwd, id, latestFontFamilyRef, latestFontSizeRef, mountedRef])
 
   useEffect(() => {
     const term = termRef.current
