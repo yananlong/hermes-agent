@@ -21,6 +21,8 @@ const emulator = vi.hoisted(() => ({
   latestFontFamilyRef: { current: 'monospace' },
   latestFontSizeRef: { current: 15 },
   mountedRef: { current: false },
+  prepare: () => emulator.fontGate ?? Promise.resolve('monospace'),
+  instances: [] as Array<{ options: Record<string, unknown>; opened: boolean }>,
   opens: 0,
   fits: 0,
   webgl: 0,
@@ -41,7 +43,9 @@ vi.mock('@xterm/xterm', () => ({
     parser = { registerOscHandler: () => ({ dispose() {} }) }
     constructor(options: Record<string, unknown>) {
       this.options = options
+      emulator.instances.push(this)
     }
+    opened = false
     loadAddon(addon?: { onContextLoss?: () => void }) {
       if (typeof addon?.onContextLoss === 'function') {
         emulator.webglLoaded += 1
@@ -49,6 +53,7 @@ vi.mock('@xterm/xterm', () => ({
     }
     open() {
       emulator.opens += 1
+      this.opened = true
     }
     focus() {}
     dispose() {}
@@ -118,8 +123,10 @@ vi.mock('./links', () => ({ terminalLinkHandler: {}, terminalWebLinksAddon: () =
 vi.mock('./buffer', () => ({ makeTerminalReader: () => () => '', registerTerminalReader: () => () => {} }))
 vi.mock('./terminal-context-menu', () => ({ registerTerminalContextMenu: () => () => {} }))
 vi.mock('./terminal-font', () => ({
-  prepareTerminalFontFamily: async () => (emulator.fontGate ? emulator.fontGate : 'monospace'),
-  scaledTerminalFontSize: () => 11
+  prepareTerminalFontFamily: () => emulator.prepare(),
+  // The real function composes the profile size with the UI zoom; the double
+  // stands in for the profile size the constructor and the mount path read.
+  scaledTerminalFontSize: () => emulator.latestFontSizeRef.current
 }))
 vi.mock('./use-terminal-font', () => ({ useTerminalFontController: () => emulator }))
 vi.mock('@/themes/context', () => ({ useTheme: () => ({ renderedMode: 'dark', theme: {}, themeName: 'test' }) }))
@@ -223,8 +230,26 @@ afterEach(() => {
   emulator.fitsAtWebgl = 0
   emulator.refreshedWithWebgl = 0
   emulator.fontGate = null
+  emulator.instances = []
+  emulator.prepare = () => emulator.fontGate ?? Promise.resolve('monospace')
+  emulator.latestFontSizeRef.current = 15
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
+})
+
+it('opens the user terminal with a size changed during font preparation', async () => {
+  seedWebappSession('test-token')
+  vi.stubGlobal('WebSocket', Socket)
+  installBrowserDesktopBridge()
+  let release!: (family: string) => void
+  emulator.prepare = () => new Promise(resolve => { release = resolve })
+  const id = createTerminal('/work')
+  render(<Harness id={id} />)
+  expect(emulator.instances[0].options.fontSize).toBe(15)
+  emulator.latestFontSizeRef.current = 23
+  await act(async () => { release('monospace') })
+  await waitFor(() => expect(emulator.instances[0].opened).toBe(true))
+  expect(emulator.instances[0].options.fontSize).toBe(23)
 })
 
 it.each([1006, 1000])('retains the saved tab on transport loss (%s) and lets Enter recover in the same scrollback', async code => {
