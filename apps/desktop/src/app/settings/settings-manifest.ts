@@ -182,6 +182,11 @@ export const SETTINGS_MANIFEST = {
       keywords: ['redesign', 'interface', 'classic', 'layout', 'agents', 'sidebar', 'bots'],
       copy: t => ({ label: t.simplifiedAgents.title, description: t.simplifiedAgents.description })
     },
+    terminalFontSize: appearanceSetting(
+      'typography',
+      ['font', 'size', 'pixels', 'zoom', 'terminal', 'shell'],
+      'terminalFontSize'
+    ),
     interfaceMode: {
       subpage: 'window-layout',
       keywords: [
