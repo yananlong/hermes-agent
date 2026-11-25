@@ -1,11 +1,12 @@
-"""Compression time limits: the configured idle and total limits, and the fence deadline shared live
-with the summary stream (sibling of ``conversation_compression``).
+"""Compression time limits and the wall-clock clock (sibling of ``conversation_compression``).
 
-Compression waits a total time limit for its summary. That limit stops a summary that trickles
-out a token at a time; on a laptop GPU, reading a 150K-token conversation alone can take longer
-than the whole limit. Time llama-server spends reading the prompt therefore pushes the fence
-deadline back (``CompressionCommitFence.extend_deadline``), and hosts read the deadline from the
-fence instead of adding the configured limit to the time they started waiting.
+:class:`CompressionCommitFence` lives in ``conversation_compression`` and makes the commit
+boundary deterministic against host cancellation/timeouts; this module holds the deadlines it
+publishes, because the host and a summary stream share the fence's deadline live. Compression
+waits a total time limit for its summary; that limit stops a summary that trickles out a token
+at a time, and time a server spends reading the prompt pushes the fence deadline back
+(``CompressionCommitFence.extend_deadline``) so hosts read the deadline from the fence instead
+of adding the configured limit to the time they started waiting.
 """
 
 from __future__ import annotations
@@ -59,6 +60,7 @@ def resolve_context_compression_timeouts(compression_cfg: Optional[dict] = None)
             ceiling = max(ceiling, _aux_budget)
             idle = max(idle, min(_aux_budget, ceiling))
     return idle, ceiling
+
 
 
 def effective_ceiling(fence: CompressionCommitFence, ceiling: float, wait_started: float) -> float:

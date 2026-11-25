@@ -3871,6 +3871,34 @@ def _announce_compression_start(
     return _CompactionLifecycle(agent, bool(status))
 
 
+def _linked_native_lane_outcome(agent: Any, messages: list, system_message: str, *,
+                               force: bool, trigger: Optional[str]) -> Optional[tuple[list, str]]:
+    """``(messages, system_prompt)`` to return when this row links a native thread Hermes must
+    not compress locally; ``None`` to continue on the ordinary compression lanes.
+
+    Every native tool a row can be linked to owns its transcript: Codex exposes ``compact``
+    through the app-server runtime (routed separately, on ``api_mode``); Claude Code and
+    Mistral Vibe compact only inside themselves, and their Hermes row holds no messages at
+    all (pointer semantics). Dispatching on ``api_mode`` alone let a linked Claude/Mistral row
+    fall through to the LOCAL summarizer: a billable LLM call over a projection nobody
+    persists, plus a SQLite session split of a row that has no transcript. Branch on the row's
+    agent kind instead. Automatic passes (pre-API / idle / hygiene) no-op on the same contract
+    as a breaker gate: the transcript is fine, it simply does not live here; a manual
+    ``/compress`` (``force``) raises instead so the user learns why.
+    """
+    from agent.linked_foreign_turn import linked_compaction_refusal, linked_foreign_agent
+
+    linked_lane_refusal = linked_compaction_refusal(linked_foreign_agent(agent))
+    if linked_lane_refusal is None:
+        return None
+    if not force:
+        logger.info(
+            "Compression skipped for a linked native row (%s, session=%s)",
+            trigger or "auto", getattr(agent, "session_id", None) or "none")
+        return messages, _existing_system_prompt(agent, system_message)
+    raise ValueError(linked_lane_refusal)
+
+
 def compress_context(
     agent: Any, messages: list, system_message: str, *, approx_tokens: Optional[int] = None,
     task_id: str = "default", focus_topic: Optional[str] = None, force: bool = False,
@@ -3916,13 +3944,12 @@ def compress_context(
     # compression.codex_app_server_auto). Memory handoff is Hermes-only: no native
     # summary prompt to inject into. `is True`: MagicMock attributes are truthy.
     checkpoint_required = getattr(agent, "compression_checkpoint_required", False) is True
-    # Every native tool a row can be linked to owns its transcript just as completely: Codex
-    # exposes `compact` (routed above), Claude Code and Mistral Vibe compact only inside
-    # themselves, and their Hermes row holds no messages at all (pointer semantics).
-    if (early := linked_compaction_outcome(
-            agent, trigger, force,
-            lambda: (messages, _existing_system_prompt(agent, system_message)))) is not None:
-        return early
+    # Claude Code / Mistral Vibe linked rows never reach the local summarizer (see
+    # ``_linked_native_lane_outcome``); Codex linked rows take the compact route below.
+    linked_outcome = _linked_native_lane_outcome(
+        agent, messages, system_message, force=force, trigger=trigger)
+    if linked_outcome is not None:
+        return linked_outcome
     if getattr(agent, "api_mode", None) == "codex_app_server":
         if checkpoint_required:
             blocked = _checkpoint_blocked(

@@ -20,7 +20,6 @@ import json
 import os
 import shutil
 import sys
-import time
 from pathlib import Path
 
 import pytest
@@ -592,15 +591,18 @@ def test_a_timeout_kills_the_child_and_appends_nothing(db, linked, store_root, c
                                     base_env=base_env, timeout=1.5)
     assert len(_journal_records(session_dir)) == before
     pid = int(pid_file.read_text(encoding="utf-8").strip())
+    try:
+        wait_until(lambda: _pid_gone(pid), timeout=15, what="the timed-out Vibe child to be reaped")
+    except AssertionError:  # pragma: no cover - would mean we leaked a child
+        pytest.fail("the timed-out Vibe child was left running")
 
-    def exited() -> bool:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return True
-        return False
 
-    wait_until(exited, timeout=15, what="the timed-out Vibe child to exit")
+def _pid_gone(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
 
 
 def test_a_blank_prompt_is_refused_before_any_spawn(db, linked, config, call_log, tmp_path):

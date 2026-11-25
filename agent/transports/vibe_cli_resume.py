@@ -398,9 +398,8 @@ def _hide_flags() -> dict[str, Any]:
     try:
         from hermes_cli._subprocess_compat import windows_hide_flags
         return {"creationflags": windows_hide_flags()}
-    except ImportError:  # pragma: no cover - optional nicety
+    except ImportError:  # pragma: no cover - the compat module is part of every install
         return {}
-
 
 def _stderr_tail(stderr: str | None) -> str:
     """Capped, redacted child stderr: safe to put in an error a surface may render."""

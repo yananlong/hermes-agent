@@ -315,7 +315,7 @@ def host_capabilities(*, profile_home=None, config=None, probe_version: bool = F
     """
     host = host or host_label()
     if config is None:
-        from hermes_cli.config import load_config
+        from hermes_cli.config import InvalidUserConfigError, load_config
 
         try:
             config = load_config()
