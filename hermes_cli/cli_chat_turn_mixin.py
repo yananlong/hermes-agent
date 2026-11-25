@@ -359,7 +359,7 @@ class CLIChatTurnMixin:
         text = message if isinstance(message, str) else ""
         modes = {"image": "text", "audio": "text", "video": "text"}
         try:
-            from agent.image_routing import decide_image_input_mode
+            from agent.image_routing import build_native_content_parts, decide_image_input_mode_for_agent
             from agent.media_input import decide_media_input_mode
             from hermes_cli.config import load_config
 
@@ -368,8 +368,8 @@ class CLIChatTurnMixin:
             _img_provider = (_split_model_config_default(self.provider)[1]
                              if isinstance(self.provider, dict) else str(self.provider or ""))
             cfg, requested = load_config(), (self.requested_provider or "").strip()
-            modes["image"] = decide_image_input_mode(
-                _img_provider.strip(), _img_model.strip(), cfg, requested_provider=requested)
+            modes["image"] = decide_image_input_mode_for_agent(
+                self.agent, _img_provider.strip(), _img_model.strip(), cfg, requested_provider=requested)
             api_mode = str(getattr(getattr(self, "agent", None), "api_mode", "") or "")
             for kind in ("audio", "video") if (audio or video) else ():
                 modes[kind] = decide_media_input_mode(

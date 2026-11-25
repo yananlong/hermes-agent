@@ -254,19 +254,25 @@ def _route_turn_images(agent, prompt: Any, attachments: list[str]) -> Any:
     images, audio, video = split_media_paths(attachments)
     modes = {"image": "text", "audio": "text", "video": "text"}
     try:
-        from agent.image_routing import decide_image_input_mode
+        from agent.image_routing import (
+            build_native_content_parts,
+            decide_image_input_mode_for_agent,
+        )
         from agent.media_input import decide_media_input_mode
         from hermes_cli.config import load_config as _tui_load_config
         _provider, _model = _active_image_routing_identity(agent)
         cfg = _tui_load_config()
         requested = getattr(agent, "requested_provider", "") or ""
         api_mode = getattr(agent, "api_mode", "") or ""
-        modes["image"] = decide_image_input_mode(_provider, _model, cfg, requested_provider=requested)
+        modes["image"] = decide_image_input_mode_for_agent(
+            agent, _provider, _model, cfg, requested_provider=requested)
         for kind in ("audio", "video"):
             modes[kind] = decide_media_input_mode(
                 kind, _provider, _model, cfg, requested_provider=requested, api_mode=api_mode)
         if api_mode == "codex_app_server":
-            modes = dict.fromkeys(modes, "text")
+            # The app-server wire carries images (decide_image_input_mode_for_agent); clips stay text.
+            for kind in ("audio", "video"):
+                modes[kind] = "text"
     except Exception as _img_exc:  # health: allow BLE001 -- routing must degrade to path notes, never drop the turn
         print(f"[tui_gateway] image_routing decision failed, defaulting to text: {_img_exc}", file=sys.stderr)
     native_images = images if modes["image"] == "native" else []
