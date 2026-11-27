@@ -56,14 +56,15 @@ export function reuseHoistedTranscriptPrefetch(
 }
 
 /** The cold prefetch decision: no read for watch windows or authoritative
- *  snapshots; otherwise join the hoisted read or start one on the resolved scope. */
+ *  snapshots; otherwise join the hoisted read or start one on the resolved scope.
+ *  A linked Codex row forces the read: its native pager pages from this page. */
 export function coldTranscriptPrefetch(
   storedSessionId: string,
   hoisted: HoistedTranscriptPrefetch | null,
   resolvedScope: ProfileScope,
-  gate: Pick<HoistedPrefetchGate, 'authoritativeSnapshot' | 'watchWindow'>
+  gate: Pick<HoistedPrefetchGate, 'authoritativeSnapshot' | 'watchWindow'> & { force?: boolean }
 ): Promise<SessionMessagesResponse | null> | null {
-  if (gate.watchWindow || gate.authoritativeSnapshot) {
+  if (!gate.force && (gate.watchWindow || gate.authoritativeSnapshot)) {
     return null
   }
 

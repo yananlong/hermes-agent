@@ -940,7 +940,7 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
   const [rowKeyLedger] = useState(() => new TranscriptRowKeys())
   const renderEmpty = groups.length === 0 && Boolean(emptyPlaceholder)
 
-  const { olderAvailable, expandWindow, expandNewerWindow, isHistorical, newerAvailable, returnToLatest } =
+  const { olderAvailable, expandWindow, expandNewerWindow, historyError, isHistorical, newerAvailable, returnToLatest } =
     useTranscriptWindow()
 
   const { hold, reading, stick, isAtBottom, scrollToBottomUnlessSelecting } = useReaderHold(
@@ -1739,6 +1739,10 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
   // first; only when that is exhausted pull more messages out of the session
   // store (#55191).
   const showEarlier = useCallback(() => {
+    if (historyError === 'changed') {
+      void growWindow()
+      return
+    }
     const action = resolveShowEarlierAction(hiddenCount, olderAvailable)
 
     if (!action) {
@@ -1751,7 +1755,7 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
       anchorBeforePrepend()
       setRenderBudget(budget => growBudget(budget, paneBudget))
     }
-  }, [anchorBeforePrepend, growBudget, growWindow, hiddenCount, olderAvailable, paneBudget, setRenderBudget])
+  }, [anchorBeforePrepend, growBudget, growWindow, hiddenCount, historyError, olderAvailable, paneBudget, setRenderBudget])
 
   const { showNewer } = useTranscriptEdgePaging({
     scrollRef,
@@ -1942,11 +1946,16 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
           data-slot="aui_thread-content"
           ref={contentRef as React.RefCallback<HTMLDivElement>}
         >
+          {historyError && (
+            <p role="status" className="mx-auto mb-2 text-center text-xs text-muted-foreground">
+              {historyError === 'changed' ? t.assistant.thread.historyChanged : t.assistant.thread.historyLoadFailed}
+            </p>
+          )}
           <TranscriptEdgeButton
-            label={t.assistant.thread.showEarlier}
+            label={historyError === 'changed' ? t.assistant.thread.reloadHistory : t.assistant.thread.showEarlier}
             marginClass="mb-(--conversation-turn-gap)"
             onClick={showEarlier}
-            visible={!renderEmpty && (hiddenCount > 0 || olderAvailable)}
+            visible={(!renderEmpty || Boolean(historyError)) && (hiddenCount > 0 || olderAvailable)}
           />
           <TranscriptOpening callLines={!(hiddenCount > 0 || olderAvailable)} fork={branch.fork} renderEmpty={renderEmpty} />
           {renderEmpty ? (

@@ -23,9 +23,12 @@ import {
 } from '@/app/chat/transcript-receipt-turns'
 import { transcriptRowIds } from '@/app/session/hooks/use-session-actions/pending-turn-identity'
 import { getOlderSessionMessages, getSessionMessages, type ProfileScope } from '@/hermes'
+import { readNativeTranscriptPage, type NativeHistoryOwner } from '@/api/native-session-history'
 import { type ChatMessage, chatMessageText, toChatMessages } from '@/lib/chat-messages'
 import {
   recordTranscriptBackfillPage,
+  resetNativeTranscriptTail,
+  setNativeHistoryError,
   tailStateFromPage,
   type TranscriptProfileScope,
   type TranscriptTailState,
@@ -82,7 +85,8 @@ export function transcriptBackfillAvailable(
   storedSessionId: null | string | undefined,
   profile?: TranscriptProfileScope
 ): boolean {
-  return Boolean(transcriptTailState(storedSessionId, profile)?.possiblyTruncated)
+  const tail = transcriptTailState(storedSessionId, profile)
+  return Boolean(tail?.possiblyTruncated || tail?.native?.error)
 }
 
 /**
@@ -589,6 +593,16 @@ export function graftRefreshedTailOntoBackfill(refreshedTail: ChatMessage[], pre
     return refreshedTail
   }
 
+  // Native ids are opaque and stable; unlike SQLite row ids they cannot be
+  // ordered numerically. A shared row identifies the chronological splice.
+  if (refreshedTail.some(message => message.id.startsWith('codex:'))) {
+    const freshIds = new Set(refreshedTail.map(message => message.id))
+    const anchor = previous.findIndex(message => freshIds.has(message.id))
+    return anchor < 0
+      ? refreshedTail
+      : [...previous.slice(0, anchor).filter(message => !freshIds.has(message.id)), ...refreshedTail]
+  }
+
   // The first rendered message can be a page-local tool fold whose id is not
   // durable. Anchor on the first shared persisted row anywhere in the page.
   const refreshedRowIds = durableRowIds(refreshedTail)
@@ -653,9 +667,13 @@ const REFRESH_OVERLAP_PAGE_LIMIT = 4
 export function olderPageReader(
   storedSessionId: string,
   scope: ProfileScope,
-  page: null | Pick<SessionMessagesResponse, 'messages' | 'pagination'> | undefined
+  page: null | Pick<SessionMessagesResponse, 'messages' | 'pagination' | 'native_history' | 'profile'> | undefined
 ): () => Promise<ChatMessage[]> {
   let state = page ? tailStateFromPage(page) : undefined
+  const nativeOwner: NativeHistoryOwner = {
+    connectionId: typeof scope === 'object' && scope ? scope.connectionId ?? null : null,
+    profile: (typeof scope === 'string' ? scope : scope?.profile) || page?.profile || 'default'
+  }
 
   return async () => {
     if (!state?.possiblyTruncated) {
@@ -663,9 +681,14 @@ export function olderPageReader(
     }
 
     const usedCursor = Boolean(state.nextCursor)
-    const older = state.nextCursor
-      ? await getOlderSessionMessages(storedSessionId, scope, state.nextOffset, undefined, state.nextCursor)
-      : await getOlderSessionMessages(storedSessionId, scope, state.nextOffset)
+    const older = state.native?.cursor
+      ? await readNativeTranscriptPage(storedSessionId, nativeOwner, state.native.cursor)
+      : state.nextCursor
+        ? await getOlderSessionMessages(storedSessionId, scope, state.nextOffset, undefined, state.nextCursor)
+        : await getOlderSessionMessages(storedSessionId, scope, state.nextOffset)
+    if (older.native_history && (older.native_history.reset || older.native_history.identity !== page?.native_history?.identity)) {
+      throw new Error('Native history changed')
+    }
     state = tailStateFromPage(older, undefined, usedCursor ? state.nextOffset : undefined)
 
     return toChatMessages(older.messages)
@@ -749,6 +772,8 @@ export interface BackfillRequest {
    *  draft atom) and must merge via `mergeOlderTranscriptPage`. Return false
    *  when the page added nothing, so the backfill reads the next one. */
   applyOlderPage: (olderPage: ChatMessage[]) => boolean | void
+  /** Replace stale native history after the user chooses to reload it. */
+  applyResetPage?: (page: ChatMessage[]) => void
   /** The transcript the store holds now. Without it a click reads one page. */
   heldMessages?: () => ChatMessage[]
 }
@@ -789,11 +814,21 @@ async function walkToOlderRows(
     let page
 
     try {
-      page = tail.nextCursor
-        ? await getOlderSessionMessages(storedSessionId, tail.profile, tail.nextOffset, undefined, tail.nextCursor)
-        : await getOlderSessionMessages(storedSessionId, tail.profile, tail.nextOffset)
+      const owner = tail.profile
+      if (tail.native) {
+        if (!tail.native.cursor || !owner || typeof owner !== 'object' || !owner.profile) {
+          throw new Error('Missing native history owner or cursor')
+        }
+        page = await readNativeTranscriptPage(storedSessionId, { connectionId: owner.connectionId ?? null, profile: owner.profile }, tail.native.cursor)
+      } else {
+        page = tail.nextCursor
+          ? await getOlderSessionMessages(storedSessionId, tail.profile, tail.nextOffset, undefined, tail.nextCursor)
+          : await getOlderSessionMessages(storedSessionId, tail.profile, tail.nextOffset)
+      }
     } catch {
-      // Non-fatal: the action stays available and the next click retries.
+      if (tail.native && request.isCurrent() && transcriptTailState(storedSessionId, profile) === tail) {
+        setNativeHistoryError(storedSessionId, profile, 'unavailable')
+      }
       return undefined
     }
 
@@ -819,6 +854,11 @@ async function walkToOlderRows(
       continue
     }
 
+    if (page.native_history && (page.native_history.reset || page.native_history.identity !== tail.native?.identity)) {
+      setNativeHistoryError(storedSessionId, profile, 'changed')
+      return undefined
+    }
+
     const held = request.heldMessages?.() ?? []
 
     // A response without pagination metadata is a legacy backend that ignored
@@ -826,10 +866,10 @@ async function walkToOlderRows(
     // prepends whatever prefix the store is missing, and the recorded state
     // marks the session fully loaded so the REST action retires.
     recordTranscriptBackfillPage(storedSessionId, page, profile, { usedCursor })
-    const olderRows = unhideOpeningUserRows(page.messages)
+    const olderRows = tail.native ? page.messages : unhideOpeningUserRows(page.messages)
     const added = request.applyOlderPage(toChatMessages(olderRows)) !== false
     // The same rows as the page before is a backend repeating itself.
-    const pageRows = page.messages.map(row => row.row_id ?? row.id).join(',')
+    const pageRows = page.messages.map(row => row.codex_native_row_id ?? row.row_id ?? row.id).join(',')
     const repeated = pageRows === previousPage
     previousPage = pageRows
     tail = transcriptTailState(storedSessionId, profile) ?? tail
@@ -858,6 +898,22 @@ export function backfillOlderTranscriptPage(request: BackfillRequest): Promise<b
   }
 
   const run = (async () => {
+    const existing = transcriptTailState(storedSessionId, profile)
+    if (existing?.native?.error === 'changed') {
+      const owner = existing.profile
+      if (!request.applyResetPage || !owner || typeof owner !== 'object' || !owner.profile) return false
+      try {
+        const page = await readNativeTranscriptPage(storedSessionId, {
+          connectionId: owner.connectionId ?? null, profile: owner.profile
+        })
+        if (!request.isCurrent() || transcriptTailState(storedSessionId, profile) !== existing) return false
+        request.applyResetPage(toChatMessages(page.messages))
+        resetNativeTranscriptTail(storedSessionId, page, profile)
+        return true
+      } catch {
+        return false
+      }
+    }
     const walked = await walkToOlderRows(request)
 
     if (!walked) {
@@ -875,7 +931,7 @@ export function backfillOlderTranscriptPage(request: BackfillRequest): Promise<b
     // page that already landed.
     const openingTurnLoaded = olderRows.some(message => message.role === 'user' && message.display_kind !== 'hidden')
 
-    if (!openingTurnLoaded && !transcriptTailState(storedSessionId, profile)?.possiblyTruncated) {
+    if (!tail.native && !openingTurnLoaded && !transcriptTailState(storedSessionId, profile)?.possiblyTruncated) {
       try {
         const origin = await getSessionMessages(storedSessionId, tail.profile, {
           includeCompacted: true,

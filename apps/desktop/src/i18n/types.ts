@@ -4366,6 +4366,9 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
       loadingSession: string
       showEarlier: string
       showNewer: string
+      historyChanged: string
+      historyLoadFailed: string
+      reloadHistory: string
       loadingResponse: string
       loadingLocalModel: (model: string) => string
       processingPrompt: string

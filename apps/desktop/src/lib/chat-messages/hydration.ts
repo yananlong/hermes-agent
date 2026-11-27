@@ -590,6 +590,9 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
   let pendingToolParts: ChatMessagePart[] = []
   let pendingToolTimestamp: number | undefined
   let pendingToolId: string | undefined
+  // A linked Codex native row carries its own identity even without a local
+  // `row_id`; the folded tool bubble keys on it so the native ids stay stable.
+  let pendingNativeRowId: string | undefined
   // Backend rows the pending batch stands for. The fold merges a turn's tool
   // rows into one message, and the store's older-page offset is counted in
   // backend rows, so the folded message has to report how many it covers
@@ -631,6 +634,7 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
   // A tool-only bubble keeps its first row's identity when the answer joins it.
   const queueTools = (message: SessionMessage, parts: ChatMessagePart[]) => {
     pendingToolId ??= storedRendererId(message, 'assistant')
+    pendingNativeRowId ??= message.codex_native_row_id
     pendingToolTimestamp ??= message.timestamp
     pendingToolParts.push(...parts)
     pendingToolRows += 1
@@ -640,6 +644,7 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
     pendingToolParts = []
     pendingToolTimestamp = undefined
     pendingToolId = undefined
+    pendingNativeRowId = undefined
     pendingToolRows = 0
   }
 
@@ -738,7 +743,9 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
 
     if (!appendPartsToActiveAssistant(pendingToolParts, pendingToolTimestamp)) {
       result.push({
-        id: pendingToolId ?? `${pendingToolTimestamp || Date.now()}-${index}-tools`,
+        id: pendingNativeRowId
+          ? `codex:${pendingNativeRowId}`
+          : (pendingToolId ?? `${pendingToolTimestamp || Date.now()}-${index}-tools`),
         role: 'assistant',
         parts: pendingToolParts,
         durableComplete: false,
@@ -955,7 +962,10 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
 
     result.push({
       id:
-        foldedId ?? storedRendererId(message, displayRole) ?? `${message.timestamp || Date.now()}-${index}-${displayRole}`,
+        foldedId ??
+        (message.codex_native_row_id
+          ? `codex:${message.codex_native_row_id}`
+          : (storedRendererId(message, displayRole) ?? `${message.timestamp || Date.now()}-${index}-${displayRole}`)),
       role: displayRole,
       parts,
       ...(message.role === 'assistant' && durableComplete !== undefined ? { durableComplete } : {}),
