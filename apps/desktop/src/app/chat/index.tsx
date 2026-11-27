@@ -246,7 +246,6 @@ export function ChatRuntimeBoundary({
     connectionId: ownerConnection,
     profile: ownerProfile
   })
-
   const history = useHistoryWindow({
     scopeKey: JSON.stringify([runtimeId, storedId, tailProfile, connectionId, activeProfile, suppressMessages]),
     storedId,
