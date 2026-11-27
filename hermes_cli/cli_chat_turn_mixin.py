@@ -26,7 +26,7 @@ from hermes_cli.cli_abandoned_turn import (
     AbandonedTurn, adopt_turn_state, defer_message, deliver_leftover_steer, stamp_settled_session,
     wait_for_abandoned_turn,
 )
-from hermes_cli.cli_agent_setup_mixin import _retire_agent
+from hermes_cli.cli_agent_setup_mixin import _bound_to_linked_codex_thread, _retire_agent
 
 
 def _program_outcome(result):
@@ -247,7 +247,7 @@ class CLIChatTurnMixin:
                 defer_message(self, message, images, voice_input)
                 return None
 
-        if not self._ensure_runtime_credentials():
+        if not (_bound_to_linked_codex_thread(self) or self._ensure_runtime_credentials()):
             return None
 
         turn_route = self._resolve_turn_agent_config(message)
