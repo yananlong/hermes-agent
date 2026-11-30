@@ -44,6 +44,37 @@ def page_params(cursor, limit):
     return {"cursor": cursor, "limit": limit}
 
 
+def _scope_proves_owning_profile(scoped_home, target_key: str, launch_key: str) -> bool:
+    """Whether the installed secret scope may stand for *target_key*.
+
+    True when the scope is STAMPED with the target home (a routed secondary's own bind), and for
+    the process's OWN launch profile, whose bind is deliberately UNSTAMPED: ``bind_state(...,
+    stamp_home=False)`` marks the process's own profile precisely because a stamp means a FOREIGN
+    home (``agent.secret_scope.serves_routed_profile``). Reading that unstamped bind as a refusal
+    made every routed request for the launch profile impossible, which is what a desktop/serve
+    backend spends its whole life doing. A foreign home with no scope of its own still fails
+    closed — only the launch home is admitted without a stamp.
+    """
+    from hermes_constants import hermes_home_key
+    if scoped_home is not None and hermes_home_key(scoped_home) == target_key:
+        return True
+    return target_key == launch_key
+
+
+def _launch_home_key(error: str) -> str:
+    """The process's own launch home key, for the routed-profile guards in this module.
+
+    ``get_routing_process_hermes_home`` — the same launch identity ``serves_routed_profile`` uses:
+    the host's pin when one is set, else ``HERMES_HOME``. ``get_process_hermes_home`` follows a
+    host's mirrored env var and is for process-level assets, never this decision.
+    """
+    from hermes_constants import get_routing_process_hermes_home, hermes_home_key
+    try:
+        return hermes_home_key(Path(get_routing_process_hermes_home()).expanduser())
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ValueError(error) from exc
+
+
 def check_owning_profile(profile_home=None) -> tuple[Path, bool]:
     """Resolve the profile whose foreign store may be read, mirroring the Codex scope rules.
 
@@ -53,7 +84,8 @@ def check_owning_profile(profile_home=None) -> tuple[Path, bool]:
 
     The account-wide ``~/.claude`` / ``~/.vibe`` fallback is a launch-profile default only; a routed
     secondary profile must name its own store via its secret scope, otherwise session IDs could
-    cross profile scope.
+    cross profile scope. A routed request needs the target's stamped scope, except for the process's
+    own launch profile — see :func:`_scope_proves_owning_profile`.
     """
     from agent.secret_scope import (
         current_secret_scope_home, is_multiplex_active, serves_routed_profile,
@@ -71,11 +103,11 @@ def check_owning_profile(profile_home=None) -> tuple[Path, bool]:
     if target_key != active_key or not target_home.is_dir():
         raise ValueError("Foreign history request is outside the active owning profile")
 
+    launch_key = _launch_home_key("Cannot resolve the launch profile for foreign history")
     routed = is_multiplex_active() or serves_routed_profile()
-    if routed:
-        scoped_home = current_secret_scope_home()
-        if not scoped_home or hermes_home_key(scoped_home) != target_key:
-            raise ValueError("Foreign history has no secret scope for the owning profile")
+    if routed and not _scope_proves_owning_profile(
+            current_secret_scope_home(), target_key, launch_key):
+        raise ValueError("Foreign history has no secret scope for the owning profile")
     return target_home, routed
 
 
@@ -86,7 +118,7 @@ def resolve_foreign_store(env_var, default_parts, subdir, profile_home=None) -> 
     *default_parts* is the account-wide fallback under ``~``; *subdir* is appended to either.
     """
     from agent.secret_scope import get_secret
-    from hermes_constants import get_process_hermes_home
+    from hermes_constants import hermes_home_key
 
     target_home, routed = check_owning_profile(profile_home)
 
@@ -94,10 +126,8 @@ def resolve_foreign_store(env_var, default_parts, subdir, profile_home=None) -> 
     if isinstance(configured, str) and configured.strip():
         root = Path(configured).expanduser()
     else:
-        try:
-            is_launch_profile = target_home == Path(get_process_hermes_home()).expanduser()
-        except (OSError, RuntimeError, ValueError) as exc:
-            raise ValueError("Cannot resolve the launch profile for foreign history") from exc
+        is_launch_profile = (hermes_home_key(target_home)
+                             == _launch_home_key("Cannot resolve the launch profile for foreign history"))
         if routed and not is_launch_profile:
             raise ValueError(f"The owning profile must configure its own {env_var} for foreign history")
         root = Path.home().joinpath(*default_parts)

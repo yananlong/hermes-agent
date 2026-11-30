@@ -104,6 +104,31 @@ def test_routed_profile_without_its_own_store_reads_as_profile_scope(homes, monk
     assert "profile" in store["reason"]
 
 
+def test_routed_launch_profile_reports_its_store(installed, monkeypatch):
+    """The serving daemon's own profile is routed but needs no stamped scope (live-daemon repro).
+
+    ``session.foreign.status`` answered ``profile_scope`` for every agent because the launch
+    profile's UNSTAMPED bind read as "no scope", while the same process reported
+    ``serves_routed_profile()``. Its stores are present and readable; it must say so.
+    """
+    from agent.secret_scope import (
+        reset_multiplex_context, reset_secret_scope, set_multiplex_context, set_secret_scope,
+    )
+
+    monkeypatch.setattr("hermes_constants.get_routing_process_hermes_home",
+                        lambda: Path(installed / ".hermes"))
+    secret_token = set_secret_scope({})
+    multiplex_token = set_multiplex_context(True)
+    try:
+        for agent in ("codex", "claude", "mistral"):
+            store = cap.store_capability(agent, host="gw.example", profile_home=installed / ".hermes")
+            assert store == {"available": True, "readable": True,
+                             "reason_code": None, "reason": None}, agent
+    finally:
+        reset_multiplex_context(multiplex_token)
+        reset_secret_scope(secret_token)
+
+
 # ── cli ─────────────────────────────────────────────────────────────────────────────────────────
 
 

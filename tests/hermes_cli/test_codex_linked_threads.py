@@ -194,6 +194,123 @@ def test_launch_profile_keeps_the_documented_codex_home_default(tmp_path, monkey
         reset_hermes_home_override(home_token)
 
 
+# ── the launch profile's own store is reachable while routed ─────────────────────────────────────
+#
+# The guard exists so a routed request for a FOREIGN profile proves that profile's secret scope is
+# bound, and fails closed otherwise. The process's OWN launch profile never carries that proof: the
+# gateway binds it UNSTAMPED on purpose (``bind_state(..., stamp_home=False)`` — the stamp marks a
+# foreign home), while the desktop/serve backend still reports ``serves_routed_profile()`` true for
+# it. Reading the unstamped bind as a refusal made ``session.codex.list`` answer "Codex history has
+# no secret scope for the owning profile" on a live daemon whose ``~/.codex`` held 95 rollouts.
+
+
+@pytest.fixture
+def profile_homes(tmp_path, monkeypatch):
+    """Two profile homes on disk; the process's launch home is the one named ``HERMES_HOME``."""
+    launch = tmp_path / "launch"
+    sibling = tmp_path / "profiles" / "work"
+    launch.mkdir()
+    sibling.mkdir(parents=True)
+    monkeypatch.setattr("hermes_constants.get_routing_process_hermes_home", lambda: launch)
+    return launch, sibling
+
+
+def test_routed_launch_profile_resolves_with_an_unstamped_scope(profile_homes, monkeypatch):
+    """The daemon's own profile: routed, unstamped launch bind, target == process launch home."""
+    from agent.secret_scope import (
+        reset_multiplex_context, reset_secret_scope, set_multiplex_context, set_secret_scope,
+    )
+
+    launch, _sibling = profile_homes
+    codex_home = launch / "codex"
+    codex_home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(launch))
+    # No ``profile_home``: exactly what ``_profile_runtime_scope_tokens(None)`` binds for the launch
+    # profile (``stamp_home=False``), so ``current_secret_scope_home()`` answers None.
+    secret_token = set_secret_scope({"CODEX_HOME": str(codex_home)})
+    multiplex_token = set_multiplex_context(True)
+    try:
+        assert linked.resolve_codex_home(launch) == codex_home.resolve()
+        assert linked.resolve_codex_home() == codex_home.resolve()
+    finally:
+        reset_multiplex_context(multiplex_token)
+        reset_secret_scope(secret_token)
+
+
+def test_routed_unstamped_scope_still_refuses_a_sibling_profile(profile_homes):
+    """An unstamped scope speaks for the launch profile only; a sibling needs its own stamp."""
+    from agent.secret_scope import (
+        reset_multiplex_context, reset_secret_scope, set_multiplex_context, set_secret_scope,
+    )
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    _launch, sibling = profile_homes
+    home_token = set_hermes_home_override(sibling)
+    secret_token = set_secret_scope({})
+    multiplex_token = set_multiplex_context(True)
+    try:
+        with pytest.raises(ValueError, match="no secret scope"):
+            linked.resolve_codex_home(sibling)
+    finally:
+        reset_multiplex_context(multiplex_token)
+        reset_secret_scope(secret_token)
+        reset_hermes_home_override(home_token)
+
+
+def test_routed_sibling_profile_resolves_with_its_own_stamped_scope(profile_homes, monkeypatch):
+    from agent.secret_scope import (
+        reset_multiplex_context, reset_secret_scope, set_multiplex_context, set_secret_scope,
+    )
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    _launch, sibling = profile_homes
+    codex_home = sibling / "codex"
+    codex_home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(sibling))
+    home_token = set_hermes_home_override(sibling)
+    secret_token = set_secret_scope({"CODEX_HOME": str(codex_home)}, profile_home=str(sibling))
+    multiplex_token = set_multiplex_context(True)
+    try:
+        assert linked.resolve_codex_home(sibling) == codex_home.resolve()
+    finally:
+        reset_multiplex_context(multiplex_token)
+        reset_secret_scope(secret_token)
+        reset_hermes_home_override(home_token)
+
+
+def test_routed_scope_stamped_for_another_home_still_refuses(profile_homes):
+    from agent.secret_scope import (
+        reset_multiplex_context, reset_secret_scope, set_multiplex_context, set_secret_scope,
+    )
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    launch, sibling = profile_homes
+    home_token = set_hermes_home_override(sibling)
+    secret_token = set_secret_scope({}, profile_home=str(launch))
+    multiplex_token = set_multiplex_context(True)
+    try:
+        with pytest.raises(ValueError, match="no secret scope"):
+            linked.resolve_codex_home(sibling)
+    finally:
+        reset_multiplex_context(multiplex_token)
+        reset_secret_scope(secret_token)
+        reset_hermes_home_override(home_token)
+
+
+def test_single_profile_process_needs_no_scope_proof(profile_homes, monkeypatch):
+    from agent.secret_scope import reset_secret_scope, set_secret_scope
+
+    launch, _sibling = profile_homes
+    codex_home = launch / "codex"
+    codex_home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(launch))
+    secret_token = set_secret_scope({"CODEX_HOME": str(codex_home)})
+    try:
+        assert linked.resolve_codex_home(launch) == codex_home.resolve()
+    finally:
+        reset_secret_scope(secret_token)
+
+
 def test_link_is_idempotent_and_keeps_only_pointer(tmp_path, codex):
     db = open_persistence(profile_scope(home=tmp_path))
     try:
