@@ -40,11 +40,16 @@ def resolve_codex_home(profile_home=None) -> Path:
 
     The account-wide ``~/.codex`` fallback is a launch-profile default only. A routed secondary
     profile must name its own store, otherwise thread IDs and auth state could cross profile scope.
+    A routed request must prove the owning profile's secret scope is bound — via its own stamp, or,
+    for the process's own launch profile, via the unstamped bind that marks exactly that profile
+    (``hermes_cli.foreign_linked_store._scope_proves_owning_profile``; the rule is shared so the two
+    guards cannot drift).
     """
     from agent.secret_scope import (
         current_secret_scope_home, get_secret, is_multiplex_active, serves_routed_profile,
     )
-    from hermes_constants import get_hermes_home, get_process_hermes_home, hermes_home_key
+    from hermes_cli.foreign_linked_store import _launch_home_key, _scope_proves_owning_profile
+    from hermes_constants import get_hermes_home, hermes_home_key
 
     active_home = Path(get_hermes_home()).expanduser()
     target_home = Path(profile_home).expanduser() if profile_home is not None else active_home
@@ -57,21 +62,17 @@ def resolve_codex_home(profile_home=None) -> Path:
     if target_key != active_key or not target_home.is_dir():
         raise ValueError("Codex history request is outside the active owning profile")
 
+    launch_key = _launch_home_key("Cannot resolve the launch profile for Codex history")
     routed = is_multiplex_active() or serves_routed_profile()
-    if routed:
-        scoped_home = current_secret_scope_home()
-        if not scoped_home or hermes_home_key(scoped_home) != target_key:
-            raise ValueError("Codex history has no secret scope for the owning profile")
+    if routed and not _scope_proves_owning_profile(
+            current_secret_scope_home(), target_key, launch_key):
+        raise ValueError("Codex history has no secret scope for the owning profile")
 
     configured_codex_home = get_secret("CODEX_HOME")
     if isinstance(configured_codex_home, str) and configured_codex_home.strip():
         codex_home = Path(configured_codex_home).expanduser()
     else:
-        try:
-            is_launch_profile = target_key == hermes_home_key(Path(get_process_hermes_home()).expanduser())
-        except (OSError, RuntimeError, ValueError) as exc:
-            raise ValueError("Cannot resolve the launch profile for Codex history") from exc
-        if routed and not is_launch_profile:
+        if routed and target_key != launch_key:
             raise ValueError("The owning profile must configure its own CODEX_HOME for Codex history")
         codex_home = Path.home() / ".codex"
     if not codex_home.is_absolute():
