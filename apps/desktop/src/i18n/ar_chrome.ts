@@ -301,6 +301,21 @@ export const arChrome = {
     loadMore: 'تحميل المزيد',
     loadCount: step => `تحميل ${step} أخرى`,
     row: {
+      useTerminalHandoff: "المتابعة على مضيف Hermes…",
+      terminalHandoffTitle: "متابعة هذه المحادثة في طرفية على مضيف Hermes",
+      terminalHandoffInstructions: "اتصل بمضيف Hermes نفسه ثم الصق هذا الأمر في الطرفية.",
+      terminalHandoffOwnerWarning: "أغلق واجهة الطرفية في المتصفح أولاً وانتظر انتهاءها.",
+      terminalHandoffShellLabel: "صدفة مضيف Hermes",
+      terminalHandoffLoginShell: "صدفة تسجيل الدخول عبر SSH",
+      terminalHandoffZsh: "zsh (لهذا التشغيل فقط)",
+      terminalHandoffBash: "bash (لهذا التشغيل فقط)",
+      terminalHandoffShellNote: "تُكتشف الصدفات المتاحة على مضيف Hermes.",
+      terminalHandoffIdentityNote: "اتصل بالمستخدم نفسه في نظام التشغيل الذي يشغّل Hermes.",
+      terminalHandoffPathNote: "يستخدم الأمر hermes من PATH الصدفة البعيدة.",
+      terminalHandoffLoading: "جارٍ تحميل إعدادات مضيف Hermes…",
+      terminalHandoffLoadFailed: "تعذّر تحميل إعدادات مضيف Hermes.",
+      terminalHandoffHomeUnsupported: "لا يمكن اقتباس مسار مجلد Hermes هذا بأمان.",
+      terminalHandoffCopy: "نسخ أمر المتابعة",
       pin: 'تثبيت',
       unpin: 'إلغاء التثبيت',
       markUnread: 'وضع علامة كغير مقروء',
@@ -545,8 +560,7 @@ export const arChrome = {
       'حُذفت البوابة التي كانت تعمل عليها هذه الطرفية، لذا لا يمكن إعادة فتحها. أغلق علامة التبويب هذه.',
     terminalGatewayNoShellBody:
       'لا توفر هذه البوابة وصولاً إلى الصدفة، لذا لا يمكن إعادة فتح هذه الطرفية. أغلق علامة التبويب هذه.',
-    terminalDisconnectedBody:
-      'انقطع اتصال الطرفية. اضغط Enter لبدء صدفة جديدة؛ يُحفظ سجل التمرير.',
+    terminalDisconnectedBody: 'انقطع اتصال الطرفية. اضغط Enter لبدء صدفة جديدة؛ يُحفظ سجل التمرير.',
     addToChat: 'إضافة للمحادثة'
   },
   zones: {

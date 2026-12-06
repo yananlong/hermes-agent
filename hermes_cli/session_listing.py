@@ -85,6 +85,7 @@ def query_session_listing(
     search_query: str | None = None,
     limit: int = 10,
     exclude_sources: list[str] | None = None,
+    include_linked_pointers: bool = False,
     persistence: Any = None,
     order_by_last_active: bool = False,
 ) -> list[dict[str, Any]]:
@@ -95,8 +96,11 @@ def query_session_listing(
     restricts gateway callers to one lane before the DB limit applies. With ``search_query`` rows
     are filtered by title/id in SQL, ordered by recent activity, and unnamed sessions stay visible
     since an id match may be the only handle; ``order_by_last_active`` ranks a browse by lineage
-    activity too (the messaging picker, #114271). Rows are read through ``persistence`` (a storage
-    interface handle) when given, else through ``session_db``.
+    activity too (the messaging picker, #114271). ``include_linked_pointers`` also admits
+    foreign-transcript pointer rows created by another surface: their transcript lives in Codex /
+    Claude / Mistral, so this list can open them even though a different surface linked them.
+    Rows are read through ``persistence`` (a storage interface handle) when given, else through
+    ``session_db``.
     """
     search = (search_query or "").strip()
     if persistence is not None:
@@ -108,6 +112,7 @@ def query_session_listing(
             exclude_sources=tuple(exclude_sources or ()),
             search_text=search or None,
             order=SessionOrder.LAST_ACTIVE if search or order_by_last_active else SessionOrder.STARTED_AT,
+            include_linked_pointers=include_linked_pointers,
         ), SessionWindow(limit=max(limit * 4, limit)))
         rows = [entry.as_list_row() for entry in entries]
     else:
@@ -118,6 +123,7 @@ def query_session_listing(
             limit=max(limit * 4, limit),
             search_query=search or None,
             order_by_last_active=bool(search) or order_by_last_active,
+            include_linked_pointers=include_linked_pointers,
         )
     result: list[dict[str, Any]] = []
     for row in rows:

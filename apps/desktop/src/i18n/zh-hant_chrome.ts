@@ -193,6 +193,21 @@ export const zhHantChrome = {
     messageCount: count => `${count} 條訊息`,
     toolCallCount: count => `${count} 次工具調用`,
     row: {
+      useTerminalHandoff: "在 Hermes 主機上繼續…",
+      terminalHandoffTitle: "在 Hermes 主機的終端機中繼續此對話",
+      terminalHandoffInstructions: "連線到同一台 Hermes 主機，然後在終端機中貼上此命令。",
+      terminalHandoffOwnerWarning: "請先結束瀏覽器 TUI，並等待其完全關閉。",
+      terminalHandoffShellLabel: "Hermes 主機上的 shell",
+      terminalHandoffLoginShell: "SSH 登入 shell",
+      terminalHandoffZsh: "zsh（僅此次啟動）",
+      terminalHandoffBash: "bash（僅此次啟動）",
+      terminalHandoffShellNote: "可用的 shell 會在 Hermes 主機上偵測。",
+      terminalHandoffIdentityNote: "請使用執行 Hermes 的同一個作業系統使用者連線。",
+      terminalHandoffPathNote: "命令使用遠端 shell 的 PATH 中的 hermes。",
+      terminalHandoffLoading: "正在載入 Hermes 主機設定…",
+      terminalHandoffLoadFailed: "無法載入 Hermes 主機設定。",
+      terminalHandoffHomeUnsupported: "無法安全引用此 Hermes 家目錄路徑。",
+      terminalHandoffCopy: "複製繼續命令",
       pin: '釘選',
       unpin: '取消釘選',
       markUnread: '標記為未讀',
@@ -488,12 +503,9 @@ export const zhHantChrome = {
     terminalCloseAll: '全部關閉',
     terminalNewOn: '新增終端機於…',
     terminalGatewayRemoved: '已移除的閘道',
-    terminalGatewayRemovedBody:
-      '此終端機所在的閘道已被移除，無法重新開啟。請關閉此分頁。',
-    terminalGatewayNoShellBody:
-      '此閘道不提供 Shell 存取，此終端機無法重新開啟。請關閉此分頁。',
-    terminalDisconnectedBody:
-      '終端機已中斷連線。按 Enter 啟動新的 shell；捲動記錄會保留。',
+    terminalGatewayRemovedBody: '此終端機所在的閘道已被移除，無法重新開啟。請關閉此分頁。',
+    terminalGatewayNoShellBody: '此閘道不提供 Shell 存取，此終端機無法重新開啟。請關閉此分頁。',
+    terminalDisconnectedBody: '終端機已中斷連線。按 Enter 啟動新的 shell；捲動記錄會保留。',
     addToChat: '新增至聊天'
   },
 

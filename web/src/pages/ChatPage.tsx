@@ -23,19 +23,21 @@ import { WebglAddon } from "@xterm/addon-webgl";
 import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import { Button } from "@nous-research/ui/ui/components/button";
-import { Typography } from "@nous-research/ui/ui/components/typography/index";
 import { cn } from "@/lib/utils";
 import { PanelRight, RotateCcw, X } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { createPortal } from "react-dom";
 import { useNavigate, useSearchParams } from "react-router";
 
+import { ByotTerminalControls } from "@/components/ByotTerminalControls";
 import { ChatSidebar } from "@/components/ChatSidebar";
+import { MobileChatPanel } from "@/components/MobileChatPanel";
 import { ChatSessionList } from "@/components/ChatSessionList";
 import { usePageHeader } from "@/contexts/usePageHeader";
 import { useI18n } from "@/i18n";
 import { api } from "@/lib/api";
-import { readStoredWorkspace, writeStoredWorkspace } from "@/lib/chat-workspaces";
+import { readStoredWorkspace } from "@/lib/chat-workspaces";
+import { useProfileWorkspace } from "@/hooks/useProfileWorkspace";
+import { parseByotControlMessage, withByotTarget } from "@/lib/byot";
 import { latchChatActivation } from "@/lib/chat-activation";
 import { readChatPanelCollapsed, toggleChatPanelCollapsed } from "@/lib/chat-panel-collapsed";
 import { copyTextToClipboard } from "@/lib/clipboard";
@@ -93,11 +95,17 @@ import {
   type PtyBannerAction,
 } from "@/lib/pty-close-copy";
 import { ptyAttachToken } from "@/lib/pty-attach-token";
-import {
-  refitWhenTerminalFontLoads,
-  TERMINAL_FONT_FAMILY,
-} from "@/lib/terminal-font-refit";
+import { refitWhenTerminalFontLoads } from "@/lib/terminal-font-refit";
+import { useEmbeddedTerminalAppearance } from "@/hooks/useTerminalAppearance";
 import { generateChannelId } from "@/lib/chat-channel-id";
+import {
+  agentDisplayName,
+  capabilityHost,
+  isHostWritable,
+  storeBlockedReason,
+} from "@/lib/foreign-capability";
+import { useForeignCapability } from "@/lib/use-foreign-capability";
+import { useLinkedResume } from "@/lib/use-linked-resume";
 import { sendCopyLastCommand } from "@/lib/chat-copy-last";
 import { isUserInitiatedTerminalInput } from "@/lib/learn-handoff";
 import { useLearnHandoff } from "@/lib/use-learn-handoff";
@@ -161,6 +169,10 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
     setHasActivated((prev) => latchChatActivation(prev, isActive));
   }, [isActive]);
   const [searchParams, setSearchParams] = useSearchParams();
+  // BYOT (bring your own terminal): `?byot=<id>` attaches the Chat tab to an
+  // external terminal bridged via `hermes byot` (`/api/byot/host`) instead of
+  // spawning the embedded PTY — the connect effect dials `/api/pty?byot=<id>`.
+  const byotParam = searchParams.get("byot");
   // Lazy-init: the missing-token check happens at construction so the effect
   // body doesn't have to setState (React 19's set-state-in-effect rule).
   // In gated (OAuth) mode the server intentionally omits the session token —
@@ -255,6 +267,7 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
     const next = new URLSearchParams(searchParams);
 
     next.delete("resume");
+    next.delete("byot");
     forceFreshPtyRef.current = true;
     reconnectAttemptRef.current = 0;
     clearReconnectTimer();
@@ -267,6 +280,20 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
     setReconnectGaveUp(false);
     setPtyState("connecting");
     setReconnectNonce((n) => n + 1);
+  }, [clearReconnectTimer, searchParams, setSearchParams]);
+  const switchByot = useCallback((id: string | null) => {
+    const next = withByotTarget(searchParams, id);
+    forceFreshPtyRef.current = false;
+    reconnectAttemptRef.current = 0;
+    clearReconnectTimer();
+    blockedInputNoticeRef.current = false;
+    ptyInputLineRef.current = "";
+    mobileReplacementInputUntilRef.current = 0;
+    setBanner(null);
+    setBannerAction(null);
+    setReconnectGaveUp(false);
+    setPtyState("connecting");
+    setSearchParams(next, { replace: true });
   }, [clearReconnectTimer, searchParams, setSearchParams]);
   // Clear mobile-input tracking refs when the tab is hidden so stale state
   // from a previous /chat visit doesn't cause the mobile-replacement logic
@@ -329,37 +356,52 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
   // Sessions page relies on `/chat?resume=<id>` changing at runtime, so we must
   // treat the current resume target as part of the PTY identity and rebuild the
   // terminal session when it changes.
-  const resumeParam = searchParams.get("resume");
+  const embeddedResume = searchParams.get("resume");
+  const resumeParam = byotParam ? null : embeddedResume;
   // Profile-scoped chat: spawn the PTY under the globally selected
   // management profile. Changing it remounts the terminal (key below /
   // effect dep) so the user explicitly starts a fresh scoped session.
   const { profile: scopedProfile } = useProfileScope();
-  // Workspace a FRESH chat starts in (`/api/pty?cwd=`), persisted per
-  // management profile (a phone remembers the repo it drives). The connect
-  // effect reads storage directly, so changing the picker never respawns the
-  // live PTY: it applies on the next "New chat".
-  const [workspaceCwd, setWorkspaceCwdState] = useState(() =>
-    readStoredWorkspace(scopedProfile),
+  const appearanceRef = useEmbeddedTerminalAppearance(scopedProfile, termRef, hostRef, syncMetricsRef, true);
+  const [workspaceCwd, setWorkspaceCwd] = useProfileWorkspace(scopedProfile);
+  const embeddedChannel = useMemo(
+    () => generateChannelId(`${embeddedResume ?? ""}\0${scopedProfile}`),
+    [embeddedResume, scopedProfile],
   );
-  const setWorkspaceCwd = useCallback(
-    (next: string) => {
-      writeStoredWorkspace(scopedProfile, next);
-      setWorkspaceCwdState(next);
-    },
-    [scopedProfile],
-  );
-  // Profile switch: show that profile's remembered workspace (state, not an
-  // effect, so no cascading render).
-  const [workspaceProfile, setWorkspaceProfile] = useState(scopedProfile);
-  if (workspaceProfile !== scopedProfile) {
-    setWorkspaceProfile(scopedProfile);
-    setWorkspaceCwdState(readStoredWorkspace(scopedProfile));
-  }
-  const channel = useMemo(
-    () => generateChannelId(`${resumeParam ?? ""}\0${scopedProfile}`),
-    [resumeParam, scopedProfile],
-  );
+  const externalChannel = useMemo(() => generateChannelId(byotParam ?? ""), [byotParam]);
+  const channel = byotParam ? externalChannel : embeddedChannel;
   const learnHandoff = useLearnHandoff(isActive, channel);
+  // Linked foreign sessions (Codex / Claude / Mistral pointer rows) must never
+  // be spawned into a PTY here: the native tool owns their transcript, so a
+  // `?resume=<linked id>` target has nothing for a terminal to attach to. The
+  // check is a SINGLE-SESSION lookup (`GET /api/sessions/{id}`, which now
+  // stamps the same `*_linked` markers as the list), not the paged list — a
+  // linked row outside the first page, or any list error, used to read as an
+  // ordinary session and could still be resumed into a PTY.
+  //
+  // The answer is TRI-STATE and fails CLOSED: `verified` is only true when the
+  // gateway answered for this exact id. A 404 is definitive (no such stored
+  // row, so it cannot be a pointer → the ordinary resume path stays
+  // available); any other failure means we cannot prove the row is not a
+  // pointer, so no terminal is spawned for it.
+  const linked = useLinkedResume(resumeParam, scopedProfile);
+  const { blocked: linkedResumeBlocked } = linked;
+  const resumeOverlay = linked.overlay;
+  const linkedResumeReadOnly = linked.readOnly;
+  const linkedAgent = linked.agent;
+  const linkedResumeUnverifiedNote =
+    linked.unverified && !linkedAgent ? t.sessions.linkedResumeUnverified : null;
+  const linkedCapability = useForeignCapability(Boolean(linkedAgent), scopedProfile);
+  let linkedCapabilityNote: string | null = null;
+  if (linkedAgent) {
+    const linkedAgentLabel = agentDisplayName(linkedAgent);
+    const linkedHost = capabilityHost(linkedCapability) ?? t.sessions.linkedHostUnnamed;
+    if (storeBlockedReason(linkedCapability, linkedAgent)) {
+      linkedCapabilityNote = t.sessions.linkedHostStore(linkedAgentLabel, linkedHost);
+    } else if (isHostWritable(linkedCapability, linkedAgent)) {
+      linkedCapabilityNote = t.sessions.linkedHostWritable(linkedAgentLabel);
+    }
+  }
   const titleScope = `${channel}\0${reconnectNonce}`;
   const sessionTitle =
     sessionTitleState.scope === titleScope ? sessionTitleState.title : null;
@@ -502,6 +544,12 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
     // page. Sticky, so switching away from /chat keeps the PTY alive.
     if (!hasActivated) return;
 
+    // A linked foreign row (Codex / Claude / Mistral pointer) DOES open here: the embedded TUI is a
+    // canonical client that pages its native transcript and appends new turns to the same thread.
+    // What must still wait is an UNANSWERED lookup — spawning a PTY for a row we cannot vouch for is
+    // the bug this gate exists for, and a failed lookup stays refused (see linkedResumeBlocked).
+    if (linkedResumeBlocked || linked.pending) return;
+
     const host = hostRef.current;
     if (!host) return;
     // Captured once so the effect cleanup doesn't re-read the ref (which
@@ -521,8 +569,8 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
     const term = new Terminal({
       allowProposedApi: true,
       cursorBlink: true,
-      fontFamily: TERMINAL_FONT_FAMILY,
-      fontSize: terminalFontSizeForWidth(tierW0),
+      fontFamily: appearanceRef.current.fontFamily,
+      fontSize: terminalFontSizeForWidth(tierW0, appearanceRef.current.fontSize),
       lineHeight: terminalLineHeightForWidth(tierW0),
       letterSpacing: 0,
       fontWeight: "400",
@@ -928,7 +976,7 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
         return;
       }
       const w = terminalTierWidthPx(host);
-      const nextSize = terminalFontSizeForWidth(w);
+      const nextSize = terminalFontSizeForWidth(w, appearanceRef.current.fontSize);
       const nextLh = terminalLineHeightForWidth(w);
       const fontChanged =
         term.options.fontSize !== nextSize ||
@@ -1057,9 +1105,9 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
       });
     });
 
-    // The rAF fits above still measure the fallback font if JetBrains Mono
-    // hasn't swapped in yet (#92899).
-    const stopFontRefit = refitWhenTerminalFontLoads(term, syncTerminalMetrics);
+    // The rAF fits above may still measure a fallback while the selected
+    // font loads (#92899).
+    const stopFontRefit = refitWhenTerminalFontLoads(term, syncTerminalMetrics, undefined, appearanceRef.current.fontFamily);
 
     // WebSocket. In gated mode (``window.__HERMES_AUTH_REQUIRED__``) this
     // awaits a single-use ticket via /api/auth/ws-ticket before opening;
@@ -1197,20 +1245,26 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
     void (async () => {
       if (unmounting) return;
       const params: Record<string, string> = { channel };
-      if (resumeParam) params.resume = resumeParam;
-      if (forceFresh) params.fresh = "1";
-      // Picked workspace: only meaningful for a fresh chat (a resumed session
-      // keeps its own cwd); the server validates the directory exists.
-      const pickedWorkspace = resumeParam ? "" : readStoredWorkspace(scopedProfile);
-      if (pickedWorkspace) params.cwd = pickedWorkspace;
-      // Keep-alive identity: reattach to this tab's living PTY across
-      // refresh/transient drops. A forced-fresh start rotates the token so
-      // the previous keep-alive PTY is not reattached (registry reaps it).
-      params.attach = await ptyAttachToken(forceFresh);
-      // Profile-scoped chat: the PTY child gets HERMES_HOME pointed at the
-      // selected profile, so the conversation runs with that profile's model,
-      // skills, memory, and sessions (see web_server._resolve_chat_argv).
-      if (scopedProfile) params.profile = scopedProfile;
+      if (byotParam) {
+        // BYOT: attach to the external terminal instead of spawning a PTY —
+        // no resume/workspace/attach semantics apply to the embedded child.
+        params.byot = byotParam;
+      } else {
+        if (resumeParam) params.resume = resumeParam;
+        if (forceFresh) params.fresh = "1";
+        // Picked workspace: only meaningful for a fresh chat (a resumed session
+        // keeps its own cwd); the server validates the directory exists.
+        const pickedWorkspace = resumeParam ? "" : readStoredWorkspace(scopedProfile);
+        if (pickedWorkspace) params.cwd = pickedWorkspace;
+        // Keep-alive identity: reattach to this tab's living PTY across
+        // refresh/transient drops. A forced-fresh start rotates the token so
+        // the previous keep-alive PTY is not reattached (registry reaps it).
+        params.attach = await ptyAttachToken(forceFresh);
+        // Profile-scoped chat: the PTY child gets HERMES_HOME pointed at the
+        // selected profile, so the conversation runs with that profile's model,
+        // skills, memory, and sessions (see web_server._resolve_chat_argv).
+        if (scopedProfile) params.profile = scopedProfile;
+      }
 
       ticketTimer = setTimeout(() => {
         ticketTimer = null;
@@ -1329,6 +1383,7 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
           beginResumeReplay();
           return;
         }
+        if (parseByotControlMessage(ev.data)) return;
       }
       const text =
         typeof ev.data === "string"
@@ -1589,8 +1644,17 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
       }
     };
   }, [
-    hasActivated, channel, clearReconnectTimer, learnHandoff,
-    resumeParam, scopedProfile, reconnectNonce,
+    appearanceRef,
+    hasActivated,
+    channel,
+    clearReconnectTimer,
+    learnHandoff,
+    resumeParam,
+    byotParam,
+    scopedProfile,
+    reconnectNonce,
+    linkedResumeBlocked,
+    linked.pending,
   ]);
 
   // NS-434 follow-up: attach the visualViewport keyboard-inset listeners
@@ -1762,99 +1826,17 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
     ptyState,
     hydrating: resumeHydrating,
   });
-  const mobileModelToolsPortal =
-    isActive &&
-    narrow &&
-    portalRoot &&
-    createPortal(
-      <>
-        {mobilePanelOpen && (
-          <Button
-            ghost
-            aria-label={t.app.closeModelTools}
-            onClick={closeMobilePanel}
-            className={cn(
-              "fixed inset-0 z-[55] p-0 block",
-              "bg-black/60",
-            )}
-          />
-        )}
 
-        <div
-          id="chat-side-panel"
-          role="complementary"
-          aria-label={modelToolsLabel}
-          className={cn(
-            "font-mondwest fixed top-0 right-0 z-[60] flex h-dvh max-h-dvh w-64 min-w-0 flex-col antialiased",
-            "border-l border-current/20 text-midground",
-            "bg-background-base/95",
-            "transition-transform duration-200 ease-out",
-            "[background:var(--component-sidebar-background,var(--background-base))]",
-            "[clip-path:var(--component-sidebar-clip-path)]",
-            "[border-image:var(--component-sidebar-border-image)]",
-            mobilePanelOpen
-              ? "translate-x-0"
-              : "pointer-events-none translate-x-full",
-          )}
-        >
-          <div
-            className={cn(
-              "flex h-14 shrink-0 items-center justify-between gap-2 border-b border-current/20 px-5",
-            )}
-          >
-            <Typography
-              mondwest
-              className="text-display font-bold text-[1.125rem] leading-[0.95] tracking-[0.0525rem] text-midground"
-            >
-              {t.app.modelToolsSheetTitle}
-              <br />
-              {t.app.modelToolsSheetSubtitle}
-            </Typography>
-
-            <Button
-              ghost
-              size="icon"
-              onClick={closeMobilePanel}
-              aria-label={t.app.closeModelTools}
-              className="text-text-secondary hover:text-midground"
-            >
-              <X />
-            </Button>
-          </div>
-
-          <div
-            className={cn(
-              "min-h-0 flex-1 overflow-y-auto overflow-x-hidden",
-              "border-t border-current/10",
-            )}
-          >
-            <div className="border-b border-current/10 px-1 py-2">
-              <ChatSidebar
-                channel={channel}
-                profile={scopedProfile}
-                onDashboardNewSessionRequest={startFreshDashboardChat}
-                onSessionTitleChange={handleSessionTitleChange}
-              />
-            </div>
-            <ChatSessionList
-              activeSessionId={resumeParam}
-              isActive={isActive}
-              profile={scopedProfile}
-              onPicked={closeMobilePanel}
-              onNewChat={startFreshDashboardChat}
-              workspaceCwd={workspaceCwd}
-              onWorkspaceChange={setWorkspaceCwd}
-            />
-          </div>
-        </div>
-      </>,
-      portalRoot,
-    );
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-2">
       <PluginSlot name="chat:top" />
-      {mobileModelToolsPortal}
+      <ByotTerminalControls isActive={isActive} currentId={byotParam} onSelect={switchByot} />
+      <MobileChatPanel isActive={isActive} narrow={narrow} portalRoot={portalRoot}
+        mobilePanelOpen={mobilePanelOpen} closeMobilePanel={closeMobilePanel} modelToolsLabel={modelToolsLabel}
+        channel={channel} scopedProfile={scopedProfile} startFreshDashboardChat={startFreshDashboardChat}
+        handleSessionTitleChange={handleSessionTitleChange} resumeParam={resumeParam}
+        workspaceCwd={workspaceCwd} setWorkspaceCwd={setWorkspaceCwd} readOnly={linkedResumeReadOnly} />
 
       {visibleBanner && (
         <div
@@ -1937,6 +1919,48 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
             </div>
           )}
 
+          {/* The linked-flag lookup for this ?resume= target is still running:
+              nothing is known about the row yet, so show progress rather than
+              the verdict panel (which would be empty) or a terminal (which
+              might be a pointer row's). */}
+          {resumeOverlay === "loading" && (
+            <div
+              className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center"
+              role="status"
+              aria-live="polite"
+              aria-label={PTY_RESUME_LOADING_MESSAGE}
+            >
+              <div className="max-w-[min(28rem,calc(100vw-3rem))] border border-current/30 bg-black/80 px-4 py-3 text-center text-xs tracking-wide text-white/85 shadow-lg">
+                {PTY_RESUME_LOADING_MESSAGE}
+              </div>
+            </div>
+          )}
+
+          {/* Linked foreign sessions (Codex / Claude / Mistral pointer rows)
+              get no PTY — a pointer row has no Hermes transcript for one to
+              attach to — and neither does a resume target the gateway could
+              not confirm (fail closed). Only rendered for an answer we have. */}
+          {resumeOverlay === "blocked" && (
+            <div
+              role="alert"
+              className="absolute inset-0 z-30 flex flex-col items-center justify-center gap-3 bg-black/70 p-4"
+            >
+              <div className="max-w-[min(32rem,calc(100vw-3rem))] text-center text-sm tracking-wide text-white/85">
+                {linkedAgent ? t.sessions.linkedReadonlyWarning : linkedResumeUnverifiedNote}
+                {linkedCapabilityNote && (
+                  <span className="mt-2 block text-xs text-white/70">{linkedCapabilityNote}</span>
+                )}
+              </div>
+              <Button
+                onClick={startFreshDashboardChat}
+                prefix={<RotateCcw className="h-4 w-4" />}
+                aria-label={t.sessions.newChat}
+              >
+                {t.sessions.newChat}
+              </Button>
+            </div>
+          )}
+
           {/* NS-504: the agent process exited (e.g. `/exit` or a new session).
               Offer an in-place restart so the user never has to refresh the
               whole page to get a working chat back. */}
@@ -1949,7 +1973,7 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
               </div>
               <div className="flex flex-wrap justify-center gap-2">
                 <Button
-                  onClick={startFreshPty}
+                  onClick={byotParam ? startFreshDashboardChat : startFreshPty}
                   prefix={<RotateCcw className="h-4 w-4" />}
                   aria-label="Start a new chat session"
                 >
@@ -2025,6 +2049,7 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
               <ChatSidebar
                 channel={channel}
                 profile={scopedProfile}
+                readOnly={linkedResumeReadOnly}
                 onDashboardNewSessionRequest={startFreshDashboardChat}
                 onSessionTitleChange={handleSessionTitleChange}
               />

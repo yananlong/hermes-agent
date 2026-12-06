@@ -1052,6 +1052,8 @@ def _(rid, params: dict) -> dict:
     sid = params.get("session_id", "")
     if retired := _tools_mod("hermes_cli.commands").retired_command_notice(base):
         return _ok(rid, {"output": retired})  # renamed: runs nothing, no slash worker
+    if base in {"model", "reasoning", "fast", "personality", "codex-runtime"} and _session_is_codex_linked(session):
+        return _err(rid, 4002, "Manage this linked thread's settings in Codex before reopening it in Hermes")
     live_output = _live_slash_command_output(sid, session, base, arg)
     if live_output is not None:
         return _ok(rid, {"output": live_output or "(no output)"})

@@ -32,9 +32,9 @@ import { introFr } from './intro-fr'
 
 export const frOverrides = {
   gatewayGroupOpen: {
-    opening: "Ouverture de la discussion de groupe…",
-    lookupFailed: "Impossible de retrouver ce groupe sur la passerelle. Réessayez.",
-    missing: "Cette discussion de groupe n’existe plus."
+    opening: 'Ouverture de la discussion de groupe…',
+    lookupFailed: 'Impossible de retrouver ce groupe sur la passerelle. Réessayez.',
+    missing: 'Cette discussion de groupe n’existe plus.'
   },
   sharedMetrics: frSharedMetrics,
   inbox: frInbox,
@@ -313,6 +313,29 @@ export const frOverrides = {
     }
   },
   sessionImport: {
+    hostCapabilityChecking: 'Vérification de ce que cet hôte peut exécuter…',
+    hostCapabilityUnknown:
+      'Cette passerelle précède le contrôle des capacités de l’hôte ; les sessions liées restent donc en lecture seule ici.',
+    hostCapabilityError: 'Impossible de vérifier ce que cet hôte peut exécuter.',
+    hostCapabilityAvailable: (label: string) => `${label} est disponible ici`,
+    hostCapabilityStore: (label: string, host: string) =>
+      `Aucun stockage de sessions ${label} lisible sur ${host}.`,
+    hostCapabilityCli: (label: string, host: string) => `${label} n’est pas installé sur ${host}.`,
+    hostCapabilityBuild: (label: string) =>
+      `Cette passerelle ne peut pas encore poursuivre les fils ${label}.`,
+    hostCapabilityReadOnly: (label: string) =>
+      `L’envoi est en lecture seule dans cette version : elle ne peut pas encore ajouter de tours aux fils ${label}.`,
+    hostCapabilityWritable: (label: string) =>
+      `Les nouveaux messages sont ajoutés à ce fil ${label} sur l’hôte et y sont visibles par ${label}.`,
+    codexThreads: 'Ouvrir un fil Codex',
+    codexThreadsHelp: 'Continuez la même conversation Codex dans Hermes.',
+    codexHandoff: 'Fermez le fil dans les autres clients avant de continuer ici.',
+    codexCallbacksWarning:
+      'Cette session liée ne peut pas restaurer les outils définis par le client Codex d’origine, notamment les rappels de délégation d’Hermes. Les appels à ces outils seront refusés ou échoueront en toute sécurité.',
+    codexLink: 'Ouvrir le fil lié',
+    codexLinking: 'Ouverture du fil…',
+    codexLinkError: 'Impossible d’ouvrir ce fil Codex.',
+    codexNoThreads: 'Aucun fil Codex trouvé',
     title: 'Reprendre depuis une autre application',
     subtitle: 'Importez une conversation dans Hermes et reprenez là où vous en étiez.',
     action: 'Importer une session',
@@ -1044,6 +1067,10 @@ export const frOverrides = {
       terminalFontPlaceholder: 'MesloLGS NF ou une pile de polices CSS',
       terminalFontPreview: 'Aperçu des glyphes',
       terminalFontReset: 'Utiliser la valeur par défaut',
+      terminalFontSizeTitle: 'Taille de police du terminal',
+      terminalFontSizeDesc:
+        "Définit en pixels la taille du terminal intégré. S'applique aux panneaux de terminal du bureau et à la console web ; de 8 à 32.",
+      terminalFontSizeReset: 'Utiliser la taille par défaut',
       chatFontTitle: 'Police de la conversation',
       chatFontDesc:
         "Choisissez une police installée pour la conversation et le reste de l'application. Pratique pour des polices plus lisibles comme OpenDyslexic ; laissez vide pour utiliser celle du thème.",
@@ -2421,21 +2448,23 @@ export const frOverrides = {
       browserRealProfile: {
         label: 'Utiliser mon profil de navigateur réel',
         description:
-          'Copie les identifiants de connexion et les cookies de votre navigateur par défaut dans un instantané géré que l\'agent utilise pour naviguer, et connecte aussi le navigateur intégré avec eux. Votre profil actif n\'est jamais ouvert directement. S\'applique aux nouvelles sessions.',
+          "Copie les identifiants de connexion et les cookies de votre navigateur par défaut dans un instantané géré que l'agent utilise pour naviguer, et connecte aussi le navigateur intégré avec eux. Votre profil actif n'est jamais ouvert directement. S'applique aux nouvelles sessions.",
         enabledTitle: 'Navigation avec le profil réel activée',
         enabledMessage: 'Les nouvelles sessions utiliseront un instantané de votre profil de navigateur par défaut.',
         disabledTitle: 'Navigation avec le profil réel désactivée',
         disabledMessage:
-          'L\'instantané du profil sera supprimé et le navigateur intégré en sera déconnecté ; les nouvelles sessions utiliseront un navigateur vierge.',
+          "L'instantané du profil sera supprimé et le navigateur intégré en sera déconnecté ; les nouvelles sessions utiliseront un navigateur vierge.",
         failedSave: "Impossible d'enregistrer le paramètre du profil réel",
         reimportSignins: 'Réimporter les connexions',
         signinsImportedTitle: 'Connexions du navigateur intégré',
-        signinsImported: count => `Navigateur intégré connecté avec ${count} cookie${count === 1 ? '' : 's'} de votre profil de navigateur.`,
-        signinsRemote: 'Ce backend s\'exécute sur une autre machine, son profil de navigateur n\'est donc pas importé dans le navigateur intégré.',
-        signinsFailed: 'Impossible d\'importer les connexions dans le navigateur intégré',
+        signinsImported: count =>
+          `Navigateur intégré connecté avec ${count} cookie${count === 1 ? '' : 's'} de votre profil de navigateur.`,
+        signinsRemote:
+          "Ce backend s'exécute sur une autre machine, son profil de navigateur n'est donc pas importé dans le navigateur intégré.",
+        signinsFailed: "Impossible d'importer les connexions dans le navigateur intégré",
         prompt: {
           title: 'Restez connecté à vos sites',
-          body: 'Autorisez Hermes à naviguer avec un instantané de votre profil de navigateur par défaut afin que les sites s\'ouvrent avec vos sessions déjà connectées, pour l\'agent et dans le navigateur intégré.',
+          body: "Autorisez Hermes à naviguer avec un instantané de votre profil de navigateur par défaut afin que les sites s'ouvrent avec vos sessions déjà connectées, pour l'agent et dans le navigateur intégré.",
           bulletSnapshot: 'Les cookies et identifiants de connexion sont copiés dans un instantané géré.',
           bulletLiveProfile: "Votre profil de navigateur actif n'est jamais ouvert directement.",
           bulletLocal: 'Rien ne quitte cet ordinateur.',
@@ -3043,7 +3072,8 @@ export const frOverrides = {
     relayLink: {
       title: 'Team Gateway',
       badge: 'Aucun jeton de bot requis',
-      intro: (platform: string) => `${platform} atteint cet agent via le bot Hermes partagé. Associez votre compte ${platform} et écrivez au bot pour parler à votre agent.`,
+      intro: (platform: string) =>
+        `${platform} atteint cet agent via le bot Hermes partagé. Associez votre compte ${platform} et écrivez au bot pour parler à votre agent.`,
       link: (platform: string) => `Associer ${platform}`,
       linkAnother: (platform: string) => `Associer un autre compte ${platform}`,
       linkedAccounts: 'Comptes associés',
@@ -3061,10 +3091,12 @@ export const frOverrides = {
       refused: (platform: string) => `${platform} a refusé l’association. Demandez un nouveau code et réessayez.`,
       qrAlt: (platform: string) => `Code QR du bot ${platform} partagé`,
       managed: 'Géré par Team Gateway',
-      managedNote: (platform: string) => `Team Gateway assure la messagerie sur cette instance : le gateway désactive donc la connexion directe ${platform} à chaque démarrage. Pour l’utiliser en plus du relais, définissez GATEWAY_RELAY_ALLOW_DIRECT_PLATFORMS=true dans l’environnement du gateway (une connexion directe empêche l’instance de descendre à zéro et peut livrer les messages deux fois).`,
+      managedNote: (platform: string) =>
+        `Team Gateway assure la messagerie sur cette instance : le gateway désactive donc la connexion directe ${platform} à chaque démarrage. Pour l’utiliser en plus du relais, définissez GATEWAY_RELAY_ALLOW_DIRECT_PLATFORMS=true dans l’environnement du gateway (une connexion directe empêche l’instance de descendre à zéro et peut livrer les messages deux fois).`,
       managedIntro: 'Les comptes de cet agent se lient depuis Nous Portal.',
       openPortal: 'Lier des comptes dans Nous Portal',
-      noNewAccount: (platform: string) => `Le code n’est plus actif et aucun nouveau compte n’est apparu. Si votre compte ${platform} n’est pas listé, obtenez un nouveau code et réessayez.`
+      noNewAccount: (platform: string) =>
+        `Le code n’est plus actif et aucun nouveau compte n’est apparu. Si votre compte ${platform} n’est pas listé, obtenez un nouveau code et réessayez.`
     },
     telegramQr: {
       title: 'Choisissez comment connecter votre bot Telegram',
@@ -3755,6 +3787,21 @@ export const frOverrides = {
     messageCount: count => `${count} ${count === 1 ? 'message' : 'messages'}`,
     toolCallCount: count => `${count} ${count === 1 ? "appel d'outil" : "appels d'outil"}`,
     row: {
+      useTerminalHandoff: "Reprendre sur l’hôte Hermes…",
+      terminalHandoffTitle: "Reprendre cette conversation dans un terminal sur l’hôte Hermes",
+      terminalHandoffInstructions: "Connectez-vous au même hôte Hermes, puis collez cette commande dans le terminal.",
+      terminalHandoffOwnerWarning: "Quittez d’abord la TUI du navigateur et attendez sa fermeture.",
+      terminalHandoffShellLabel: "Shell sur l’hôte Hermes",
+      terminalHandoffLoginShell: "Shell de connexion SSH",
+      terminalHandoffZsh: "zsh (pour ce lancement uniquement)",
+      terminalHandoffBash: "bash (pour ce lancement uniquement)",
+      terminalHandoffShellNote: "Les shells disponibles sont détectés sur l’hôte Hermes.",
+      terminalHandoffIdentityNote: "Connectez-vous avec le même utilisateur système que celui qui exécute Hermes.",
+      terminalHandoffPathNote: "La commande utilise hermes depuis le PATH du shell distant.",
+      terminalHandoffLoading: "Chargement des paramètres de l’hôte Hermes…",
+      terminalHandoffLoadFailed: "Impossible de charger les paramètres de l’hôte Hermes.",
+      terminalHandoffHomeUnsupported: "Ce chemin Hermes ne peut pas être cité de manière sûre.",
+      terminalHandoffCopy: "Copier la commande de reprise",
       pin: 'Épingler',
       unpin: 'Désépingler',
       markUnread: 'Marquer comme non lue',
@@ -4953,6 +5000,9 @@ export const frOverrides = {
     thread: {
       loadingSession: 'Chargement de la session',
       showEarlier: 'Afficher les messages précédents',
+      historyChanged: "L’historique a changé. Rechargez-le pour afficher les messages précédents.",
+      historyLoadFailed: "Impossible de charger les messages précédents. Réessayez.",
+      reloadHistory: "Recharger l’historique",
       loadingResponse: 'Hermes charge une réponse',
       loadingLocalModel: model => `Chargement de ${model} en mémoire`,
       processingPrompt: "Traitement de l'invite",
@@ -5282,6 +5332,33 @@ export const frOverrides = {
       outputAlt: "Sortie de l'outil",
       rawResponse: 'Réponse brute',
       copyActivity: "Copier l'activité",
+      codexSubagentActivity: {
+        openTrace: 'Ouvrir la trace du sous-agent',
+        traceTitle: 'Trace du sous-agent Codex',
+        traceDescription: 'Messages en lecture seule, résumés du raisonnement et activité des outils de ce sous-agent.',
+        traceUnavailable: 'Trace du sous-agent indisponible',
+        loading: 'Chargement de la trace…',
+        loadFailed: 'Impossible de charger cette trace.',
+        retry: 'Réessayer',
+        close: 'Retour à la conversation',
+        backToParent: 'Retour à la trace parente',
+        empty: 'Aucune entrée de trace reçue.',
+        waiting: 'En attente de la trace du sous-agent…',
+        updating: 'Mise à jour de la trace en direct…',
+        assistantRole: 'Codex',
+        userRole: 'Demande',
+        systemRole: 'Système',
+        reasoningSummary: 'Résumé du raisonnement',
+        arguments: 'Arguments',
+        result: 'Résultat',
+        unknownKind: 'Activité',
+        kinds: {
+          started: 'Démarré',
+          interacted: 'En activité',
+          interrupted: 'Interrompu',
+          completed: 'Terminé'
+        }
+      },
       recoveredOne: 'Récupéré après 1 étape échouée',
       recoveredMany: count => `Récupéré après ${count} étapes échouées`,
       failedOne: '1 étape a échoué',

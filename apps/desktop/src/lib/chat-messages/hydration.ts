@@ -1,5 +1,7 @@
 import { skillInvocationText } from '@hermes/shared'
 
+import { CODEX_SUBAGENT_ACTIVITY_TOOL, splitLegacyCodexSubagentActivity } from '@/lib/codex-subagent-activity'
+
 import { formatRefValue } from '@/components/assistant-ui/directive-text'
 import { splitLeadingAttachmentRefs } from '@/components/assistant-ui/reference-kinds'
 import { extractImageRefs } from '@/lib/embedded-images'
@@ -399,10 +401,41 @@ function timelineDisplayContent(message: SessionMessage, content: string): strin
   return content
 }
 
+
+// Legacy linked-Codex rows persisted the subagent-activity marker inline in the reply
+// text (pre-dating the event projector). Split it into text and activity tool parts so
+// those threads still render their nested agent activity (see codex-subagent-activity.ts).
+function legacyActivityParts(reply: string, timestamp: number | undefined): ChatMessagePart[] {
+  return splitLegacyCodexSubagentActivity(reply).flatMap((segment, segmentIndex) => {
+    if (segment.type === 'text') {
+      return segment.text ? [assistantTextPart(segment.text, timestamp)] : []
+    }
+    const args = {
+      kind: segment.activity.kind,
+      agent_thread_id: segment.activity.agentThreadId,
+      model: segment.activity.model,
+      reasoning_effort: segment.activity.reasoningEffort
+    }
+    const activityPart = toolPartFromStoredCall(
+      {
+        id: segment.id || `codex_subAgentActivity_legacy_${segmentIndex}`,
+        function: { name: CODEX_SUBAGENT_ACTIVITY_TOOL, arguments: JSON.stringify(args) }
+      },
+      segmentIndex,
+      timestamp
+    )
+    return [{ ...activityPart, completedAt: timestamp, result: '' } as ChatMessagePart]
+  })
+}
+
 export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
   const result: ChatMessage[] = []
   let pendingToolParts: ChatMessagePart[] = []
   let pendingToolTimestamp: number | undefined
+  // Native row id of the first linked-Codex tool row in the pending batch: folded
+  // tool parts id as codex:<row> so a native transcript page anchors on the same
+  // row the backend stored (linked threads read pages by native row id).
+  let pendingNativeRowId: string | undefined
   // Backend rows the pending batch stands for. The fold merges a turn's tool
   // rows into one message, and the store's older-page offset is counted in
   // backend rows, so the folded message has to report how many it covers
@@ -444,6 +477,7 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
   const clearPendingTools = () => {
     pendingToolParts = []
     pendingToolTimestamp = undefined
+    pendingNativeRowId = undefined
     pendingToolRows = 0
   }
 
@@ -535,7 +569,7 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
 
     if (!appendPartsToActiveAssistant(pendingToolParts, pendingToolTimestamp)) {
       result.push({
-        id: `${pendingToolTimestamp || Date.now()}-${index}-tools`,
+        id: pendingNativeRowId ? `codex:${pendingNativeRowId}` : `${pendingToolTimestamp || Date.now()}-${index}-tools`,
         role: 'assistant',
         parts: pendingToolParts,
         durableComplete: false,
@@ -580,6 +614,7 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
       if (isTodoToolName(message.tool_name) && !pairedTodoResult(message)) {
         pendingToolParts = [...pendingToolParts, storedToolMessagePart(message, index)]
         pendingToolTimestamp ??= message.timestamp
+        pendingNativeRowId ??= message.codex_native_row_id
         pendingToolRows += 1
 
         return
@@ -600,6 +635,7 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
 
       pendingToolParts = [...pendingToolParts, storedToolMessagePart(message, index)]
       pendingToolTimestamp ??= message.timestamp
+      pendingNativeRowId ??= message.codex_native_row_id
       pendingToolRows += 1
 
       return
@@ -667,7 +703,9 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
 
     if (reply) {
       parts.push(
-        displayRole === 'assistant' ? assistantTextPart(reply, message.timestamp) : textPart(reply, message.timestamp)
+        ...(displayRole === 'assistant'
+          ? legacyActivityParts(reply, message.timestamp)
+          : [textPart(reply, message.timestamp)])
       )
     }
 

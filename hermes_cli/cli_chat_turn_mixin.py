@@ -26,7 +26,7 @@ from hermes_cli.cli_abandoned_turn import (
     AbandonedTurn, adopt_turn_state, defer_message, deliver_leftover_steer, stamp_settled_session,
     wait_for_abandoned_turn,
 )
-from hermes_cli.cli_agent_setup_mixin import _retire_agent
+from hermes_cli.cli_agent_setup_mixin import _bound_to_linked_codex_thread, _retire_agent
 
 
 def _program_outcome(result):
@@ -238,7 +238,7 @@ class CLIChatTurnMixin:
                 defer_message(self, message, images, voice_input)
                 return None
 
-        if not self._ensure_runtime_credentials():
+        if not (_bound_to_linked_codex_thread(self) or self._ensure_runtime_credentials()):
             return None
 
         turn_route = self._resolve_turn_agent_config(message)
@@ -342,15 +342,15 @@ class CLIChatTurnMixin:
             return message
         text = message if isinstance(message, str) else ""
         try:
-            from agent.image_routing import build_native_content_parts, decide_image_input_mode
+            from agent.image_routing import build_native_content_parts, decide_image_input_mode_for_agent
             from hermes_cli.config import load_config
 
             _img_model = (_split_model_config_default(self.model)[0]
                           if isinstance(self.model, dict) else str(self.model or ""))
             _img_provider = (_split_model_config_default(self.provider)[1]
                              if isinstance(self.provider, dict) else str(self.provider or ""))
-            _img_mode = decide_image_input_mode(
-                _img_provider.strip(), _img_model.strip(), load_config(),
+            _img_mode = decide_image_input_mode_for_agent(
+                self.agent, _img_provider.strip(), _img_model.strip(), load_config(),
                 requested_provider=(self.requested_provider or "").strip(),
             )
         except Exception as _img_exc:
