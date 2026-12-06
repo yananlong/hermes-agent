@@ -286,7 +286,9 @@ def test_messages_route_caps_linked_foreign_history_payload(web_store, monkeypat
     assert [m["content"] for m in oldest.json()["messages"]] == [
         c for i in range(5) for c in (f"q{i}", f"a{i}")]
     assert oldest.json()["pagination"]["returned"] == 10
-    assert len(calls) == 1, "oldest window must stop paging once covered (100-row native pages)"
+    # Claude's reader pages BACKWARDS (newest page first), so an oldest window walks to the
+    # transcript top: 600 rows / 100-row pages = 6 reads. The payload stays bounded by the window.
+    assert len(calls) == 6, "oldest window must walk the backwards reader to the top"
 
     # Latest window: the newest 10 rows of the huge thread, still bounded by the limit.
     calls.clear()

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 
-from tools.ansi_strip import sanitize_display_text
+from utils.text import sanitize_display_text
 
 
 def _segments(text):

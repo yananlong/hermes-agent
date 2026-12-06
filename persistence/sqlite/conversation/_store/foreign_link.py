@@ -79,6 +79,17 @@ def linked_foreign_message_count_filter(min_message_count: int) -> tuple[str, li
     return "s.message_count >= ?", [min_message_count] if min_message_count > 0 else []
 
 
+def linked_foreign_message_count_disjunct() -> str:
+    """The linked-pointer escape as a bare `` OR ...`` disjunct, to OR into another
+    ``s.message_count`` floor clause (e.g. the compression-lineage floor in sessions.py).
+    Two AND-ed floor clauses would each drop the row class the other admits."""
+    clauses = " OR ".join(
+        _sql_json_extract("s.model_config", f"$.{flag}") + " = 1"
+        for flag in linked_foreign_config_flags()
+    )
+    return f" OR {clauses}"
+
+
 def linked_pointer_sql(alias: str = "s") -> str:
     """``alias`` predicate matching any foreign-transcript pointer row (Codex, Claude, Mistral).
 

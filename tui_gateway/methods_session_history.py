@@ -60,16 +60,19 @@ def _read_linked_foreign_full(agent: str, native_id: str, *, profile_home=None) 
         from hermes_cli.mistral_linked_threads import read_mistral_history as read_page
     else:
         raise ValueError(f"Unknown linked foreign agent: {agent}")
-    rows, cursor, seen = [], None, set()
+    # Pages arrive NEWEST-FIRST (each page's rows are oldest-first inside): the first call
+    # serves the most recent rows and each next_cursor walks older. Collect pages, then emit
+    # oldest page first so the transcript reads in true order.
+    pages, cursor, seen = [], None, set()
     while True:
         page = read_page(native_id, cursor=cursor, limit=100, profile_home=profile_home)
         messages = page.get("messages") if isinstance(page, dict) else None
         if not isinstance(messages, list):
             raise ValueError(f"Linked {agent} history returned an invalid page")
-        rows.extend(row for row in messages if isinstance(row, dict))
+        pages.append([row for row in messages if isinstance(row, dict)])
         cursor = page.get("next_cursor")
         if cursor is None:
-            return rows
+            return [row for page in reversed(pages) for row in page]
         if not isinstance(cursor, str) or cursor in seen:
             raise ValueError(f"Linked {agent} history returned an invalid cursor")
         seen.add(cursor)
