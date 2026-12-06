@@ -723,10 +723,11 @@ def _linked_foreign_history_source(store, session_id: str):
     from hermes_cli.mistral_linked_history import linked_mistral_session_id
     if native_id := linked_claude_session_id(store, session_id):
         from hermes_cli import claude_linked_threads
-        return "Claude", native_id, claude_linked_threads.read_claude_history
+        # Claude pages backwards (newest page first; rows oldest-first inside a page).
+        return "Claude", native_id, claude_linked_threads.read_claude_history, True
     if native_id := linked_mistral_session_id(store, session_id):
         from hermes_cli import mistral_linked_threads
-        return "Mistral", native_id, mistral_linked_threads.read_mistral_history
+        return "Mistral", native_id, mistral_linked_threads.read_mistral_history, False
     return None
 
 
@@ -738,7 +739,7 @@ _LINKED_FOREIGN_PAGE_ROWS = 100
 
 
 def _read_linked_foreign_history(reader, native_id: str, *, limit: int, offset: int,
-                                 latest: bool, profile_home) -> list:
+                                 latest: bool, profile_home, pages_newest_first: bool = False) -> list:
     """Page one linked foreign transcript into the same row list the Codex branch returns.
 
     The native readers page by cursor with a hard 100-row cap per page (and re-read the
@@ -752,7 +753,11 @@ def _read_linked_foreign_history(reader, native_id: str, *, limit: int, offset: 
     if limit == 0:
         return []
     window = offset + limit
-    rows: list = []
+    # A backwards reader (Claude) serves pages newest-first (each page oldest-first inside);
+    # a forward reader (Mistral) serves oldest-first pages directly. Collect pages, reorder a
+    # backwards walk into reading order, then slice — the payload stays bounded by the window.
+    pages: list[list] = []
+    covered = 0
     cursor = None
     seen: set = set()
     while True:
@@ -761,15 +766,20 @@ def _read_linked_foreign_history(reader, native_id: str, *, limit: int, offset: 
         page_rows = page.get("messages")
         if not isinstance(page_rows, list):
             raise ValueError("The linked native history returned an invalid page")
-        rows.extend(page_rows)
-        if latest and len(rows) > window:
-            del rows[:len(rows) - window]  # retain only the trailing window
+        pages.append(page_rows)
+        covered += len(page_rows)
         cursor = page.get("next_cursor")
         if cursor is None or not isinstance(cursor, str) or cursor in seen:
             break
         seen.add(cursor)
-        if not latest and len(rows) >= window:
+        # A forward reader: the oldest window is covered from the first pages — stop early.
+        # A backwards reader: the OLDEST rows live at the cursor end (the transcript top), so
+        # an oldest/offset window can only be served after walking there; the walk is bounded
+        # by the transcript itself (100-row pages) and the payload stays bounded by the window.
+        if not latest and not pages_newest_first and covered >= window:
             break  # the requested window is covered; stop paging a huge transcript
+    ordered = [row for page in (reversed(pages) if pages_newest_first else pages) for row in page]
+    rows = ordered if not latest or len(ordered) <= window else ordered[len(ordered) - window:]
     if latest:
         end = len(rows) - offset
         start = max(0, end - limit)
@@ -925,11 +935,11 @@ async def get_session_messages(
                 raise HTTPException(status_code=503, detail="Unable to load linked Codex history") from exc
             return sid, _limit, messages
         if foreign:
-            label, native_id, reader = foreign
+            label, native_id, reader, pages_newest_first = foreign
             try:
                 messages = _read_linked_foreign_history(
                     reader, native_id, limit=_limit, offset=offset, latest=latest_page,
-                    profile_home=_history_profile_home(profile))
+                    profile_home=_history_profile_home(profile), pages_newest_first=pages_newest_first)
             except Exception as exc:
                 _log.warning("Unable to load linked %s history for session %s: %s", label, sid, exc)
                 raise HTTPException(status_code=503, detail=f"Unable to load linked {label} history") from exc

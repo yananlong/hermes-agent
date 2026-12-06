@@ -173,10 +173,15 @@ def _session_filter_where(
         (f"s.source NOT IN ({_session_ids_placeholders(exclude_sources or ())})", exclude_sources or []),
         (_cwd_prefix_clause(cwd_prefix) if cwd_prefix else ("", [])),
         (_workspace_key_clause(workspace_key) if workspace_key else ("", [])),
-        (_LINEAGE_MESSAGE_FLOOR_SQL, [min_message_count] * 2 if min_message_count > 0 else []),
-        # Include an empty pointer in the sidebar because the transcript is in the native
-        # tool (Codex/Claude/Mistral).
-        _foreign_link().linked_foreign_message_count_filter(min_message_count),
+        # Message floor: counts the compression lineage, AND admits an empty linked-pointer
+        # row because its transcript lives in the native tool (Codex/Claude/Mistral) — but only
+        # at the one-message floor, the level at which a sidebar list shows "sessions with
+        # anything to open". One OR-joined clause; two AND-ed clauses would each drop the
+        # row class the other admits, and admitting pointers above the floor would break the
+        # min=2 contract (a pointer row never has messages of its own).
+        (_LINEAGE_MESSAGE_FLOOR_SQL + (_foreign_link().linked_foreign_message_count_disjunct()
+                                       if min_message_count == 1 else ""),
+         [min_message_count] * 2 if min_message_count > 0 else []),
     ):
         if values:
             where.append(clause)

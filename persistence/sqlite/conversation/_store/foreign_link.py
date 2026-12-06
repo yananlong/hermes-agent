@@ -67,12 +67,19 @@ def is_linked_foreign_config(model_config: Any) -> bool:
 def linked_foreign_message_count_filter(min_message_count: int) -> tuple[str, list[int]]:
     """Keep linked pointer rows visible when a list requests at least one transcript message."""
     if min_message_count == 1:
-        clauses = " OR ".join(
-            _sql_json_extract("s.model_config", f"$.{flag}") + " = 1"
-            for flag in linked_foreign_config_flags()
-        )
-        return f"(s.message_count >= ? OR {clauses})", [min_message_count]
+        return f"(s.message_count >= ?{linked_foreign_message_count_disjunct()})", [min_message_count]
     return "s.message_count >= ?", [min_message_count] if min_message_count > 0 else []
+
+
+def linked_foreign_message_count_disjunct() -> str:
+    """The linked-pointer escape as a bare `` OR ...`` disjunct, to OR into another
+    ``s.message_count`` floor clause (e.g. the compression-lineage floor in sessions.py).
+    Two AND-ed floor clauses would each drop the row class the other admits."""
+    clauses = " OR ".join(
+        _sql_json_extract("s.model_config", f"$.{flag}") + " = 1"
+        for flag in linked_foreign_config_flags()
+    )
+    return f" OR {clauses}"
 
 
 def linked_pointer_sql(alias: str = "s") -> str:
