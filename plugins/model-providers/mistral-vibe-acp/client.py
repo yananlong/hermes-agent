@@ -198,6 +198,7 @@ class VibeACPClient(ACPClient):
         tools: list[dict[str, Any]] | None = None,
         tool_choice: Any = None,
         stream: bool = False,
+        stream_options: dict[str, Any] | None = None,
         reasoning_effort: str | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
@@ -209,6 +210,14 @@ class VibeACPClient(ACPClient):
                 "Mistral Vibe structured ACP does not support these Chat Completions options: "
                 + ", ".join(unsupported)
             )
+        if stream_options is not None and (
+            not stream
+            or not isinstance(stream_options, dict)
+            or set(stream_options) - {"include_usage"}
+            or ("include_usage" in stream_options and not isinstance(stream_options["include_usage"], bool))
+        ):
+            raise ValueError("Mistral Vibe structured ACP supports only stream_options.include_usage")
+        include_usage = stream_options.get("include_usage", False) if stream_options is not None else True
         requested_model = str(model or "").strip()
         if requested_model == self.placeholder_model:
             requested_model = ""
@@ -227,6 +236,7 @@ class VibeACPClient(ACPClient):
                     stream=live,
                 ),
                 requested_model or self.placeholder_model,
+                include_usage=include_usage,
             )
         return self._complete(
             requested_model=requested_model,

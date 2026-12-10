@@ -471,6 +471,37 @@ def test_fake_acp_round_trip_uses_exact_session_model_and_effort(tmp_path: Path,
 
 
 @pytest.mark.skipif(not VIBE_AVAILABLE, reason="Vibe 3.2.1 protocol package is not installed")
+@pytest.mark.parametrize("include_usage", [True, False])
+def test_stream_accepts_hermes_usage_request_and_preserves_tool_calls(tmp_path: Path, monkeypatch, include_usage):
+    _plugin_package()
+    from hermes_vibe_acp.client import VibeACPClient
+
+    script, log_path = _fake_acp_server(tmp_path)
+    _isolate_child_home(monkeypatch, tmp_path)
+    client = VibeACPClient(acp_command=sys.executable, acp_args=[str(script), str(log_path)])
+    try:
+        stream = client.chat.completions.create(
+            model="mistral-medium-3.5",
+            messages=[{"role": "user", "content": "delegate this"}],
+            tools=[_schema()],
+            stream=True,
+            stream_options={"include_usage": include_usage},
+            timeout=20,
+        )
+        chunks = list(stream)
+    finally:
+        client.close()
+
+    calls = [call for chunk in chunks for choice in chunk.choices
+             for call in getattr(choice.delta, "tool_calls", None) or []]
+    assert [(call.id, call.function.name) for call in calls] == [("call-vibe-123", "delegate_task")]
+    if include_usage:
+        assert chunks[-1].usage.total_tokens == 49
+    else:
+        assert all(chunk.usage is None for chunk in chunks)
+
+
+@pytest.mark.skipif(not VIBE_AVAILABLE, reason="Vibe 3.2.1 protocol package is not installed")
 def test_live_stream_cancels_only_its_child_and_leaves_concurrent_sibling_running(tmp_path: Path, monkeypatch):
     _plugin_package()
     from hermes_vibe_acp.client import VibeACPClient
@@ -522,6 +553,12 @@ def test_chat_options_and_content_that_cannot_be_represented_fail_before_spawn(t
         client.chat.completions.create(
             messages=[{"role": "user", "content": "json please"}],
             response_format={"type": "json_object"},
+        )
+    with pytest.raises(ValueError, match="stream_options"):
+        client.chat.completions.create(
+            messages=[{"role": "user", "content": "hello"}],
+            stream=True,
+            stream_options={"include_usage": True, "unknown": True},
         )
     with pytest.raises(ValueError, match="cannot represent|text-only"):
         client.chat.completions.create(

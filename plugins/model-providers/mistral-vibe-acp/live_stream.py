@@ -14,12 +14,13 @@ _END = object()
 
 
 class LiveStream:
-    def __init__(self, run, model: str) -> None:
+    def __init__(self, run, model: str, *, include_usage: bool = True) -> None:
         self._queue: Queue[Any] = Queue()
         self._lock = Lock()
         self._closed = False
         self._cancel = None
         self._model = model
+        self._include_usage = include_usage
         self._text: list[str] = []
         self._reasoning: list[str] = []
         context = copy_context()
@@ -50,6 +51,8 @@ class LiveStream:
             if hasattr(delta, "reasoning"):
                 delta.reasoning = final_reasoning[len(sent_reasoning):] or None
             for chunk in chunks:
+                if not chunk.choices and not self._include_usage:
+                    continue
                 self._send(chunk)
         except Exception as exc:
             self._send(exc)
