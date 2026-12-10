@@ -75,21 +75,9 @@ def _json_object(raw: Any, label: str) -> tuple[str, dict[str, Any]]:
     return raw, value
 
 
-def messages_to_vibe(rows: list[Any]) -> list[Any]:
-    """Build Vibe Rust protocol messages without flattening tool calls/results."""
-    from mistralai_vibe_local_harness.protocol import (
-        RustAssistantMessage,
-        RustJsonToolArguments,
-        RustModelToolCallPart,
-        RustReasoningPart,
-        RustReasoningTextContent,
-        RustSystemMessage,
-        RustTextContentBlock,
-        RustToolMessage,
-        RustUserMessage,
-    )
-
-    out: list[Any] = []
+def normalized_messages(rows: list[Any]) -> list[dict[str, Any]]:
+    """Validate in Hermes and describe the Vibe messages using plain JSON values."""
+    out: list[dict[str, Any]] = []
     call_names: dict[str, str] = {}
     for index, raw_row in enumerate(rows):
         row = _mapping(raw_row, f"message {index}")
@@ -97,10 +85,10 @@ def messages_to_vibe(rows: list[Any]) -> list[Any]:
         content = row.get("content")
         if role in ("system", "developer"):
             _reject_fields(row, {"role", "content"}, f"{role} message")
-            out.append(RustSystemMessage(content=[RustTextContentBlock(text=_text(content, str(role)))]))
+            out.append({"role": "system", "content": [{"type": "text", "text": _text(content, str(role))}]})
         elif role == "user":
             _reject_fields(row, {"role", "content"}, "user message")
-            out.append(RustUserMessage(content=[RustTextContentBlock(text=_text(content, "user"))]))
+            out.append({"role": "user", "content": [{"type": "text", "text": _text(content, "user")}]})
         elif role == "assistant":
             _reject_fields(
                 row,
@@ -110,12 +98,12 @@ def messages_to_vibe(rows: list[Any]) -> list[Any]:
             parts: list[Any] = []
             text = _text(content, "assistant")
             if text:
-                parts.append(RustTextContentBlock(text=text))
+                parts.append({"type": "text", "text": text})
             reasoning = row.get("reasoning_content") or row.get("reasoning")
             if reasoning:
                 if not isinstance(reasoning, str):
                     raise UnsupportedPayload("Vibe ACP accepts plain-text assistant reasoning only")
-                parts.append(RustReasoningPart(content=[RustReasoningTextContent(text=reasoning)]))
+                parts.append({"type": "reasoning", "content": [{"type": "text", "text": reasoning}]})
             if row.get("reasoning_details") is not None:
                 raise UnsupportedPayload("Vibe ACP cannot replay Hermes reasoning_details")
             if row.get("function_call") is not None:
@@ -129,15 +117,14 @@ def messages_to_vibe(rows: list[Any]) -> list[Any]:
                 if not isinstance(call_id, str) or not call_id or not isinstance(name, str) or not name:
                     raise UnsupportedPayload("Assistant tool calls require non-empty IDs and function names")
                 raw_args, value = _json_object(function.get("arguments", "{}"), f"Tool {name!r}")
-                parts.append(RustModelToolCallPart(
-                    id=call_id,
-                    name=name,
-                    arguments=RustJsonToolArguments(raw=raw_args, value=value),
-                ))
+                parts.append({
+                    "type": "tool_call", "id": call_id, "name": name,
+                    "arguments": {"type": "json", "raw": raw_args, "value": value},
+                })
                 call_names[call_id] = name
             if not parts:
-                parts.append(RustTextContentBlock(text=""))
-            out.append(RustAssistantMessage(content=parts))
+                parts.append({"type": "text", "text": ""})
+            out.append({"role": "assistant", "content": parts})
         elif role == "tool":
             _reject_fields(
                 row,
@@ -154,12 +141,11 @@ def messages_to_vibe(rows: list[Any]) -> list[Any]:
                 raise UnsupportedPayload(f"Tool result {call_id!r} has no matching assistant tool call")
             if call_id in call_names and name != call_names[call_id]:
                 raise UnsupportedPayload(f"Tool result {call_id!r} names a different function than its call")
-            out.append(RustToolMessage(
-                tool_call_id=call_id,
-                name=name,
-                outcome="failure" if row.get("is_error") is True else "success",
-                content=[RustTextContentBlock(text=_text(content, "tool result"))],
-            ))
+            out.append({
+                "role": "tool", "tool_call_id": call_id, "name": name,
+                "outcome": "failure" if row.get("is_error") is True else "success",
+                "content": [{"type": "text", "text": _text(content, "tool result")}],
+            })
         else:
             raise UnsupportedPayload(f"Unsupported Hermes message role: {role!r}")
     if not out:
@@ -167,10 +153,23 @@ def messages_to_vibe(rows: list[Any]) -> list[Any]:
     return out
 
 
-def tools_to_vibe(rows: list[Any] | None) -> list[Any]:
-    from mistralai_vibe_local_harness.protocol import RustToolDefinition
+def messages_to_vibe(rows: list[Any]) -> list[Any]:
+    """Construct native Vibe protocol objects inside Vibe's subprocess only."""
+    from mistralai_vibe_local_harness.protocol import (
+        RustAssistantMessage, RustSystemMessage, RustToolMessage, RustUserMessage,
+    )
 
-    out: list[Any] = []
+    kinds = {
+        "system": RustSystemMessage, "user": RustUserMessage,
+        "assistant": RustAssistantMessage, "tool": RustToolMessage,
+    }
+    return [kinds[row["role"]].model_validate(row) for row in normalized_messages(rows)]
+
+
+def normalized_tools(rows: list[Any] | None) -> list[dict[str, Any]]:
+    """Validate Hermes tool definitions without importing Vibe."""
+
+    out: list[dict[str, Any]] = []
     names: set[str] = set()
     for index, raw_tool in enumerate(rows or []):
         tool = _mapping(raw_tool, f"tool {index}")
@@ -186,8 +185,15 @@ def tools_to_vibe(rows: list[Any] | None) -> list[Any]:
         if not isinstance(description, str) or not isinstance(parameters, Mapping):
             raise UnsupportedPayload(f"Tool {name!r} needs a description and JSON Schema parameters")
         names.add(name)
-        out.append(RustToolDefinition(name=name, description=description, parameters=dict(parameters)))
+        out.append({"name": name, "description": description, "parameters": dict(parameters)})
     return out
+
+
+def tools_to_vibe(rows: list[Any] | None) -> list[Any]:
+    """Construct native Vibe tool definitions inside Vibe's subprocess only."""
+    from mistralai_vibe_local_harness.protocol import RustToolDefinition
+
+    return [RustToolDefinition.model_validate(row) for row in normalized_tools(rows)]
 
 
 def tool_choice_to_mistral(choice: Any, tools: list[Any]) -> Any:
@@ -211,59 +217,78 @@ def tool_choice_to_mistral(choice: Any, tools: list[Any]) -> Any:
     if kind == "function" and isinstance(function, Mapping):
         _reject_fields(function, {"name"}, "named tool_choice function")
         name = function.get("name")
-        if not isinstance(name, str) or name not in {tool.name for tool in tools}:
+        tool_names = {tool.get("name") if isinstance(tool, Mapping) else tool.name for tool in tools}
+        if not isinstance(name, str) or name not in tool_names:
             raise UnsupportedPayload("Named tool choice must reference a supplied Hermes tool")
         return {"type": "function", "function": {"name": name}}
     raise UnsupportedPayload(f"Unsupported Hermes tool_choice: {choice!r}")
 
 
 def result_to_openai(event: Any, model: str, *, stream: bool = False) -> Any:
-    from mistralai_vibe_local_harness.protocol import (
-        RustCompletionFailedEvent,
-        RustCompletionResultToolCallPart,
-        RustReasoningPart,
-        RustTextContentBlock,
-    )
-
-    if isinstance(event, RustCompletionFailedEvent) or getattr(event, "type", None) == "completion_failed":
-        raise RuntimeError(f"Vibe structured completion failed: {event.error.message}")
-    result = event.result
+    """Validate the JSON ACP result without importing Vibe's native protocol."""
+    envelope = _mapping(event, "completion event")
+    if envelope.get("type") == "completion_failed":
+        error = _mapping(envelope.get("error"), "completion error")
+        raise RuntimeError(f"Vibe structured completion failed: {error.get('message')}")
+    result = _mapping(envelope.get("result"), "completion result")
+    parts = result.get("parts")
+    if not isinstance(parts, list):
+        raise UnsupportedPayload("Vibe completion parts must be a list")
     text_parts: list[str] = []
     reasoning_parts: list[str] = []
     calls: list[Any] = []
-    for part in result.parts:
-        if isinstance(part, RustTextContentBlock):
-            text_parts.append(part.text)
-        elif isinstance(part, RustReasoningPart):
-            for item in part.content:
-                if item.type not in {"text", "summary"}:
+    for raw_part in parts:
+        part = _mapping(raw_part, "completion part")
+        kind = part.get("type")
+        if kind == "text":
+            if not isinstance(part.get("text"), str):
+                raise UnsupportedPayload("Vibe completion text must be a string")
+            text_parts.append(part["text"])
+        elif kind == "reasoning":
+            content = part.get("content")
+            if not isinstance(content, list):
+                raise UnsupportedPayload("Vibe reasoning content must be a list")
+            for raw_item in content:
+                item = _mapping(raw_item, "reasoning content")
+                if item.get("type") not in {"text", "summary"}:
                     raise UnsupportedPayload("Vibe returned redacted reasoning that Hermes cannot replay")
-                reasoning_parts.append(item.text)
-        elif isinstance(part, RustCompletionResultToolCallPart):
-            try:
-                args = json.loads(part.arguments_json)
-            except ValueError as exc:
-                raise RuntimeError(f"Vibe returned invalid arguments for tool {part.name!r}") from exc
-            if not isinstance(args, dict):
-                raise RuntimeError(f"Vibe returned non-object arguments for tool {part.name!r}")
-            if not part.id or not part.name:
+                if not isinstance(item.get("text"), str):
+                    raise UnsupportedPayload("Vibe reasoning text must be a string")
+                reasoning_parts.append(item["text"])
+        elif kind == "tool_call":
+            name, call_id, raw_args = part.get("name"), part.get("id"), part.get("arguments_json")
+            if not isinstance(call_id, str) or not call_id or not isinstance(name, str) or not name:
                 raise RuntimeError("Vibe returned a tool call without an ID or function name")
+            if not isinstance(raw_args, str):
+                raise RuntimeError(f"Vibe returned invalid arguments for tool {name!r}")
+            try:
+                args = json.loads(raw_args)
+            except ValueError as exc:
+                raise RuntimeError(f"Vibe returned invalid arguments for tool {name!r}") from exc
+            if not isinstance(args, dict):
+                raise RuntimeError(f"Vibe returned non-object arguments for tool {name!r}")
             calls.append(NS(
-                id=part.id,
-                call_id=part.id,
+                id=call_id,
+                call_id=call_id,
                 type="function",
-                function=NS(name=part.name, arguments=part.arguments_json),
+                function=NS(name=name, arguments=raw_args),
             ))
         else:
-            raise UnsupportedPayload(f"Vibe returned unsupported completion part {part.type!r}")
-    raw_usage = result.usage
+            raise UnsupportedPayload(f"Vibe returned unsupported completion part {kind!r}")
+    raw_usage = _mapping(result.get("usage"), "completion usage")
+    counts = {}
+    for name in ("input_tokens", "output_tokens", "total_tokens", "cached_input_tokens", "reasoning_tokens", "cache_write_tokens"):
+        value = raw_usage.get(name, 0) if name not in {"input_tokens", "output_tokens", "total_tokens"} else raw_usage.get(name)
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+            raise UnsupportedPayload(f"Vibe completion usage {name} must be a non-negative integer")
+        counts[name] = value
     usage = NS(
-        prompt_tokens=raw_usage.input_tokens,
-        completion_tokens=raw_usage.output_tokens,
-        total_tokens=raw_usage.total_tokens,
-        prompt_tokens_details=NS(cached_tokens=raw_usage.cached_input_tokens),
-        completion_tokens_details=NS(reasoning_tokens=raw_usage.reasoning_tokens),
-        cache_write_tokens=raw_usage.cache_write_tokens,
+        prompt_tokens=counts["input_tokens"],
+        completion_tokens=counts["output_tokens"],
+        total_tokens=counts["total_tokens"],
+        prompt_tokens_details=NS(cached_tokens=counts["cached_input_tokens"]),
+        completion_tokens_details=NS(reasoning_tokens=counts["reasoning_tokens"]),
+        cache_write_tokens=counts["cache_write_tokens"],
     )
     finish = {
         "tool_call": "tool_calls",
@@ -271,9 +296,9 @@ def result_to_openai(event: Any, model: str, *, stream: bool = False) -> Any:
         "content_filter": "content_filter",
         "other": "stop",
         "stop": "stop",
-    }.get(result.finish_reason)
+    }.get(result.get("finish_reason"))
     if finish is None:
-        raise RuntimeError(f"Vibe returned unsupported finish reason {result.finish_reason!r}")
+        raise RuntimeError(f"Vibe returned unsupported finish reason {result.get('finish_reason')!r}")
     message = NS(
         content="".join(text_parts) or None,
         reasoning_content="".join(reasoning_parts) or None,
@@ -282,7 +307,7 @@ def result_to_openai(event: Any, model: str, *, stream: bool = False) -> Any:
         tool_calls=calls or None,
     )
     response = NS(
-        id=f"chatcmpl-vibe-{event.action_id}",
+        id=f"chatcmpl-vibe-{envelope.get('action_id') or 'vibe-wire'}",
         object="chat.completion",
         model=model,
         usage=usage,

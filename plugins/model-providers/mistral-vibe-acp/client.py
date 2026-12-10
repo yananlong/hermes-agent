@@ -13,7 +13,7 @@ from typing import Any
 from agent.acp_client import ACPClient, _jsonrpc_error
 
 from .live_stream import LiveStream
-from .wire import messages_to_vibe, result_to_openai, tool_choice_to_mistral, tools_to_vibe
+from .wire import normalized_messages, normalized_tools, result_to_openai, tool_choice_to_mistral
 
 _METHOD = "_hermes/v1/complete"
 _DEFAULT_TIMEOUT_SECONDS = 900.0
@@ -264,9 +264,9 @@ class VibeACPClient(ACPClient):
         stream: LiveStream | None,
     ) -> Any:
         # Validate before starting Vibe so unsupported requests fail without exposing data.
-        messages_to_vibe(messages)
-        rust_tools = tools_to_vibe(tools)
-        tool_choice_to_mistral(tool_choice, rust_tools)
+        normalized_messages(messages)
+        validated_tools = normalized_tools(tools)
+        tool_choice_to_mistral(tool_choice, validated_tools)
         state = _CallState(stream)
         self._spawn_state.current = state
         try:
@@ -391,23 +391,16 @@ def _option_values(option: dict[str, Any]) -> list[str]:
 
 def _response_from_wire(result: dict[str, Any], model: str) -> Any:
     """Convert the custom ACP result into the facade shape Hermes already consumes."""
-    from mistralai_vibe_local_harness.protocol import (
-        RustCompletionFailedEvent,
-        RustCompletionResult,
-        RustCompletionSucceededEvent,
-    )
-
+    error = result.get("error")
+    if isinstance(error, dict):
+        raise RuntimeError(f"Vibe structured completion failed: {error.get('message') or error}")
     try:
-        validated = RustCompletionSucceededEvent(
-            action_id=str(result.get("actionId") or "vibe-wire"),
-            result=RustCompletionResult.model_validate(result.get("completion")),
-        )
+        return result_to_openai({
+            "action_id": str(result.get("actionId") or "vibe-wire"),
+            "result": result.get("completion"),
+        }, model)
     except Exception as exc:
-        error = result.get("error")
-        if isinstance(error, dict):
-            raise RuntimeError(f"Vibe structured completion failed: {error.get('message') or error}") from exc
         raise RuntimeError(f"Vibe returned an invalid structured completion: {exc}") from exc
-    return result_to_openai(validated, model)
 
 
 def _effective_timeout(timeout: Any) -> float:

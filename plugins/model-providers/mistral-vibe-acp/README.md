@@ -8,7 +8,7 @@ This provider uses Vibe 3.2.1 as an inference backend. Hermes sends structured m
 - Linux or macOS with the Vibe 3.2.1 Python tool installation
 - `uv tool install mistral-vibe==3.2.1`, followed by `vibe --setup`
 
-The packaged `vibe-acp-local` launcher finds the Python interpreter from the installed `vibe-acp` entrypoint and starts the reviewed adapter with `-I`. If Vibe is installed outside `PATH`, set `VIBE_ACP_BINARY` to the `vibe-acp` entrypoint. If its shebang does not identify the right interpreter, set `VIBE_ACP_PYTHON` to Vibe's Python executable. `VIBE_ACP_LOCAL_COMMAND` can point at a replacement launcher that implements the same extension.
+The packaged `vibe-acp-local` launcher finds the Python interpreter from the installed `vibe-acp` entrypoint and starts the reviewed adapter with `-I`. Vibe's native Python packages stay in that subprocess; they are not required in Hermes's Python environment. If Vibe is installed outside `PATH`, set `VIBE_ACP_BINARY` to the `vibe-acp` entrypoint. If its shebang does not identify the right interpreter, set `VIBE_ACP_PYTHON` to Vibe's Python executable. `VIBE_ACP_LOCAL_COMMAND` can point at a replacement launcher that implements the same extension.
 
 ## Structured request contract
 
@@ -25,15 +25,17 @@ The wire request is ACP `_hermes/v1/complete` (the Python agent method receives 
 - Every Hermes completion uses a fresh ACP process and session. Streaming cancellation terminates only that request's child. There is no fallback to stock Vibe prompting or an HTTP client.
 - **Billing is uncertain.** This adapter bypasses Vibe's agent turn while using its authenticated Unified Harness completion backend. Hermes usage values are provider response usage, not evidence of which Mistral account or allowance was charged. Verify billing with Mistral before relying on a specific subscription bucket.
 
-No paid inference is needed for the unit tests. A real provider call requires a separately authorized Vibe account and has not been used as an installation test.
+No paid inference is needed for the automated tests. A real provider call uses the configured Vibe account.
 
 ## Development
 
-Run the optional Vibe 3.2.1 integration suite from a Hermes v1 checkout. It loads Vibe's native Rust protocol modules into the test process, so run this target on its own:
+Run the provider tests from a Hermes v1 checkout:
 
 ```sh
-HERMES_TEST_VIBE_321=1 python -m pytest -q tests/test_mistral_vibe_structured_acp.py
+scripts/run_tests.sh tests/test_mistral_vibe_structured_acp.py
 ```
 
-The tests use local fixtures, a fake ACP backend, and the installed Vibe 3.2.1 process for a
-temporary-home startup/session configuration check. They do not issue inference requests.
+When Vibe is on `PATH`, a test starts its real ACP subprocess with a fake backend and verifies that
+the Hermes parent has no Vibe package. Additional native protocol compatibility tests are opt-in
+with `HERMES_TEST_VIBE_321=1` in the test interpreter's environment; run those in isolation because
+they load Vibe's native modules into the test process. The tests do not issue inference requests.

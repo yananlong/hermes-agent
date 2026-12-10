@@ -158,29 +158,16 @@ def _isolate_child_home(monkeypatch, tmp_path: Path) -> Path:
 
 
 def _completion_payload(*, label: str = "answer", call_id: str = "call-vibe-123") -> dict:
-    protocol = _vibe_types()
-    result = protocol.RustCompletionResult(
-        parts=[
-            protocol.RustReasoningPart(
-                content=[protocol.RustReasoningTextContent(text="brief reasoning")],
-            ),
-            protocol.RustTextContentBlock(text=label),
-            protocol.RustCompletionResultToolCallPart(
-                id=call_id,
-                name="delegate_task",
-                arguments_json=_delegate_arguments(),
-            ),
+    return {
+        "parts": [
+            {"type": "reasoning", "content": [{"type": "text", "text": "brief reasoning"}]},
+            {"type": "text", "text": label},
+            {"type": "tool_call", "id": call_id, "name": "delegate_task", "arguments_json": _delegate_arguments()},
         ],
-        finish_reason="tool_call",
-        usage=protocol.RustTokenUsage(
-            input_tokens=37,
-            output_tokens=12,
-            total_tokens=49,
-            cached_input_tokens=4,
-            reasoning_tokens=3,
-        ),
-    )
-    return result.model_dump(mode="json", by_alias=True, exclude_none=True)
+        "finish_reason": "tool_call",
+        "usage": {"input_tokens": 37, "output_tokens": 12, "total_tokens": 49,
+                  "cached_input_tokens": 4, "reasoning_tokens": 3},
+    }
 
 
 def _fake_acp_server(tmp_path: Path, *, block: bool = False) -> tuple[Path, Path]:
@@ -305,6 +292,9 @@ def _fake_vibe3_acp_process(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
                     row = {{key: kwargs.get(key) for key in allowed}}
                     with log_path.open("a", encoding="utf-8") as stream:
                         stream.write(json.dumps(row) + "\\n")
+                    with (log_path.parent / 'fake-mistral-history.jsonl').open('a', encoding='utf-8') as stream:
+                        stream.write(json.dumps(kwargs.get('messages'), default=lambda value:
+                            value.model_dump(mode='json') if hasattr(value, 'model_dump') else str(value)) + '\\n')
                     return Events()
 
             class Client:
@@ -421,7 +411,6 @@ def test_wire_rejects_unsupported_message_content_and_schema_fields():
         )
 
 
-@pytest.mark.skipif(not VIBE_AVAILABLE, reason="Vibe 3.2.1 protocol package is not installed")
 def test_fake_acp_round_trip_uses_exact_session_model_and_effort(tmp_path: Path, monkeypatch):
     _plugin_package()
     from hermes_vibe_acp.client import VibeACPClient
@@ -470,7 +459,6 @@ def test_fake_acp_round_trip_uses_exact_session_model_and_effort(tmp_path: Path,
     assert payload["toolChoice"] == {"type": "function", "function": {"name": "delegate_task"}}
 
 
-@pytest.mark.skipif(not VIBE_AVAILABLE, reason="Vibe 3.2.1 protocol package is not installed")
 @pytest.mark.parametrize("include_usage", [True, False])
 def test_stream_accepts_hermes_usage_request_and_preserves_tool_calls(tmp_path: Path, monkeypatch, include_usage):
     _plugin_package()
@@ -501,7 +489,6 @@ def test_stream_accepts_hermes_usage_request_and_preserves_tool_calls(tmp_path: 
         assert all(chunk.usage is None for chunk in chunks)
 
 
-@pytest.mark.skipif(not VIBE_AVAILABLE, reason="Vibe 3.2.1 protocol package is not installed")
 def test_live_stream_cancels_only_its_child_and_leaves_concurrent_sibling_running(tmp_path: Path, monkeypatch):
     _plugin_package()
     from hermes_vibe_acp.client import VibeACPClient
@@ -541,7 +528,6 @@ def test_live_stream_cancels_only_its_child_and_leaves_concurrent_sibling_runnin
         client.close()
 
 
-@pytest.mark.skipif(not VIBE_AVAILABLE, reason="Vibe 3.2.1 protocol package is not installed")
 def test_chat_options_and_content_that_cannot_be_represented_fail_before_spawn(tmp_path: Path, monkeypatch):
     _plugin_package()
     from hermes_vibe_acp.client import VibeACPClient
@@ -565,6 +551,109 @@ def test_chat_options_and_content_that_cannot_be_represented_fail_before_spawn(t
             messages=[{"role": "user", "content": [{"type": "image_url", "image_url": "x"}]}],
         )
     assert not log_path.exists()
+
+
+@pytest.mark.parametrize("bad_part", [
+    {"type": "tool_call", "id": "call-1", "name": "terminal", "arguments_json": "{broken"},
+    {"type": "tool_call", "id": "call-1", "name": "terminal", "arguments_json": "[]"},
+    {"type": "tool_call", "id": "", "name": "terminal", "arguments_json": "{}"},
+    {"type": "image", "data": "not-supported"},
+    {"type": "reasoning", "content": [{"type": "redacted", "data": "not-replayable"}]},
+])
+def test_invalid_completion_is_rejected_without_native_protocol(bad_part):
+    _plugin_package()
+    from hermes_vibe_acp.client import _response_from_wire
+
+    payload = _completion_payload()
+    payload["parts"] = [bad_part]
+    with pytest.raises(RuntimeError, match="invalid structured completion"):
+        _response_from_wire({"completion": payload}, "mistral-large-4-0")
+
+
+def test_wire_preserves_exact_escaped_tool_arguments_without_native_protocol():
+    _plugin_package()
+    from hermes_vibe_acp.client import _response_from_wire
+    from hermes_vibe_acp.wire import normalized_messages
+
+    arguments = json.dumps({"command": "printf '%s\\n' 'a\\b \"quoted\" café'"}, ensure_ascii=False)
+    payload = _completion_payload()
+    payload["parts"] = [{"type": "tool_call", "id": "call-escape", "name": "terminal", "arguments_json": arguments}]
+    call = _response_from_wire({"actionId": "one", "completion": payload}, "mistral-large-4-0").choices[0].message.tool_calls[0]
+    assert call.function.arguments == arguments
+    history = normalized_messages([
+        {"role": "assistant", "content": None, "tool_calls": [{
+            "id": call.id, "type": "function", "function": {"name": "terminal", "arguments": arguments},
+        }]},
+        {"role": "tool", "tool_call_id": call.id, "content": "done"},
+    ])
+    assert history[0]["content"][0]["arguments"]["raw"] == arguments
+    assert history[1]["tool_call_id"] == "call-escape"
+    assert history[1]["name"] == "terminal"
+
+
+def test_real_vibe_child_does_not_require_native_package_in_hermes_parent(tmp_path: Path, monkeypatch):
+    if not VIBE_BINARY:
+        pytest.skip("vibe-acp executable is not on PATH")
+    first = Path(VIBE_BINARY).read_text(encoding="utf-8").splitlines()[0].removeprefix("#!").split()
+    vibe_python = os.environ.get("VIBE_ACP_PYTHON") or (first[0] if first else "")
+    if not vibe_python or not Path(vibe_python).is_file():
+        pytest.skip("installed Vibe Python interpreter is unavailable")
+    vibe_home = _isolate_child_home(monkeypatch, tmp_path)
+    (vibe_home / ".env").write_text("MISTRAL_API_KEY=unit-test-no-inference\n", encoding="utf-8")
+    script, backend_log, _route_log, _env_config_log = _fake_vibe3_acp_process(tmp_path)
+    parent_script = tmp_path / "hermes_parent.py"
+    parent_script.write_text(textwrap.dedent(f"""
+        import importlib.util
+        import sys
+        import types
+
+        sys.path.insert(0, {str(PLUGIN_DIR.parents[2])!r})
+        assert importlib.util.find_spec('mistralai_vibe_local_harness') is None
+        package = types.ModuleType('hermes_vibe_acp')
+        package.__path__ = [{str(PLUGIN_DIR)!r}]
+        sys.modules[package.__name__] = package
+        from hermes_vibe_acp.client import VibeACPClient
+        client = VibeACPClient(acp_command={vibe_python!r}, acp_args=[{str(script)!r}])
+        try:
+            response = client.chat.completions.create(
+                model='mistral-medium-3.5',
+                messages=[{{'role': 'user', 'content': 'delegate the request'}}],
+                tools=[{_schema()!r}],
+                tool_choice={{'type': 'function', 'function': {{'name': 'delegate_task'}}}},
+                timeout=60,
+            )
+            call = response.choices[0].message.tool_calls[0]
+            followup = client.chat.completions.create(
+                model='mistral-medium-3.5',
+                messages=[
+                    {{'role': 'user', 'content': 'delegate the request'}},
+                    {{'role': 'assistant', 'content': None, 'tool_calls': [{{
+                        'id': call.id, 'type': 'function', 'function': {{
+                            'name': call.function.name, 'arguments': call.function.arguments,
+                        }},
+                    }}]}},
+                    {{'role': 'tool', 'tool_call_id': call.id, 'name': call.function.name,
+                      'content': 'child-result-expected'}},
+                ],
+                tools=[{_schema()!r}],
+                timeout=60,
+            )
+        finally:
+            client.close()
+        assert response.choices[0].message.tool_calls[0].id == 'call-process-321'
+        assert followup.choices[0].message.tool_calls[0].id == 'call-process-321'
+        assert response.usage.total_tokens == 58
+        assert 'mistralai_vibe_local_harness' not in sys.modules
+        assert importlib.util.find_spec('mistralai_vibe_local_harness') is None
+    """), encoding="utf-8")
+    result = subprocess.run([sys.executable, "-I", str(parent_script)], capture_output=True, text=True, timeout=90, check=False)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _read_log(backend_log)[0]["tool_choice"] == {"type": "function", "function": {"name": "delegate_task"}}
+    history = _read_log(tmp_path / "fake-mistral-history.jsonl")
+    assert len(history) == 2
+    assert "call-process-321" in json.dumps(history[1])
+    assert "child-result-expected" in json.dumps(history[1])
+    assert "delegate_task" in json.dumps(history[1])
 
 
 def test_child_environment_keeps_vibe_launcher_settings_and_drops_hermes_keys(monkeypatch):
