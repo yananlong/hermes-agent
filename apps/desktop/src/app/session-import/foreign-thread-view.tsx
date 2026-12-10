@@ -40,7 +40,7 @@ export function ForeignThreadView({ agent, owner, onBack, onClose, onOpenSession
   const [pending, setPending] = useState(false)
   const [error, setError] = useState('')
   const lifetime = useRef<AbortController | null>(null)
-  // eslint-disable-next-line no-restricted-syntax -- lifetime cancellation, not a mirrored reactive value
+  // eslint-disable-next-line hermes-desktop/no-atom-mirrored-ref -- lifetime cancellation, not a mirrored reactive value
   useEffect(() => {
     const controller = new AbortController()
     lifetime.current = controller

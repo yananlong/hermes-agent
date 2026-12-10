@@ -25,6 +25,8 @@ if TYPE_CHECKING:
 __all__ = [
     "BARE_BILLING_PROVIDERS",
     "END_REASON_SUPERSEDED_BY_REPAIR",
+    "LINKED_POINTER_API_MODES",
+    "LINKED_POINTER_FLAGS",
     "ORPHAN_ADOPTION_MAX_GAP_S",
     "PEER_RESET_END_REASONS",
     "TOPIC_SCHEMA_META_KEY",
@@ -36,8 +38,6 @@ __all__ = [
     "RoutingRepository",
     "TopicAlreadyLinked",
     "TopicBinding",
-    "LINKED_POINTER_API_MODES",
-    "LINKED_POINTER_FLAGS",
     "gateway_runtime",
     "normalize_topic_profile_name",
     "resume_route",

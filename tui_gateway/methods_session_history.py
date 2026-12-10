@@ -177,6 +177,7 @@ def _session_history_result(rid, session: dict) -> dict:
     # Address the live writer's tip after compression, so resumed clients also see
     # rows written since the rotation.
     row_session = _submit_row_target_key(session)
+    fork_after_row_id = None
     if row_session:
         with _session_db(session) as db:
             if db is not None:
@@ -202,12 +203,16 @@ def _session_history_result(rid, session: dict) -> dict:
                         return _err(rid, 5000, f"Unable to load linked {label} history")
                     return _ok(rid, {"count": len(history), "messages": _history_to_messages(
                         history, profile_home=session.get("profile_home"))})
+                row = db.sessions.get(row_session) if row_session else None
+                fork_after_row_id = row.fork_after_row_id if row is not None else None
                 with contextlib.suppress(Exception):
                     from persistence.conversation.messages import ConversationRequest
                     options = ConversationRequest(include_lineage=True, include_row_ids=True)
                     history = [row.as_openai_message() for row in db.messages.read_conversation(row_session, options)]
-    return _ok(rid, {"count": len(history), "messages": _history_to_messages(
-        history, profile_home=session.get("profile_home"))})
+    payload = {"count": len(history), "messages": _history_to_messages(history, profile_home=session.get("profile_home"))}
+    if fork_after_row_id is not None:
+        payload["fork_after_row_id"] = fork_after_row_id
+    return _ok(rid, payload)
 
 
 def register(server):

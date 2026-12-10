@@ -39,7 +39,7 @@ def _isolate_inventory(monkeypatch, *, providers=None, codex_models=None):
     monkeypatch.setattr(inventory, "_apply_pricing", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(inventory, "_apply_capabilities", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(inventory, "_apply_featured", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(inventory, "_apply_custom_aliases", lambda _rows: None)
+    monkeypatch.setattr(inventory, "_apply_row_aliases", lambda _rows: None)
     monkeypatch.setattr(inventory, "_apply_limits", lambda _rows: None)
     monkeypatch.setattr(inventory, "_apply_usage", lambda _rows: None)
     monkeypatch.setattr(inventory, "_prewarm_pricing_async", lambda *_args, **_kwargs: None)

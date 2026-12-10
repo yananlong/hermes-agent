@@ -9,7 +9,9 @@ const displayValue = (value: unknown): string =>
 export function toLinkedHistoryMessages(rows: Record<string, unknown>[]): Msg[] {
   const messages: Msg[] = []
   for (const row of rows) {
-    if (row.display_kind === 'hidden') continue
+    if (row.display_kind === 'hidden') {
+      continue
+    }
     const reasoning = row.reasoning ?? row.reasoning_content
     if (row.role === 'tool') {
       const fields = [

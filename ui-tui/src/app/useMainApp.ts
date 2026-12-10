@@ -304,10 +304,16 @@ function mergeLinkedHistoryRows(next: Msg[], capOrdinary: (rows: Msg[]) => Msg[]
 
 /** Which direction a scroll step is about to run out of rows in, if any. */
 function scrollEdgeReached(delta: number, scroll: ScrollBoxHandle | null): 'older' | 'newer' | null {
-  if (!scroll) return null
+  if (!scroll) {
+    return null
+  }
   const next = scroll.getScrollTop() + scroll.getPendingDelta() + delta
-  if (delta < 0 && next <= 0) return 'older'
-  if (delta > 0 && next + scroll.getViewportHeight() >= scroll.getScrollHeight()) return 'newer'
+  if (delta < 0 && next <= 0) {
+    return 'older'
+  }
+  if (delta > 0 && next + scroll.getViewportHeight() >= scroll.getScrollHeight()) {
+    return 'newer'
+  }
   return null
 }
 
@@ -692,7 +698,9 @@ export function useMainApp(gw: GatewayClient) {
     (delta: number) => {
       const edge = scrollEdgeReached(delta, scrollRef.current)
       scrollWithSelectionBy(delta, { scrollRef, selection })
-      if (edge) linkedRef.current.load(edge)
+      if (edge) {
+        linkedRef.current.load(edge)
+      }
     },
     [selection]
   )

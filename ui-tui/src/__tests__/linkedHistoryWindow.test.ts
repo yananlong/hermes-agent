@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 
-import { linkedHistoryPage, LinkedHistoryWindow, probeLinkedHistory, type LinkedHistoryPage } from '../app/linkedHistory.js'
+import { linkedHistoryPage, type LinkedHistoryPage, LinkedHistoryWindow, probeLinkedHistory } from '../app/linkedHistory.js'
 
 const row = (text: string) => ({ role: 'user', text })
 

@@ -64,7 +64,9 @@ function ToolRow({ compact, cols, msg, theme, emptyLabel }: {
   theme: Theme
   emptyLabel: string
 }) {
-  if (msg.linkedHistory) return <LinkedHistoryToolRow theme={theme} text={msg.text} />
+  if (msg.linkedHistory) {
+    return <LinkedHistoryToolRow text={msg.text} theme={theme} />
+  }
   const maxChars = Math.max(24, cols - 14)
   const stripped = hasAnsi(msg.text) ? stripAnsi(msg.text) : msg.text
   const safeAnsi = hasAnsi(msg.text) ? sanitizeAnsiForRender(msg.text) : msg.text
@@ -168,7 +170,7 @@ export const MessageLine = memo(function MessageLine({
   }
 
   if (msg.role === 'tool') {
-    return <ToolRow compact={compact} cols={cols} emptyLabel={T.emptyToolResult} msg={msg} theme={t} />
+    return <ToolRow cols={cols} compact={compact} emptyLabel={T.emptyToolResult} msg={msg} theme={t} />
   }
 
   // A tool's image, hung under its trail line at the body indent.

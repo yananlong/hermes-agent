@@ -198,7 +198,6 @@ class SessionResumeResult(LiveSessionSnapshot):
     """The canonical owner's resume snapshot ALSO carries `linked_codex`, but this stdio method
     never sets it: a linked pointer's native transcript is paged by the canonical
     ``session.transcript`` read, which is the only transport that serves one."""
-    pass
 
 
 method("session.resume", params=SessionResumeParams, result=SessionResumeResult,
@@ -499,6 +498,7 @@ class SessionHistoryParams(SessionParams):
 class SessionHistoryResult(Result):
     count: int
     messages: list[TranscriptMessage]
+    fork_after_row_id: int | None = None
 
 
 method("session.history", params=SessionHistoryParams, result=SessionHistoryResult,

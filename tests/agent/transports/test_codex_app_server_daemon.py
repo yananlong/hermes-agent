@@ -55,7 +55,7 @@ class _FakeDaemon:
         self.refuse_initialize = False
 
     def start(self) -> None:
-        import websockets.asyncio.server  # noqa: F401 - registers the asyncio subpackage
+        import websockets.asyncio.server
 
         self._thread = threading.Thread(target=self._run, daemon=True, name="fake-codex-daemon")
         self._thread.start()

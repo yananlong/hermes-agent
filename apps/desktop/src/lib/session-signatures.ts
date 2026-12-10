@@ -43,7 +43,10 @@ export function sameCronSignature(a: SessionInfo[], b: SessionInfo[]): boolean {
       // participate in the list signature.
       session.codex_linked === other.codex_linked &&
       session.claude_linked === other.claude_linked &&
-      session.mistral_linked === other.mistral_linked
+      session.mistral_linked === other.mistral_linked &&
+      // Project membership filed on another device changes nothing else on the row. Strict
+      // equality also tells an absent field (older backend) from an explicit NULL.
+      session.project_id === other.project_id
     )
   })
 }

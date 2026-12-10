@@ -1,9 +1,9 @@
+import { LinkedHistoryChangedError } from '@/api/native-session-history'
 import {
   extendRefreshPageToOverlap,
   graftRefreshedTailOntoBackfill,
   olderPageReader
 } from '@/app/chat/transcript-backfill'
-import { LinkedHistoryChangedError } from '@/api/native-session-history'
 import { getLatestSessionMessages, type ProfileScope } from '@/hermes'
 import { type ChatMessage, toChatMessages } from '@/lib/chat-messages'
 import {

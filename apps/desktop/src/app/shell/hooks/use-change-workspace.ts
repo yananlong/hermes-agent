@@ -57,7 +57,12 @@ export function useChangeWorkspaceItem(
     : primaryFocused ? undefined : focusedRuntimeId || null
 
   const changeWorkspace = useCallback(async () => {
-    const [dir] = await selectDesktopPaths({ defaultPath: currentCwd, directories: true, multiple: false, title })
+    const [dir] = await selectDesktopPaths({
+      defaultPath: currentCwd || undefined,
+      directories: true,
+      multiple: false,
+      title
+    })
 
     if (dir) {
       if (linkedStoredSession) {
@@ -83,7 +88,7 @@ export function useChangeWorkspaceItem(
       id: 'change-workspace-path',
       label: title,
       onSelect: () => void changeWorkspace().catch(error => notifyError(error, copy.desktop.cwdChangeFailed)),
-      title: displayPath(currentCwd)
+      title: currentCwd ? displayPath(currentCwd) : undefined
     }),
     [busy, changeWorkspace, copy.desktop.cwdChangeFailed, currentCwd, focusedStoredSessionId,
       focusedStoredSessionLinkedCodex, focusedWorkspaceOtherGateway, hasRuntime, targetId, title]

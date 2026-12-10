@@ -1,5 +1,7 @@
+import './session-import.css'
+
 import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router'
 
 import { Button } from '@/components/ui/button'
@@ -92,8 +94,14 @@ function SnapshotImportView({
   const [selected, setSelected] = useState<string | null>(null)
   const [pending, setPending] = useState(false)
   const [error, setError] = useState('')
+  const pageRef = useRef<HTMLElement>(null)
+  useLayoutEffect(() => {
+    if (pageRef.current) {
+      pageRef.current.scrollTop = 0
+    }
+  }, [selected])
   const lifetime = useRef<AbortController | null>(null)
-  // eslint-disable-next-line no-restricted-syntax -- lifetime cancellation, not a mirrored reactive value
+  // eslint-disable-next-line hermes-desktop/no-atom-mirrored-ref -- lifetime cancellation, not a mirrored reactive value
   useEffect(() => {
     const controller = new AbortController()
     lifetime.current = controller
@@ -207,8 +215,8 @@ function SnapshotImportView({
         </Button>
       }
     >
-      <section aria-label={copy.title} className="session-import flex h-full min-h-0 flex-col">
-        <header className="px-8 pb-6 pt-12">
+      <section aria-label={copy.title} className="session-import flex h-full min-h-0 flex-col" ref={pageRef}>
+        <header className="px-8 pb-6 pt-12 [[data-page-surface]_&]:px-6 [[data-page-surface]_&]:pt-4">
           <h1 className="text-3xl font-semibold tracking-tight text-(--ui-text-primary)">{copy.title}</h1>
           <p className="mt-2 text-sm text-(--ui-text-secondary)">{copy.subtitle}</p>
           <div className="mt-4 flex flex-wrap gap-2">
@@ -256,7 +264,7 @@ function SnapshotImportView({
             </span>
           </div>
         </header>
-        <div className="grid min-h-0 flex-1 grid-cols-[minmax(17rem,0.85fr)_minmax(0,1.6fr)] border-t border-(--ui-stroke-tertiary) max-[760px]:grid-cols-1">
+        <div className="session-import-body grid min-h-0 flex-1 grid-cols-[minmax(17rem,0.85fr)_minmax(0,1.6fr)] border-t border-(--ui-stroke-tertiary) max-[760px]:grid-cols-1">
           <aside
             className={cn(
               'flex min-h-0 flex-col bg-(--ui-sidebar-surface-background)',
@@ -287,8 +295,8 @@ function SnapshotImportView({
                 />
               )}
             </div>
-            <div className="min-h-0 flex-1 overflow-y-auto px-3 pb-5">
-              {sessions.isPending && <Loader className="mx-auto my-12" label={copy.scanning} />}
+            <div className="session-import-list min-h-0 flex-1 overflow-y-auto px-3 pb-5">
+              {sessions.isPending && <Loader className="mx-auto my-12 grid" label={copy.scanning} />}
               {sessions.isError && (
                 <ErrorState className="p-5" description={copy.scanHelp} title={copy.scanError}>
                   <Button onClick={() => void sessions.refetch()} variant="secondary">

@@ -20,11 +20,15 @@ it('resumes a linked native window and fetches older pages without rendering the
     rows: [{ role: 'user', text: `native-${index} ${body}` }],
     next_cursor: index === 5 ? null : `c${index + 1}`, reset: index === 0 })
   const request = vi.fn(async (method: string, params: any) => {
-    if (method === 'session.transcript') return page(params.cursor ? Number(params.cursor.slice(1)) : 0)
-    if (method === 'session.resume') return { session_id: 'linked', stored_session_id: 'linked',
-      subscription_id: 'sub', authority_epoch: 1, execution_generation: 0, linked_codex: true,
-      messages: [{ role: 'user', text: 'STALE local mirror' }], running: false,
-      info: { model: 'test', tools: {}, skills: {} } }
+    if (method === 'session.transcript') {
+      return page(params.cursor ? Number(params.cursor.slice(1)) : 0)
+    }
+    if (method === 'session.resume') {
+      return { session_id: 'linked', stored_session_id: 'linked',
+        subscription_id: 'sub', authority_epoch: 1, execution_generation: 0, linked_codex: true,
+        messages: [{ role: 'user', text: 'STALE local mirror' }], running: false,
+        info: { model: 'test', tools: {}, skills: {} } }
+    }
     return {}
   })
   let lifecycle!: ReturnType<typeof useSessionLifecycle>

@@ -1,5 +1,7 @@
 import { atom } from 'nanostores'
 
+import { browserUiScale } from '@/lib/browser-zoom'
+
 // 'Source Code Pro' is bundled (src/fonts/, @font-face in src/styles.css) so the embedded
 // terminal renders identically without a system font; the rest stay installed-font fallbacks.
 export const DEFAULT_TERMINAL_FONT_FAMILY =
@@ -7,6 +9,33 @@ export const DEFAULT_TERMINAL_FONT_FAMILY =
 export const DEFAULT_TERMINAL_FONT_SIZE = 15
 export const MIN_TERMINAL_FONT_SIZE = 8
 export const MAX_TERMINAL_FONT_SIZE = 32
+/** Browser zoom scales the configured size (see scaledTerminalFontSize); this is its default. */
+export const BASE_TERMINAL_FONT_SIZE = DEFAULT_TERMINAL_FONT_SIZE
+
+/**
+ * Resolve the emulator font size for the active Webapp UI scale. Because
+ * `[data-xterm-host]` counter-zooms back to effective 1× CSS zoom so xterm's
+ * WebGL canvas and pointer mapper stay in 1:1 coordinate space, scaling the
+ * font size preserves perceived size with native-DPI glyph rendering.
+ *
+ * The base being scaled is the profile-configured size ($terminalFontSize,
+ * default DEFAULT_TERMINAL_FONT_SIZE), not a fixed constant: the live font
+ * setting and browser zoom must compose, so zoom multiplies whatever is set.
+ */
+export function scaledTerminalFontSize(scale?: number): number {
+  // Read `--browser-ui-scale` (via element-less browserUiScale()), not
+  // `documentElement.currentCSSZoom`: in Blink, `currentCSSZoom` lags a live
+  // `documentElement.style.zoom` write until the second animation frame, which
+  // would leave `zoom.onChanged` reading the previous scale.
+  const resolved = scale ?? (typeof document === 'undefined' ? 1 : browserUiScale())
+  const factor = Number.isFinite(resolved) && resolved > 0 ? resolved : 1
+
+  // The configured size, not BASE_TERMINAL_FONT_SIZE: a user size outside the
+  // default must survive a zoom change instead of snapping back to the default.
+  const base = normalizeTerminalFontSize($terminalFontSize.get())
+
+  return Math.max(1, Math.round(base * factor * 100) / 100)
+}
 
 export const TERMINAL_FONT_SUGGESTIONS = [
   'Source Code Pro',

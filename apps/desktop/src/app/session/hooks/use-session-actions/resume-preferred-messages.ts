@@ -1,6 +1,12 @@
 import { toChatMessages } from '@/lib/chat-messages'
 import type { ChatMessage } from '@/lib/chat-messages'
+import type { SessionMessagesResponse, SessionResumeResult } from '@/types/hermes'
 
+import {
+  liveTurnSettledDuringResume,
+  reconcileAuthoritativeChatMessages,
+  reconcileAuthoritativeMessages
+} from './resume-reconcile'
 import {
   chatMessageArraysEquivalent,
   dedupeInflightUserAgainstTranscript,
@@ -8,12 +14,6 @@ import {
   preserveLocalPendingTurnMessages,
   removeRepresentedLocalLiveProjection
 } from './utils'
-import {
-  liveTurnSettledDuringResume,
-  reconcileAuthoritativeChatMessages,
-  reconcileAuthoritativeMessages
-} from './resume-reconcile'
-import type { SessionMessagesResponse, SessionResumeResult } from '@/types/hermes'
 
 /**
  * Which transcript a resume publishes.
