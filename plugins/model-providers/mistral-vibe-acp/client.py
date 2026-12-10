@@ -111,6 +111,11 @@ class VibeACPClient(ACPClient):
     auth_required_hint = "Sign in with Vibe (`vibe --setup`) and retry."
 
     def __init__(self, **kwargs: Any) -> None:
+        if not callable(getattr(ACPClient, "initialize_params", None)):
+            raise RuntimeError(
+                "Hermes ACP transport lacks the initialize_params capability hook required by "
+                "Mistral Vibe structured ACP. Update Hermes before enabling this provider."
+            )
         # No repository path, project config, or project instruction file is given to Vibe.
         self._acp_cwd = str(_private_cwd())
         kwargs["acp_cwd"] = self._acp_cwd

@@ -678,6 +678,16 @@ def test_child_environment_keeps_vibe_launcher_settings_and_drops_hermes_keys(mo
     assert env["VIBE_ENABLE_TELEMETRY"] == "false"
 
 
+def test_provider_refuses_an_acp_bridge_without_capability_hook(monkeypatch):
+    _plugin_package()
+    from agent.acp_client import ACPClient
+    from hermes_vibe_acp.client import VibeACPClient
+
+    monkeypatch.delattr(ACPClient, "initialize_params")
+    with pytest.raises(RuntimeError, match="initialize_params capability hook"):
+        VibeACPClient(acp_command="unused")
+
+
 def test_vibe_client_advertises_no_acp_tools_and_rejects_filesystem_requests(tmp_path: Path, monkeypatch):
     _plugin_package()
     from hermes_vibe_acp.client import VibeACPClient

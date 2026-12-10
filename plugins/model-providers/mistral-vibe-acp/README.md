@@ -4,7 +4,8 @@ This provider uses Vibe 3.2.1 as an inference backend. Hermes sends structured m
 
 ## Requirements
 
-- Hermes v1 with provider plugins enabled
+- Hermes v1 with provider plugins enabled and the generic `ACPClient.initialize_params` hook. The
+  provider refuses to start without that hook because it must withhold ACP client tool capabilities.
 - Linux or macOS with the Vibe 3.2.1 Python tool installation
 - `uv tool install mistral-vibe==3.2.1`, followed by `vibe --setup`
 
