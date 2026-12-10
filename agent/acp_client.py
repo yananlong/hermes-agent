@@ -308,6 +308,10 @@ class ACPClient:
         """Error message for a CLI that exited before answering, or None for the generic one."""
         return None
 
+    def initialize_params(self) -> dict[str, Any]:
+        """ACP initialize payload; subclasses can withhold capabilities they do not implement."""
+        return dict(_INITIALIZE_PARAMS)
+
     def _resolve_command(self) -> str:
         return next((v for name in self.command_env_vars if (v := os.getenv(name, "").strip())), "") or self.default_command
 
@@ -487,7 +491,7 @@ class ACPClient:
             raise TimeoutError(f"Timed out waiting for {self.label} response to {method}.")
 
         try:
-            _request("initialize", _INITIALIZE_PARAMS)
+            _request("initialize", self.initialize_params())
             session = _request("session/new", {"cwd": self._acp_cwd, "mcpServers": []}) or {}
             if not str(session.get("sessionId") or "").strip():
                 raise RuntimeError(f"{self.label} did not return a sessionId.")

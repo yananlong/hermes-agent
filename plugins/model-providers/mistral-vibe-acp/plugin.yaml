@@ -1,0 +1,5 @@
+name: mistral-vibe-acp
+kind: model-provider
+version: 1.0.0
+description: Structured Vibe 3.2.1 inference over ACP with Hermes-owned tool execution
+author: Nous Research

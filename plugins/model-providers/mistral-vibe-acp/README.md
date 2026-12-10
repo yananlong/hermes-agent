@@ -1,0 +1,39 @@
+# Mistral Vibe structured ACP provider
+
+This provider uses Vibe 3.2.1 as an inference backend. Hermes sends structured messages and function schemas through a private ACP extension, receives structured assistant text and tool calls, and then runs tools through Hermes's normal executor and approval flow. Vibe's `/session/prompt` path is rejected for this transport.
+
+## Requirements
+
+- Hermes v1 with provider plugins enabled
+- Linux or macOS with the Vibe 3.2.1 Python tool installation
+- `uv tool install mistral-vibe==3.2.1`, followed by `vibe --setup`
+
+The packaged `vibe-acp-local` launcher finds the Python interpreter from the installed `vibe-acp` entrypoint and starts the reviewed adapter with `-I`. If Vibe is installed outside `PATH`, set `VIBE_ACP_BINARY` to the `vibe-acp` entrypoint. If its shebang does not identify the right interpreter, set `VIBE_ACP_PYTHON` to Vibe's Python executable. `VIBE_ACP_LOCAL_COMMAND` can point at a replacement launcher that implements the same extension.
+
+## Structured request contract
+
+The child supports text messages, assistant function calls and tool results, JSON Schema function definitions, Chat Completions `tool_choice`, temperature, output-token limits, reasoning effort, streaming deltas, and Vibe's reported token usage. Images, audio, redacted reasoning, legacy function calls, and malformed tool calls are rejected before inference; the adapter does not flatten or silently omit them.
+
+Model and reasoning picks go through ACP's session config options. The child patches Vibe's model-write seam to always send `session_only=True`, then confirms the selected model and effort in the live session and active Unified Harness route before calling the backend. Unsupported model or effort values fail closed. Hermes and Vibe retain separate tool loops: the extension calls Vibe 3's structured `execute_completion` directly, never its agent loop or dispatcher.
+
+The wire request is ACP `_hermes/v1/complete` (the Python agent method receives `hermes/v1/complete`). This is a private extension, not a standard ACP method. Compatibility is gated to exactly Vibe 3.2.1 because the adapter depends on private ACP, runtime-resource, protocol, and Unified Harness APIs.
+
+## Isolation and limitations
+
+- The launcher is tied to an empty scratch workspace and does not advertise ACP filesystem, terminal, or MCP client capabilities. Requests from Vibe for any ACP client tool are rejected. Vibe prompt execution is disabled, and the child environment disables Vibe tools, MCP, connectors, plugins, remote plugins, and telemetry.
+- Hermes API credentials and inherited `MISTRAL_API_KEY` shell values are not forwarded to the Vibe process. Vibe authenticates from its `VIBE_HOME/.env`, keyring, or the retained Vibe OIDC settings; run `vibe --setup` against the same `VIBE_HOME` used by Hermes. Vibe may maintain its own session and authentication state in that home.
+- Every Hermes completion uses a fresh ACP process and session. Streaming cancellation terminates only that request's child. There is no fallback to stock Vibe prompting or an HTTP client.
+- **Billing is uncertain.** This adapter bypasses Vibe's agent turn while using its authenticated Unified Harness completion backend. Hermes usage values are provider response usage, not evidence of which Mistral account or allowance was charged. Verify billing with Mistral before relying on a specific subscription bucket.
+
+No paid inference is needed for the unit tests. A real provider call requires a separately authorized Vibe account and has not been used as an installation test.
+
+## Development
+
+Run the optional Vibe 3.2.1 integration suite from a Hermes v1 checkout. It loads Vibe's native Rust protocol modules into the test process, so run this target on its own:
+
+```sh
+HERMES_TEST_VIBE_321=1 python -m pytest -q tests/test_mistral_vibe_structured_acp.py
+```
+
+The tests use local fixtures, a fake ACP backend, and the installed Vibe 3.2.1 process for a
+temporary-home startup/session configuration check. They do not issue inference requests.

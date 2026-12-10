@@ -1,0 +1,941 @@
+"""No-inference contracts for the Vibe 3.2.1 structured ACP provider."""
+
+from __future__ import annotations
+
+import asyncio
+import importlib
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import textwrap
+import time
+import types
+from pathlib import Path
+from types import SimpleNamespace as NS
+
+import pytest
+
+PLUGIN_DIR = Path(__file__).resolve().parents[1] / "plugins/model-providers/mistral-vibe-acp"
+VIBE_BINARY = os.environ.get("VIBE_ACP_BINARY") or shutil.which("vibe-acp")
+
+
+def _add_installed_vibe_to_path() -> bool:
+    """Use the installed Vibe interpreter for its private protocol package, if available."""
+    # Vibe includes native Rust modules. Keep them out of Hermes' broad test
+    # process unless an operator explicitly runs this isolated integration suite.
+    if os.environ.get("HERMES_TEST_VIBE_321") != "1":
+        return False
+    if importlib.util.find_spec("mistralai_vibe_local_harness") is not None:
+        return True
+    if not VIBE_BINARY:
+        return False
+    try:
+        first_line = Path(VIBE_BINARY).read_text(encoding="utf-8").splitlines()[0]
+        shebang = first_line.removeprefix("#!").split()
+        interpreter = os.environ.get("VIBE_ACP_PYTHON") or (shebang[0] if shebang else "")
+        if not interpreter or not Path(interpreter).is_file():
+            return False
+        result = subprocess.run(
+            [
+                interpreter,
+                "-c",
+                "import site; print('\\n'.join(site.getsitepackages()))",
+            ],
+            text=True,
+            capture_output=True,
+            check=True,
+            timeout=10,
+        )
+        for raw_path in result.stdout.splitlines():
+            if raw_path and raw_path not in sys.path:
+                sys.path.insert(0, raw_path)
+        return importlib.util.find_spec("mistralai_vibe_local_harness") is not None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
+
+
+VIBE_AVAILABLE = _add_installed_vibe_to_path()
+try:
+    VIBE_VERSION = importlib.metadata.version("mistral-vibe")
+except importlib.metadata.PackageNotFoundError:
+    VIBE_VERSION = None
+VIBE_321 = VIBE_AVAILABLE and VIBE_VERSION == "3.2.1"
+if VIBE_AVAILABLE:
+    from mistralai_vibe_local_harness.protocol import (
+        RustAssistantMessage,
+        RustCompletionResult,
+        RustCompletionResultToolCallPart,
+        RustJsonToolArguments,
+        RustModelToolCallPart,
+        RustReasoningPart,
+        RustReasoningTextContent,
+        RustSystemMessage,
+        RustTextContentBlock,
+        RustTokenUsage,
+        RustToolMessage,
+        RustUserMessage,
+    )
+    from mistralai_vibe_local_harness.vibe._credentials import StaticProviderCredentials
+    from mistralai_vibe_local_harness.vibe._runtime_config import (
+        LocalModelRoute,
+        LocalRuntimeAdapterConfig,
+    )
+else:
+    RustCompletionResult = None
+
+
+def _plugin_package():
+    """Load modules as a private package without importing Hermes' provider registration."""
+    package = sys.modules.get("hermes_vibe_acp")
+    if package is None:
+        package = types.ModuleType("hermes_vibe_acp")
+        package.__path__ = [str(PLUGIN_DIR)]
+        sys.modules[package.__name__] = package
+    return package
+
+
+def _vibe_types():
+    assert VIBE_AVAILABLE
+    return importlib.import_module("mistralai_vibe_local_harness.protocol")
+
+
+def _schema() -> dict:
+    return {
+        "type": "function",
+        "function": {
+            "name": "delegate_task",
+            "description": "Spawn isolated subagents.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "tasks": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "goal": {"type": "string"},
+                                "context": {"type": "string"},
+                                "group": {"type": "string"},
+                            },
+                            "required": ["goal"],
+                        },
+                    }
+                },
+                "required": ["tasks"],
+            },
+        },
+    }
+
+
+def _delegate_arguments(goal: str = "inspect the delegated task") -> str:
+    return json.dumps(
+        {
+            "tasks": [
+                {"goal": goal, "context": "Read the supplied evidence and report a concise result.", "group": "batch-a"},
+                {"goal": "check an independent detail", "context": "Return the exact file and line.", "group": "batch-a"},
+            ]
+        },
+        separators=(",", ":"),
+    )
+
+
+def _isolate_child_home(monkeypatch, tmp_path: Path) -> Path:
+    user_home = tmp_path / "user-home"
+    vibe_home = tmp_path / "vibe-home"
+    user_home.mkdir()
+    vibe_home.mkdir()
+    runtime_dir = user_home / "runtime"
+    runtime_dir.mkdir(mode=0o700)
+    monkeypatch.setenv("HOME", str(user_home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(user_home / "config"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(user_home / "data"))
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime_dir))
+    monkeypatch.setenv("VIBE_HOME", str(vibe_home))
+    return vibe_home
+
+
+def _completion_payload(*, label: str = "answer", call_id: str = "call-vibe-123") -> dict:
+    protocol = _vibe_types()
+    result = protocol.RustCompletionResult(
+        parts=[
+            protocol.RustReasoningPart(
+                content=[protocol.RustReasoningTextContent(text="brief reasoning")],
+            ),
+            protocol.RustTextContentBlock(text=label),
+            protocol.RustCompletionResultToolCallPart(
+                id=call_id,
+                name="delegate_task",
+                arguments_json=_delegate_arguments(),
+            ),
+        ],
+        finish_reason="tool_call",
+        usage=protocol.RustTokenUsage(
+            input_tokens=37,
+            output_tokens=12,
+            total_tokens=49,
+            cached_input_tokens=4,
+            reasoning_tokens=3,
+        ),
+    )
+    return result.model_dump(mode="json", by_alias=True, exclude_none=True)
+
+
+def _fake_acp_server(tmp_path: Path, *, block: bool = False) -> tuple[Path, Path]:
+    """Create a local ACP peer that returns a structured result and never performs inference."""
+    log_path = tmp_path / "acp-requests.jsonl"
+    completion = json.dumps(_completion_payload())
+    script = tmp_path / "fake_vibe_acp.py"
+    script.write_text(
+        textwrap.dedent(
+            f"""
+            import json
+            import signal
+            import sys
+            import time
+            from pathlib import Path
+
+            log_path = Path(sys.argv[1])
+            block_calls = {block!r}
+            completion = json.loads({completion!r})
+            config = [
+                {{"id": "model", "category": "model", "currentValue": "mistral-large-4-0",
+                  "options": [{{"value": "mistral-large-4-0"}}, {{"value": "mistral-medium-3.5"}}]}},
+                {{"id": "thinking", "category": "thinking", "currentValue": "high",
+                  "options": [{{"value": "off"}}, {{"value": "low"}}, {{"value": "high"}}]}},
+            ]
+            def record(value):
+                with log_path.open("a", encoding="utf-8") as stream:
+                    stream.write(json.dumps(value) + "\\n")
+            def respond(request, result):
+                print(json.dumps({{"jsonrpc": "2.0", "id": request["id"], "result": result}}), flush=True)
+            def cancelled(_signal, _frame):
+                record({{"event": "cancelled"}})
+                raise SystemExit(0)
+            signal.signal(signal.SIGTERM, cancelled)
+            for line in sys.stdin:
+                request = json.loads(line)
+                method = request.get("method")
+                params = request.get("params") or {{}}
+                record({{"method": method, "params": params}})
+                if method == "initialize":
+                    respond(request, {{"protocolVersion": 1}})
+                elif method == "session/new":
+                    respond(request, {{"sessionId": "fake-session", "configOptions": config}})
+                elif method == "session/set_config_option":
+                    option = next(row for row in config if row["id"] == params["configId"])
+                    option["currentValue"] = params["value"]
+                    respond(request, {{"configOptions": config}})
+                elif method == "_hermes/v1/complete":
+                    message = params["messages"][-1]
+                    label = message["content"]
+                    if block_calls:
+                        started = Path(sys.argv[2]) / (label + ".started")
+                        release = Path(sys.argv[2]) / (label + ".release")
+                        started.write_text("started", encoding="utf-8")
+                        while not release.exists():
+                            time.sleep(0.02)
+                    if params.get("stream"):
+                        update = {{"sessionUpdate": "agent_message_chunk", "content": {{"text": "answer"}}}}
+                        print(json.dumps({{"jsonrpc": "2.0", "method": "session/update",
+                            "params": {{"sessionId": params["sessionId"], "update": update}}}}), flush=True)
+                        thought = {{"sessionUpdate": "agent_thought_chunk", "content": {{"text": "brief reasoning"}}}}
+                        print(json.dumps({{"jsonrpc": "2.0", "method": "session/update",
+                            "params": {{"sessionId": params["sessionId"], "update": thought}}}}), flush=True)
+                    result = {{"model": params["model"], "actionId": "fake-action", "completion": completion}}
+                    respond(request, result)
+                else:
+                    respond(request, {{}})
+            """
+        ),
+        encoding="utf-8",
+    )
+    return script, log_path
+
+
+def _fake_vibe3_acp_process(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
+    """Run the installed Vibe ACP server with its Mistral SDK seam replaced locally."""
+    log_path = tmp_path / "fake-mistral-requests.jsonl"
+    config_path = tmp_path / "fake-vibe-route.json"
+    env_config_path = tmp_path / "vibe-environment-config.json"
+    script = tmp_path / "fake_backend_vibe_acp.py"
+    script.write_text(
+        textwrap.dedent(
+            f"""
+            import json
+            import runpy
+            import sys
+            import asyncio
+            from pathlib import Path
+            from types import SimpleNamespace as NS
+
+            log_path = Path({str(log_path)!r})
+            config_path = Path({str(config_path)!r})
+            env_config_path = Path({str(env_config_path)!r})
+            from vibe.core.config.layers.environment import EnvironmentLayer
+            from vibe.core.config.vibe_schema import VibeConfigSchema
+            environment = asyncio.run(EnvironmentLayer(schema=VibeConfigSchema)._build_config_snapshot()).data
+            env_config_path.write_text(json.dumps({{
+                name: environment.get(name) for name in (
+                    "disabled_tools", "enable_mcp", "enable_connectors", "enabled_plugins",
+                    "disabled_plugins", "experimental_enable_remote_plugins", "enable_telemetry",
+                )
+            }}), encoding="utf-8")
+            class Events:
+                async def __aenter__(self): return self
+                async def __aexit__(self, *_args): return None
+                def __aiter__(self):
+                    async def rows():
+                        yield {{"choices": [{{"index": 0, "delta": {{"content": [
+                            {{"type": "thinking", "thinking": [{{"type": "text", "text": "fake reasoning"}}]}},
+                            {{"type": "text", "text": "fake structured answer"}},
+                        ]}}, "finish_reason": None}}]}}
+                        yield {{"choices": [{{"index": 0, "delta": {{"tool_calls": [{{
+                            "index": 0, "id": "call-process-321",
+                            "function": {{"name": "delegate_task", "arguments": {str(_delegate_arguments())!r}}},
+                        }}]}}, "finish_reason": "tool_calls"}}],
+                            "usage": {{"prompt_tokens": 41, "completion_tokens": 17, "total_tokens": 58}}}}
+                    return rows()
+
+            class Chat:
+                async def stream_async(self, **kwargs):
+                    allowed = ("model", "reasoning_effort", "temperature", "max_tokens", "tool_choice")
+                    row = {{key: kwargs.get(key) for key in allowed}}
+                    with log_path.open("a", encoding="utf-8") as stream:
+                        stream.write(json.dumps(row) + "\\n")
+                    return Events()
+
+            class Client:
+                def __init__(self): self.chat = Chat()
+
+            import mistralai_vibe_local_harness.vibe.adapters.mistral as adapter
+            import mistralai_vibe_local_harness.vibe._completion as completion
+            adapter.Mistral = lambda *_args, **_kwargs: Client()
+            original_execute = completion.execute_completion
+            async def inspect_config(action, messages, tools, config, **kwargs):
+                safe = {{
+                    "active_model_alias": config.active_model_alias,
+                    "active_route_model": config.active_model.model,
+                    "active_thinking": config.active_model.thinking,
+                }}
+                config_path.write_text(json.dumps(safe), encoding="utf-8")
+                return await original_execute(action, messages, tools, config, **kwargs)
+            completion.execute_completion = inspect_config
+            runpy.run_path({str(PLUGIN_DIR / 'vibe3_acp.py')!r}, run_name="__main__")
+            """
+        ),
+        encoding="utf-8",
+    )
+    return script, log_path, config_path, env_config_path
+
+
+def _read_log(path: Path) -> list[dict]:
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
+
+
+def _wait_for(path: Path, timeout: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if path.exists():
+            return
+        time.sleep(0.02)
+    raise AssertionError(f"timed out waiting for {path}")
+
+
+@pytest.mark.skipif(not VIBE_AVAILABLE, reason="Vibe 3.2.1 protocol package is not installed")
+def test_wire_preserves_tool_ids_results_schemas_choice_and_usage():
+    _plugin_package()
+    wire = importlib.import_module("hermes_vibe_acp.wire")
+    messages = [
+        {"role": "system", "content": "system prompt"},
+        {"role": "developer", "content": "developer instruction"},
+        {"role": "user", "content": [{"type": "text", "text": "delegate this"}]},
+        {
+            "role": "assistant",
+            "content": "Starting delegation.",
+            "tool_calls": [
+                {
+                    "id": "call-vibe-123",
+                    "type": "function",
+                    "function": {"name": "delegate_task", "arguments": _delegate_arguments()},
+                }
+            ],
+        },
+        {"role": "tool", "name": "delegate_task", "tool_call_id": "call-vibe-123", "content": "accepted"},
+    ]
+    tools = [tool for tool in wire.tools_to_vibe([_schema()])]
+    converted = wire.messages_to_vibe(messages)
+
+    assert isinstance(converted[0], RustSystemMessage)
+    assert isinstance(converted[1], RustSystemMessage)
+    assert isinstance(converted[2], RustUserMessage)
+    assert isinstance(converted[3], RustAssistantMessage)
+    call = next(part for part in converted[3].content if isinstance(part, RustModelToolCallPart))
+    assert call.id == "call-vibe-123"
+    assert call.name == "delegate_task"
+    assert call.arguments.value["tasks"][0]["group"] == "batch-a"
+    assert isinstance(call.arguments, RustJsonToolArguments)
+    result = converted[4]
+    assert isinstance(result, RustToolMessage)
+    assert (result.tool_call_id, result.name, result.outcome) == ("call-vibe-123", "delegate_task", "success")
+    assert tools[0].parameters == _schema()["function"]["parameters"]
+    assert wire.tool_choice_to_mistral(
+        {"type": "function", "function": {"name": "delegate_task"}}, tools
+    ) == {"type": "function", "function": {"name": "delegate_task"}}
+
+    response = wire.result_to_openai(
+        NS(
+            action_id="action-1",
+            result=RustCompletionResult.model_validate(_completion_payload(call_id="call-vibe-123")),
+        ),
+        "mistral-medium-3.5",
+    )
+    message = response.choices[0].message
+    assert message.tool_calls[0].id == "call-vibe-123"
+    assert message.tool_calls[0].call_id == "call-vibe-123"
+    assert json.loads(message.tool_calls[0].function.arguments)["tasks"][1]["goal"] == "check an independent detail"
+    assert message.reasoning_content == "brief reasoning"
+    assert response.usage.prompt_tokens == 37
+    assert response.usage.completion_tokens == 12
+    assert response.usage.total_tokens == 49
+    assert response.usage.prompt_tokens_details.cached_tokens == 4
+    assert response.usage.completion_tokens_details.reasoning_tokens == 3
+    assert response.choices[0].finish_reason == "tool_calls"
+
+
+@pytest.mark.skipif(not VIBE_AVAILABLE, reason="Vibe 3.2.1 protocol package is not installed")
+def test_wire_rejects_unsupported_message_content_and_schema_fields():
+    _plugin_package()
+    wire = importlib.import_module("hermes_vibe_acp.wire")
+    with pytest.raises(wire.UnsupportedPayload, match="cannot represent|text-only"):
+        wire.messages_to_vibe([{"role": "user", "content": [{"type": "image_url", "image_url": "x"}]}])
+    with pytest.raises(wire.UnsupportedPayload, match="refusal"):
+        wire.messages_to_vibe([{"role": "assistant", "content": None, "refusal": "declined"}])
+    with pytest.raises(wire.UnsupportedPayload, match="strict"):
+        wire.tools_to_vibe(
+            [{"type": "function", "function": {**_schema()["function"], "strict": True}}]
+        )
+
+
+@pytest.mark.skipif(not VIBE_AVAILABLE, reason="Vibe 3.2.1 protocol package is not installed")
+def test_fake_acp_round_trip_uses_exact_session_model_and_effort(tmp_path: Path, monkeypatch):
+    _plugin_package()
+    from hermes_vibe_acp.client import VibeACPClient
+
+    script, log_path = _fake_acp_server(tmp_path)
+    _isolate_child_home(monkeypatch, tmp_path)
+    client = VibeACPClient(acp_command=sys.executable, acp_args=[str(script), str(log_path)])
+    try:
+        response = client.chat.completions.create(
+            model="mistral-medium-3.5",
+            messages=[
+                {"role": "user", "content": "delegate this"},
+                {"role": "assistant", "content": None, "tool_calls": [
+                    {"id": "prior-call", "type": "function", "function": {
+                        "name": "delegate_task", "arguments": _delegate_arguments("continue the nested plan")
+                    }}
+                ]},
+                {"role": "tool", "name": "delegate_task", "tool_call_id": "prior-call", "content": "child ready"},
+            ],
+            tools=[_schema()],
+            tool_choice={"type": "function", "function": {"name": "delegate_task"}},
+            reasoning_effort="low",
+            temperature=0.25,
+            max_tokens=123,
+            timeout=20,
+        )
+    finally:
+        client.close()
+
+    call = response.choices[0].message.tool_calls[0]
+    assert call.id == "call-vibe-123"
+    assert json.loads(call.function.arguments)["tasks"][0]["goal"] == "inspect the delegated task"
+    assert response.usage.total_tokens == 49
+    assert response.model == "mistral-medium-3.5"
+    records = _read_log(log_path)
+    init = next(row["params"] for row in records if row["method"] == "initialize")
+    session_new = next(row["params"] for row in records if row["method"] == "session/new")
+    payload = next(row["params"] for row in records if row["method"] == "_hermes/v1/complete")
+    assert init["clientCapabilities"] == {}
+    assert session_new["mcpServers"] == []
+    assert payload["model"] == "mistral-medium-3.5"
+    assert payload["reasoningEffort"] == "low"
+    assert payload["messages"][1]["tool_calls"][0]["id"] == "prior-call"
+    assert payload["messages"][2]["tool_call_id"] == "prior-call"
+    assert payload["tools"] == [_schema()]
+    assert payload["toolChoice"] == {"type": "function", "function": {"name": "delegate_task"}}
+
+
+@pytest.mark.skipif(not VIBE_AVAILABLE, reason="Vibe 3.2.1 protocol package is not installed")
+def test_live_stream_cancels_only_its_child_and_leaves_concurrent_sibling_running(tmp_path: Path, monkeypatch):
+    _plugin_package()
+    from hermes_vibe_acp.client import VibeACPClient
+
+    script, log_path = _fake_acp_server(tmp_path, block=True)
+    _isolate_child_home(monkeypatch, tmp_path)
+    client = VibeACPClient(
+        acp_command=sys.executable,
+        acp_args=[str(script), str(log_path), str(tmp_path)],
+    )
+    first = client.chat.completions.create(
+        model="mistral-large-4-0", messages=[{"role": "user", "content": "first"}],
+        tools=[_schema()], stream=True, timeout=30,
+    )
+    second = client.chat.completions.create(
+        model="mistral-large-4-0", messages=[{"role": "user", "content": "second"}],
+        tools=[_schema()], stream=True, timeout=30,
+    )
+    try:
+        _wait_for(tmp_path / "first.started")
+        _wait_for(tmp_path / "second.started")
+        first.close()
+        release = tmp_path / "second.release"
+        release.write_text("go", encoding="utf-8")
+        chunks = list(second)
+        assert any(getattr(chunk.choices[0].delta, "tool_calls", None) for chunk in chunks if chunk.choices)
+        assert (tmp_path / "first.started").exists()
+        assert any(row.get("event") == "cancelled" for row in _read_log(log_path))
+        assert sum(
+            row.get("params", {}).get("messages", [{}])[-1].get("content") == "first"
+            and row.get("method") == "_hermes/v1/complete"
+            for row in _read_log(log_path)
+        ) == 1
+    finally:
+        first.close()
+        second.close()
+        client.close()
+
+
+@pytest.mark.skipif(not VIBE_AVAILABLE, reason="Vibe 3.2.1 protocol package is not installed")
+def test_chat_options_and_content_that_cannot_be_represented_fail_before_spawn(tmp_path: Path, monkeypatch):
+    _plugin_package()
+    from hermes_vibe_acp.client import VibeACPClient
+
+    script, log_path = _fake_acp_server(tmp_path)
+    _isolate_child_home(monkeypatch, tmp_path)
+    client = VibeACPClient(acp_command=sys.executable, acp_args=[str(script), str(log_path)])
+    with pytest.raises(ValueError, match="response_format"):
+        client.chat.completions.create(
+            messages=[{"role": "user", "content": "json please"}],
+            response_format={"type": "json_object"},
+        )
+    with pytest.raises(ValueError, match="cannot represent|text-only"):
+        client.chat.completions.create(
+            messages=[{"role": "user", "content": [{"type": "image_url", "image_url": "x"}]}],
+        )
+    assert not log_path.exists()
+
+
+def test_child_environment_keeps_vibe_launcher_settings_and_drops_hermes_keys(monkeypatch):
+    _plugin_package()
+    from hermes_vibe_acp.client import _child_environment
+
+    monkeypatch.setenv("VIBE_ACP_BINARY", "/opt/vibe/bin/vibe-acp")
+    monkeypatch.setenv("VIBE_ACP_PYTHON", "/opt/vibe/bin/python")
+    monkeypatch.setenv("VIBE_CLI_OIDC_ORGANIZATION_ID", "vibe-org")
+    monkeypatch.setenv("OPENAI_API_KEY", "hermes-openai-secret")
+    monkeypatch.setenv("HERMES_API_KEY", "hermes-generic-secret")
+    monkeypatch.setenv("MISTRAL_API_KEY", "shell-key-is-not-inherited")
+    env = _child_environment()
+    assert env["VIBE_ACP_BINARY"] == "/opt/vibe/bin/vibe-acp"
+    assert env["VIBE_ACP_PYTHON"] == "/opt/vibe/bin/python"
+    assert env["VIBE_CLI_OIDC_ORGANIZATION_ID"] == "vibe-org"
+    assert "OPENAI_API_KEY" not in env
+    assert "HERMES_API_KEY" not in env
+    assert "MISTRAL_API_KEY" not in env
+    assert env["VIBE_ENABLE_MCP"] == "false"
+    assert env["VIBE_ENABLE_CONNECTORS"] == "false"
+    assert env["VIBE_ENABLE_TELEMETRY"] == "false"
+
+
+def test_vibe_client_advertises_no_acp_tools_and_rejects_filesystem_requests(tmp_path: Path, monkeypatch):
+    _plugin_package()
+    from hermes_vibe_acp.client import VibeACPClient
+
+    _isolate_child_home(monkeypatch, tmp_path)
+
+    class Stdin:
+        def __init__(self):
+            self.rows = []
+
+        def write(self, value):
+            self.rows.append(value)
+
+        def flush(self):
+            return None
+
+    process = NS(stdin=Stdin())
+    client = VibeACPClient(acp_command="unused")
+    try:
+        assert client.initialize_params()["clientCapabilities"] == {}
+        handled = client._handle_server_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 41,
+                "method": "fs/read_text_file",
+                "params": {"path": "/etc/passwd"},
+            },
+            process=process,
+            cwd=str(tmp_path),
+            text_parts=[],
+            reasoning_parts=[],
+            allow_file_requests=True,
+        )
+    finally:
+        client.close()
+
+    assert handled is True
+    response = json.loads(process.stdin.rows[0])
+    assert response["id"] == 41
+    assert response["error"]["code"] == -32601
+    assert "does not expose ACP client tools" in response["error"]["message"]
+
+
+def test_provider_profile_honors_external_process_command_override(tmp_path: Path, monkeypatch):
+    _plugin_package()
+    profile_module = importlib.import_module("hermes_vibe_acp.profile")
+    profile = profile_module.VibeACPProfile(name="mistral-vibe-profile-test")
+    _isolate_child_home(monkeypatch, tmp_path)
+    client = profile.create_client(
+        api_key="mistral-vibe-profile-test",
+        base_url="process://mistral-vibe-structured",
+        command="/tmp/replacement-vibe-acp",
+        args=["--test-extension"],
+    )
+    try:
+        assert client._acp_command == "/tmp/replacement-vibe-acp"
+        assert client._acp_args == ["--test-extension"]
+    finally:
+        client.close()
+
+
+@pytest.mark.skipif(not VIBE_321, reason="Vibe 3.2.1 is not installed")
+def test_real_vibe_acp_process_fake_backend_structured_round_trip(tmp_path: Path, monkeypatch):
+    _plugin_package()
+    from hermes_vibe_acp.client import VibeACPClient
+
+    if not VIBE_BINARY:
+        pytest.skip("vibe-acp executable is not on PATH")
+    first = Path(VIBE_BINARY).read_text(encoding="utf-8").splitlines()[0].removeprefix("#!").split()
+    python = os.environ.get("VIBE_ACP_PYTHON") or (first[0] if first else "")
+    if not python or not Path(python).is_file():
+        pytest.skip("installed Vibe Python interpreter is unavailable")
+
+    vibe_home = _isolate_child_home(monkeypatch, tmp_path)
+    (vibe_home / ".env").write_text("MISTRAL_API_KEY=unit-test-no-inference\n", encoding="utf-8")
+    script, backend_log, route_log, env_config_log = _fake_vibe3_acp_process(tmp_path)
+    client = VibeACPClient(acp_command=python, acp_args=[str(script)])
+    try:
+        response = client.chat.completions.create(
+            model="mistral-medium-3.5",
+            messages=[{"role": "user", "content": "delegate the request"}],
+            tools=[_schema()],
+            tool_choice={"type": "function", "function": {"name": "delegate_task"}},
+            reasoning_effort="high",
+            temperature=0.25,
+            max_tokens=123,
+            timeout=60,
+        )
+    finally:
+        client.close()
+
+    message = response.choices[0].message
+    assert message.content == "fake structured answer"
+    assert message.reasoning_content == "fake reasoning"
+    assert message.tool_calls[0].id == "call-process-321"
+    assert message.tool_calls[0].function.name == "delegate_task"
+    assert json.loads(message.tool_calls[0].function.arguments)["tasks"][0]["group"] == "batch-a"
+    assert response.model == "mistral-medium-3.5"
+    assert response.usage.total_tokens == 58
+    route = json.loads(route_log.read_text(encoding="utf-8"))
+    assert route["active_model_alias"] == "mistral-medium-3.5"
+    assert route["active_route_model"] == "mistral-vibe-cli-latest"
+    assert route["active_thinking"] == "high"
+    env_config = json.loads(env_config_log.read_text(encoding="utf-8"))
+    assert env_config == {
+        "disabled_tools": ["*"],
+        "enable_mcp": False,
+        "enable_connectors": False,
+        "enabled_plugins": [],
+        "disabled_plugins": ["*"],
+        "experimental_enable_remote_plugins": False,
+        "enable_telemetry": False,
+    }
+    backend_request = _read_log(backend_log)[0]
+    assert backend_request == {
+        "model": route["active_route_model"],
+        "reasoning_effort": "high",
+        "temperature": 0.25,
+        "max_tokens": 123,
+        "tool_choice": {"type": "function", "function": {"name": "delegate_task"}},
+    }
+
+
+@pytest.mark.skipif(not VIBE_321, reason="Vibe 3.2.1 is not installed")
+def test_real_vibe_acp_startup_and_model_effort_writes_stay_session_only(tmp_path: Path, monkeypatch):
+    _plugin_package()
+    from hermes_vibe_acp.client import VibeACPClient
+
+    if not VIBE_BINARY:
+        pytest.skip("vibe-acp executable is not on PATH")
+    first = Path(VIBE_BINARY).read_text(encoding="utf-8").splitlines()[0].removeprefix("#!").split()
+    python = os.environ.get("VIBE_ACP_PYTHON") or (first[0] if first else "")
+    if not python or not Path(python).is_file():
+        pytest.skip("installed Vibe Python interpreter is unavailable")
+    vibe_home = _isolate_child_home(monkeypatch, tmp_path)
+    (vibe_home / ".env").write_text("MISTRAL_API_KEY=unit-test-no-inference\n", encoding="utf-8")
+    config_path = vibe_home / "config.yaml"
+    before_config = config_path.read_bytes() if config_path.exists() else None
+    monkeypatch.setenv("VIBE_ACP_BINARY", VIBE_BINARY)
+    monkeypatch.setenv("VIBE_ACP_PYTHON", python)
+    client = VibeACPClient(acp_command=str(PLUGIN_DIR / "vibe-acp-local"))
+    try:
+        with client._session(60, allow_file_requests=False) as (session, request):
+            model_option = next(row for row in session["configOptions"] if row["id"] == "model")
+            default_model = model_option["currentValue"]
+            alternate = next(row["value"] for row in model_option["options"] if row["value"] != default_model)
+            assert client._select_model(request, session, alternate) == alternate
+            thinking = next(row for row in session["configOptions"] if row.get("id") == "thinking")
+            effort = next(row["value"] for row in thinking["options"] if row["value"] != thinking["currentValue"])
+            client._select_reasoning(request, session, effort)
+            assert next(row for row in session["configOptions"] if row["id"] == "model")["currentValue"] == alternate
+            assert next(row for row in session["configOptions"] if row["id"] == "thinking")["currentValue"] == effort
+            sibling = request("session/new", {"cwd": client._acp_cwd, "mcpServers": []})
+            assert next(row for row in sibling["configOptions"] if row["id"] == "model")["currentValue"] == default_model
+    finally:
+        client.close()
+    after_config = config_path.read_bytes() if config_path.exists() else None
+    assert after_config == before_config
+
+
+@pytest.mark.skipif(not VIBE_321, reason="Vibe 3.2.1 private APIs are not installed")
+def test_unified_completion_is_structured_and_hermes_delegation_executor_owns_calls(monkeypatch):
+    _plugin_package()
+    from hermes_vibe_acp import vibe3_extension
+    from agent import tool_executor
+    from tools.delegate_task_tool import DELEGATE_TASK_SCHEMA
+    from vibe.acp.agent import VibeAcpAgent
+    from vibe.app_server import _model, _runtime_resources
+    from vibe.app_server._runtime_resources import ConfigResource
+    from vibe.app_server._unified_harness_backend_adapter import UnifiedHarnessBackendAdapter
+    import mistralai_vibe_local_harness.vibe.adapters.mistral as mistral_adapter
+
+    # Preserve class methods because install() intentionally patches Vibe's private API in-process.
+    for target, name in (
+        (ConfigResource, "write_model"),
+        (VibeAcpAgent, "ext_method"),
+        (VibeAcpAgent, "prompt"),
+        (VibeAcpAgent, "_create_session"),
+        (mistral_adapter, "Mistral"),
+        (_model, "validate_wire"),
+    ):
+        monkeypatch.setattr(target, name, getattr(target, name))
+    monkeypatch.setattr(_model, "validate_wire", lambda _schema, value: value)
+    sent_requests: list[dict] = []
+
+    class FakeEvents:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        def __aiter__(self):
+            async def events():
+                yield {
+                    "choices": [{"index": 0, "delta": {"content": [
+                        {"type": "thinking", "thinking": [{"type": "text", "text": "brief reasoning"}]},
+                        {"type": "text", "text": "answer"},
+                    ]}, "finish_reason": None}]
+                }
+                yield {
+                    "choices": [{"index": 0, "delta": {"tool_calls": [{
+                        "index": 0,
+                        "id": "call-nested-123",
+                        "function": {"name": "delegate_task", "arguments": _delegate_arguments()},
+                    }]}, "finish_reason": "tool_calls"}],
+                    "usage": {"prompt_tokens": 37, "completion_tokens": 12, "total_tokens": 49,
+                              "prompt_tokens_details": {"cached_tokens": 4}},
+                }
+            return events()
+
+    class FakeChat:
+        async def stream_async(self, **kwargs):
+            sent_requests.append(kwargs)
+            return FakeEvents()
+
+    class FakeMistralClient:
+        chat = FakeChat()
+
+    monkeypatch.setattr(mistral_adapter, "Mistral", lambda *_args, **_kwargs: FakeMistralClient())
+    vibe3_extension.install()
+
+    # Directly exercise the patched Vibe config seam: the remote config write is session-only.
+    writes = []
+
+    class FakeConnection:
+        async def connect(self):
+            return self
+
+        async def request(self, method, params):
+            writes.append((method, params))
+            return NS(applied=True, runtime="runtime", status="applied", rejected=False, reason=None, failures=[])
+
+    resource = object.__new__(ConfigResource)
+    resource._connection = FakeConnection()
+    resource._state = NS(session_id="session-one")
+    applied_runtime = []
+    resource._apply_runtime = applied_runtime.append
+    status = asyncio.run(resource.write_model(model_alias="mistral-medium-3.5", reasoning_effort="high"))
+    assert status == "applied"
+    assert writes[0][0] == "config/model/write"
+    assert writes[0][1].session_only is True
+    assert applied_runtime == ["runtime"]
+
+    model = "mistral-medium-3.5"
+    route = LocalModelRoute(model=model, thinking="high")
+    config = LocalRuntimeAdapterConfig(
+        provider="mistral", backend="mistral", api_style="openai", model=model,
+        active_model=route, active_model_alias=model, thinking="high",
+        credentials=StaticProviderCredentials("fake-provider-token"),
+    )
+    root = object.__new__(UnifiedHarnessBackendAdapter)
+    object.__setattr__(root, "_adapter_config", config)
+    object.__setattr__(root, "_session", NS(session_id="session-one"))
+    active_model = NS(alias=model, thinking="high")
+    session = NS(
+        id="session-one",
+        app_server=NS(resources=NS(config=NS(current=NS(active_model=active_model)))),
+    )
+    updates = []
+
+    class FakeACPClient:
+        async def session_update(self, **kwargs):
+            updates.append(kwargs)
+
+    class FakeAgent:
+        client = FakeACPClient()
+        _harness_host = NS(_servers=[NS(_root=root)])
+
+        def _get_session(self, session_id):
+            assert session_id == "session-one"
+            return session
+
+    response = asyncio.run(
+        VibeAcpAgent.ext_method(
+            FakeAgent(),
+            "hermes/v1/complete",
+            {
+                "sessionId": "session-one",
+                "model": model,
+                "reasoningEffort": "high",
+                "messages": [{"role": "user", "content": "delegate the request"}],
+                "tools": [{
+                    "type": "function",
+                    "function": {
+                        "name": "delegate_task",
+                        "description": "Spawn subagents.",
+                        "parameters": DELEGATE_TASK_SCHEMA["parameters"],
+                    },
+                }],
+                "toolChoice": {"type": "function", "function": {"name": "delegate_task"}},
+                "stream": True,
+                "temperature": 0.25,
+                "maxTokens": 123,
+            },
+        )
+    )
+    assert response["model"] == model
+    completion = RustCompletionResult.model_validate(response["completion"])
+    converted = importlib.import_module("hermes_vibe_acp.wire").result_to_openai(
+        NS(action_id=response["actionId"], result=completion), model
+    )
+    tool_call = converted.choices[0].message.tool_calls[0]
+    assert tool_call.id == "call-nested-123"
+    assert converted.choices[0].message.reasoning_content == "brief reasoning"
+    assert converted.usage.total_tokens == 49
+    sdk_request = sent_requests[0]
+    assert sdk_request["model"] == model
+    assert sdk_request["reasoning_effort"] == "high"
+    assert sdk_request["temperature"] == 0.25
+    assert sdk_request["max_tokens"] == 123
+    assert sdk_request["tool_choice"] == {"type": "function", "function": {"name": "delegate_task"}}
+    assert any(update["update"].session_update == "agent_message_chunk" for update in updates)
+    assert any(update["update"].session_update == "agent_thought_chunk" for update in updates)
+
+    # Feed Vibe's structured result into Hermes' real normal tool executor. Its
+    # delegate_task registry route keeps the IDs and nested task schema intact.
+    import tools.delegate_task_tool  # registers the built-in Hermes dispatcher
+    dispatched = []
+
+    def run_executor_call(call, depth):
+        agent = NS(
+            _interrupt_requested=False,
+            _incremental_persistence_failed=False,
+            _delegate_spinner=None,
+            _delegate_depth=depth,
+            _should_emit_quiet_tool_messages=lambda: False,
+            _dispatch_delegate_task=lambda args: dispatched.append((depth, args)) or "delegation accepted",
+        )
+        rows = []
+
+        def execute_middleware(_agent, *, function_args, execute, **_kwargs):
+            result = execute(function_args)
+            return tool_executor._ManagedToolResult(
+                result=result,
+                args=function_args,
+                middleware_trace=[],
+                blocked=False,
+                dispatched=True,
+            )
+
+        def publish(_agent, messages, ref, managed, **_kwargs):
+            messages.append({
+                "role": "tool", "name": ref.name, "tool_call_id": ref.call_id,
+                "content": managed.result,
+            })
+            return True
+
+        with monkeypatch.context() as patch:
+            patch.setattr(tool_executor, "_budget_for_agent", lambda _agent: object())
+            patch.setattr(tool_executor, "_start_quiet_tool_spinner", lambda *_args, **_kwargs: None)
+            patch.setattr(tool_executor, "_run_sequential_tool_execution_middleware", execute_middleware)
+            patch.setattr(tool_executor, "_publish_sequential_result", publish)
+            tool_executor._execute_tool_calls_sequential(
+                agent, NS(tool_calls=[call]), rows, "task", finalize=False,
+            )
+        return rows
+
+    root_rows = run_executor_call(tool_call, depth=0)
+    nested = NS(
+        id="call-child-456",
+        type="function",
+        function=NS(name="delegate_task", arguments=_delegate_arguments("child delegates again")),
+    )
+    child_rows = run_executor_call(nested, depth=1)
+    assert [depth for depth, _args in dispatched] == [0, 1]
+    assert dispatched[0][1]["tasks"][0]["group"] == "batch-a"
+    assert dispatched[1][1]["tasks"][0]["goal"] == "child delegates again"
+    assert root_rows[0]["tool_call_id"] == "call-nested-123"
+    assert child_rows[0]["tool_call_id"] == "call-child-456"
+
+    with pytest.raises(Exception, match="Vibe agent loop is disabled"):
+        asyncio.run(VibeAcpAgent.prompt(FakeAgent(), "session-one", []))
+    with pytest.raises(Exception, match="do not accept ACP MCP servers"):
+        asyncio.run(
+            VibeAcpAgent._create_session(
+                FakeAgent(), Path("/tmp"), None, mcp_servers=[object()],
+            )
+        )
+
+
+def test_private_api_version_gate_fails_closed(monkeypatch):
+    _plugin_package()
+    extension = importlib.import_module("hermes_vibe_acp.vibe3_extension")
+    monkeypatch.setattr(extension, "version", lambda _name: "3.2.2")
+    with pytest.raises(RuntimeError, match="supports Vibe 3.2.1"):
+        extension.install()
