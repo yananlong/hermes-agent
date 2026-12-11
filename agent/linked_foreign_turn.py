@@ -24,6 +24,7 @@ re-reads the native store (``hermes_cli/{claude,mistral}_linked_history.py``).
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -79,6 +80,25 @@ def linked_compaction_refusal(agent_name: str | None) -> str | None:
         return ("This session's stored configuration cannot be read, so its native thread cannot "
                 "be compacted — re-link the session from the foreign session list")
     return None
+
+
+def linked_compaction_outcome(
+    agent: Any, trigger: str | None, force: bool,
+    fallback: Callable[[], tuple[list, str]],
+) -> tuple[list, str] | None:
+    """The no-op outcome for an automatic pass on a linked foreign row, else ``None``.
+
+    A forced (manual) pass raises ``ValueError``: the caller asked for a summary this row
+    cannot produce. ``fallback`` supplies the untouched ``(messages, system prompt)``.
+    """
+    refusal = linked_compaction_refusal(linked_foreign_agent(agent))
+    if refusal is None:
+        return None
+    if force:
+        raise ValueError(refusal)
+    logger.info("Compression skipped for a linked native row (%s, session=%s)",
+                trigger or "auto", getattr(agent, "session_id", None) or "none")
+    return fallback()
 
 
 #: What the user can do about each typed refusal. Codes come from the transports / resume
@@ -414,7 +434,7 @@ def _linked_turn_refusals() -> tuple[type[BaseException], ...]:
                                ("agent.transports.vibe_cli_resume", ("VibeResumeError",))):
         try:
             module = __import__(module_name, fromlist=list(names))
-        except Exception:  # pragma: no cover - a build without that adapter
+        except ImportError:  # pragma: no cover - a build without that adapter
             continue
         kinds.extend(getattr(module, name) for name in names if isinstance(getattr(module, name, None), type))
     return tuple(dict.fromkeys(kinds))
