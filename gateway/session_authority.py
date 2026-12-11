@@ -143,6 +143,14 @@ class LiveSession:
     # Request ids of the queued input a person's Stop held (``session_queue_hold``): the drain claims
     # no head among them until that person resumes the queue or sends new input.
     held_requests: set = field(default_factory=set)
+    # Accepted-but-undelivered corrections (``session_corrections``): the in-memory journal
+    # whose durable copy lives in the profile store's ``state_meta``. Loaded once per live
+    # entry; every mutation appends/removes here under ``event_stream.lock`` and flushes
+    # through ``corrections_write`` so writes commit in mutation order.
+    corrections: list = field(default_factory=list)
+    corrections_loaded: bool = False
+    corrections_doc: str | None = None
+    corrections_write: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     def __post_init__(self):
         self.controls = PendingControls(self.event_stream)
@@ -1364,7 +1372,9 @@ class SessionAuthority:
         event_stream.lock after check_approval_generation. Before the turn adopts its agent the
         resident one is the previous turn's cached agent, which this turn may replace, so *text* is
         latched for the agent this generation adopts (adopt_agent, under the same lock):
-        ``(None, True)``. A claim with no steer seam (cron, managed worker) latches nothing."""
+        ``(None, True)``. *text* is the correction's words, or ``(ticket, words)`` for a journaled
+        steer whose settlement settles by ticket. A claim with no steer seam (cron, managed worker)
+        latches nothing."""
         from gateway.run_plugin_injection import wake_background_wait
         wake_background_wait(self, ref, person_input=True)  # a steer/redirect ends a plugin turn's grace
         adopted_generation, agent = self.adopted.get(ref.session_id, (None, None))
@@ -1373,8 +1383,9 @@ class SessionAuthority:
         from gateway.session_busy_controls import adopts_owner_agent
         if agent is not None or text is None or not adopts_owner_agent(self, ref):
             return agent, False
+        item = text if isinstance(text, tuple) else (None, text)
         latched, texts = self.pending_steers.get(ref.session_id, (None, []))
-        steer = (text, voice)  # ``voice``: the mode the client heard it said in (voice_turn_route)
+        steer = (item[0], item[1], voice)  # voice: the mode the client heard it said in (voice_turn_route)
         self.pending_steers[ref.session_id] = (generation, [*texts, steer] if latched == generation else [steer])
         return None, True
 
@@ -1396,8 +1407,12 @@ class SessionAuthority:
                 from agent.interrupt_compat import request_hard_interrupt
                 request_hard_interrupt(agent)
             latched, steers = self.pending_steers.pop(session_id, (None, ()))
-            for text, voice in steers if latched == generation else ():
-                agent.steer(text, **({'voice': voice} if voice else {}))
+            from gateway.session_corrections import AGENT, mark_state
+            for item in steers if latched == generation else ():
+                ticket, text, said = item if isinstance(item, tuple) else (None, item, None)
+                agent.steer(text, ticket=ticket, **({'voice': said} if said else {}))
+                if live is not None and ticket is not None:
+                    mark_state(live, ticket, AGENT)  # its journal entry now settles by this agent's drains
 
     def check_approval_generation(self, session_id, generation):
         handle = self._handle(SessionRef(self.profile_id, session_id))
@@ -1802,6 +1817,11 @@ class SessionAuthority:
             self.pending_stop_causes.pop(ref.session_id, None)
             self.pending_steers.pop(ref.session_id, None)
             self.adopted.pop(ref.session_id, None)
+            # A lost managed worker's claim settles conservatively: with its agent's
+            # ticket fates unreachable, every journaled correction of that generation
+            # reads undelivered and goes back to the FIFO (gateway.session_corrections).
+            from gateway.session_corrections import settle_claim
+            await settle_claim(self, ref, live, row['generation'])
             # An automation turn nobody waits on settles here, at the exit that fenced it (GW-10),
             # so the followers already queued run in this drain; a person's turn still pauses.
             from gateway.session_unattended_unknown import settle_unattended_unknown
