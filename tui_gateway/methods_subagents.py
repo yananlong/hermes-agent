@@ -77,12 +77,12 @@ def _stored_children(session_id, owner):
     if not agent_session_id:
         return []
     try:
-        with _session_home_scope(owner):
+        with _session_home_scope(owner):  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
             from persistence_assembly import open_persistence, profile_scope
             with open_persistence(profile_scope()) as store:
                 return stored_child_rows(store, agent_session_id)
     except Exception:
-        logger.debug("subagent.list: stored-children read failed for %s", session_id, exc_info=True)
+        logger.debug("subagent.list: stored-children read failed for %s", session_id, exc_info=True)  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
         return []
 
 
@@ -262,7 +262,7 @@ def _(rid, params):
         # Creation/cleanup races are normal while a child starts or ends.
         return _ok(rid, result)
     truncated = size > _SUBAGENT_TAIL_BYTES
-    if not _session_show_reasoning(session_id):
+    if not _session_show_reasoning(session_id):  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
         from tui_gateway.subagent_tail import hide_reasoning_rows
         text = hide_reasoning_rows(text, truncated=truncated)
     return _ok(rid, {**result, "available": True, "text": text, "truncated": truncated})

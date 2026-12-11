@@ -442,7 +442,7 @@ def _run_single_child(
         # and the wiring must observe those wrapped events (the build-time thinking_callback does
         # not, which is fine for one-line wait notices). Without a relay there is no consumer: the
         # child keeps reasoning_callback unset (zero behavior change).
-        child.reasoning_callback = run.relay_reasoning
+        child.reasoning_callback = run.relay_reasoning  # ty: ignore[invalid-assignment]  # wired on the built child; attribute published by the agent
     # Set when a timed-out Future still owns the child: closing it from this
     # thread before the worker settles races the conversation's finally path.
     _child_close_deferred = False

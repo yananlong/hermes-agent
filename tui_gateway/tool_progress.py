@@ -482,7 +482,7 @@ def _subagent_payload(event_type: str, name: str | None, preview, kw: dict, *, s
     source = {**kw, "tool_name": name, "text": preview}
     for key, present, coerce in _SUBAGENT_FIELDS:
         if present(source.get(key)):
-            val = coerce(source[key])
+            val = coerce(source[key])  # ty: ignore[no-matching-overload]  # field coercer table, one constructor per row
             if val is not None:
                 payload[key] = val
     # ``subagent.thinking`` is the legacy activity-preview lane. Its text remains hidden
@@ -496,7 +496,7 @@ def _subagent_payload(event_type: str, name: str | None, preview, kw: dict, *, s
 
 
 def _progress_subagent(sid: str, name: str, preview, kw, event_type, args=None):
-    show_reasoning = bool(_session_show_reasoning(sid))
+    show_reasoning = bool(_session_show_reasoning(sid))  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
     payload_kw = dict(kw)
     if event_type == "subagent.tool" and isinstance(args, dict):
         # tool_progress_callback receives the executor's already-redacted display args positionally.
@@ -511,9 +511,9 @@ def _progress_subagent(sid: str, name: str, preview, kw, event_type, args=None):
     # exclusive to the child watch window.
     if event_type == "subagent.reasoning":
         if show_reasoning:
-            _emit(event_type, sid, payload)
+            _emit(event_type, sid, payload)  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
     elif event_type == "subagent.tool.completed":
-        _emit("subagent.tool.completed", sid, payload)
+        _emit("subagent.tool.completed", sid, payload)  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
     else:
         _emit(event_type, sid, payload)
     # The child runs under the PARENT's profile: the mirror and its liveness registry are scoped to
