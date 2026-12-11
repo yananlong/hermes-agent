@@ -304,6 +304,21 @@ def _codex_native_history_row(message: dict) -> bool:
     return isinstance(metadata, dict) and metadata.get("codex_native") is True
 
 
+def _codex_native_row_identity(message: dict) -> str | None:
+    """Return a bounded native identity only for a row marked as Codex history."""
+    if not _codex_native_history_row(message):
+        return None
+    row_id = message.get("codex_native_row_id")
+    return (row_id if isinstance(row_id, str) and row_id.startswith("codex:")
+            and 6 < len(row_id) <= 128 else None)
+
+
+def _copy_codex_native_row_identity(message: dict, projected: dict) -> None:
+    row_id = _codex_native_row_identity(message)
+    if row_id is not None:
+        projected["codex_native_row_id"] = row_id
+
+
 def _display_row_identity(m: dict, msg: dict) -> None:
     """Copy the display-only identity fields a paging/reaction client keys its rows by.
 
@@ -314,9 +329,7 @@ def _display_row_identity(m: dict, msg: dict) -> None:
     """
     if m.get("_row_id") is not None:
         msg["row_id"] = m["_row_id"]
-    native_row_id = m.get("codex_native_row_id")
-    if isinstance(native_row_id, str) and native_row_id:
-        msg["codex_native_row_id"] = native_row_id
+    _copy_codex_native_row_identity(m, msg)
 
 
 def _history_to_messages(history: list[dict], *, profile_home=None, image_urls: bool = True) -> list[dict]:
@@ -363,19 +376,22 @@ def _history_to_messages(history: list[dict], *, profile_home=None, image_urls: 
             codex_native = _codex_native_history_row(m)
             # `context` is an 80-char preview; ship args so a full-call renderer isn't truncated.
             labels = _bridged_tool_labels(name, args)
-            messages.append({"role": "tool", "name": name, "context": _tool_ctx(name, args),
-                             # Edit and settled clarify cards need the original result; other tool outputs
-                             # remain omitted from this compact display projection. Codex's linked
-                             # history is a native transcript read, so preserve its result content
-                             # for the tool-call part renderer without widening ordinary history.
-                             **({"content": m.get("content")} if (
-                                 name in {"write_file", "patch", "skill_manage", "clarify"}
-                                 or (codex_native and "content" in m
-                                     and m.get("content") is not None)
-                             ) else {}),
-                             **{key: m[key] for key in ("tool_call_id", "timestamp", "display_metadata")
-                                if m.get(key) is not None},
-                             **({"args": args} if args else {}), **({"labels": labels} if labels else {})})
+            projected = {"role": "tool", "name": name, "context": _tool_ctx(name, args),
+                         # Edit and settled clarify cards need the original result; other tool outputs
+                         # remain omitted from this compact display projection. Codex's linked
+                         # history is a native transcript read, so preserve its result content
+                         # for the tool-call part renderer without widening ordinary history.
+                         **({"content": m.get("content")} if (
+                             name in {"write_file", "patch", "skill_manage", "clarify"}
+                             or (codex_native and "content" in m
+                                 and m.get("content") is not None)
+                         ) else {}),
+                         **{key: m[key] for key in ("tool_call_id", "timestamp", "display_metadata")
+                            if m.get(key) is not None},
+                         **({"args": args} if args else {}), **({"labels": labels} if labels else {})}
+            # Tool rows take this early-return path before the ordinary row identity projection.
+            _copy_codex_native_row_identity(m, projected)
+            messages.append(projected)
             continue
         # Verified native images already projected as refs; bound every remaining inline payload
         # (including captions, withheld prompts and /steer text) before emitting the display row.

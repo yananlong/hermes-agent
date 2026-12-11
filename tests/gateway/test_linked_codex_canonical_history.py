@@ -116,6 +116,45 @@ async def test_canonical_resume_history_and_transcript_read_codex_native_turns(t
 
 
 @pytest.mark.asyncio
+async def test_linked_tool_result_identity_survives_transcript_byte_bound(tmp_path, monkeypatch):
+    async def handle(_event):
+        return "ok"
+
+    store, db, _authority, owner, ref = _owner(tmp_path, monkeypatch, handle)
+    call = {"id": "codex_exec_large", "type": "function",
+            "function": {"name": "exec_command", "arguments": '{"command":"fixture"}'}}
+    assistant_row_id = "codex:" + "a" * 64
+    tool_row_id = "codex:" + "b" * 64
+    native = [
+        {"role": "assistant", "content": None, "codex_native": True,
+         "codex_native_row_id": assistant_row_id, "tool_calls": [call]},
+        {"role": "tool", "tool_call_id": call["id"], "tool_name": "exec_command",
+         "codex_native": True, "codex_native_row_id": tool_row_id, "content": "z" * 3_000_000},
+    ]
+    _linked(db, ref.session_id)
+    monkeypatch.setattr("gateway.session_linked_codex.read_display_history",
+                        lambda _thread, **_kwargs: list(native))
+    try:
+        first = await owner.dispatch({"id": 1, "method": "session.transcript", "params": {
+            "session_id": ref.session_id, "limit": 1}})
+        assert "result" in first, first
+        call_row = first["result"]["rows"][0]
+        assert call_row["codex_native_row_id"] == assistant_row_id
+
+        second = await owner.dispatch({"id": 2, "method": "session.transcript", "params": {
+            "session_id": ref.session_id, "limit": 1,
+            "cursor": first["result"]["next_cursor"]}})
+        assert "result" in second, second
+        result_row = second["result"]["rows"][0]
+        assert result_row["codex_native_row_id"] == tool_row_id
+        assert result_row["truncated"] is True
+        assert result_row["text"].startswith("z")
+    finally:
+        await owner.close()
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
 async def test_linked_resume_can_attach_without_reading_native_history(tmp_path, monkeypatch):
     async def handle(_event):
         return "ok"
