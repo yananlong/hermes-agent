@@ -1,11 +1,7 @@
+import { MAX_TRANSCRIPT_SCROLL_ROWS_PER_EVENT, transcriptScrollInput } from "./terminal-transcript-scroll";
+
 interface ScrollableTerminal {
-  buffer: {
-    active: {
-      baseY: number;
-      viewportY: number;
-    };
-  };
-  scrollLines: (amount: number) => void;
+  input: (data: string, wasUserInput?: boolean) => void;
 }
 
 const TOUCH_SCROLL_PX_PER_LINE = 18;
@@ -20,29 +16,13 @@ function firstTouchY(ev: TouchEvent): number | null {
   return touch ? touch.clientY : null;
 }
 
-function canScrollTerminal(term: ScrollableTerminal, amount: number): boolean {
-  const { baseY, viewportY } = term.buffer.active;
-
-  if (amount < 0) {
-    return viewportY > 0;
-  }
-
-  if (amount > 0) {
-    return viewportY < baseY;
-  }
-
-  return false;
-}
-
 /**
- * Add touch-drag scrollback support for dashboard xterm panes.
+ * Route touch drags through Ink's transcript viewport rather than xterm scrollback.
  *
- * xterm.js handles wheel/trackpad scrollback for the embedded TUI, but iPadOS
- * WebKit does not translate a finger drag inside the terminal into wheel events
- * or native scrollbar dragging. Mirror the wheel path by converting vertical
- * touch movement into `scrollLines()` while there is xterm scrollback available;
- * at the top/bottom boundary we leave the event alone so the outer dashboard
- * page can still move above the software keyboard.
+ * iPadOS WebKit does not translate a finger drag inside the terminal into wheel
+ * events or native scrollbar dragging. Convert each drag into the Shift+Up/Down
+ * sequences that the embedded TUI uses for transcript scrolling and linked
+ * history paging.
  */
 export function installTerminalTouchScroll(host: HTMLElement, term: ScrollableTerminal): () => void {
   let lastY: number | null = null;
@@ -90,12 +70,9 @@ export function installTerminalTouchScroll(host: HTMLElement, term: ScrollableTe
       return;
     }
 
-    if (!canScrollTerminal(term, wholeLines)) {
-      return;
-    }
-
-    residualPx -= wholeLines * TOUCH_SCROLL_PX_PER_LINE;
-    term.scrollLines(wholeLines);
+    const rows = Math.sign(wholeLines) * Math.min(Math.abs(wholeLines), MAX_TRANSCRIPT_SCROLL_ROWS_PER_EVENT);
+    residualPx -= rows * TOUCH_SCROLL_PX_PER_LINE;
+    term.input(transcriptScrollInput(rows), true);
     ev.preventDefault();
     ev.stopPropagation();
   };

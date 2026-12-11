@@ -28,6 +28,16 @@ Model providers are plugin kinds with their own discovery path. The provider liv
 hermes plugins install <owner>/hermes-mistral-vibe-acp
 ```
 
+:::note Installing the reviewed package before the catalog entry lands
+The standalone repository is not published yet. The reviewed package is preserved on the
+`provider/mistral-vibe-acp-port` branch of the fork at commit
+`3ce2fb8f2c0adb7395b81cdba04bc7271e17f152`; install exactly that commit:
+
+```bash
+hermes plugins install "https://github.com/yananlong/hermes-agent.git#plugins/model-providers/mistral-vibe-acp" --ref 3ce2fb8f2c0adb7395b81cdba04bc7271e17f152
+```
+:::
+
 Or drop a checkout of the plugin directory onto the user model-provider path:
 
 ```bash

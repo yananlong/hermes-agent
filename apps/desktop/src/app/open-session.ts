@@ -21,12 +21,15 @@ import { noteUserSessionOpen } from '@/store/session-open-intent'
 import { canOpenSessionOwner } from '@/store/session-owner-open'
 import type { SessionProfileRoute } from '@/store/session-request-router'
 import {
+  $sessionTiles,
   focusedSessionNeedsRoute,
   focusedSessionWorkspaceScope,
   focusOpenSession,
   frontMainIfSelected,
   openSessionTile,
+  patchSessionTile,
   reuseBlankDraftTile,
+  sessionTileDelegate,
   setSessionTileWorkspaceScope
 } from '@/store/session-states'
 import { $sessionListSpansProfiles } from '@/store/shell-policy'
@@ -92,22 +95,41 @@ export function openSessionFromPicker(
   navigate: OpenSessionNavigate,
   intent: OpenSessionIntent = 'in-place'
 ): void {
-  // A picker click is an EXPLICIT reselect, even when the row is the chat this
-  // window already shows (#62045): openSession's in-place path would see the
-  // active session on screen, front it (a visual no-op), and never queue a
-  // resume — so the transcript/composer never get the re-attach a sidebar click
-  // on the same row issues via its own door (wiring.tsx openStoredSession →
-  // requestSessionResume). Queue the explicit request here so every picker
-  // surface (/resume overlay, ⌘K, artifacts) matches the sidebar, and
-  // use-route-resume's `explicitlyRequested` branch bypasses its
-  // already-active skip and re-runs resumeSession (which re-fronts the
-  // surface and re-focuses the composer through its normal path).
-  requestSessionResume(storedSessionId)
-
   const workspaceScope = focusedSessionWorkspaceScope()
   const resolved = workspaceScope.workspaceMode === 'bots' && intent === 'in-place' ? 'stack' : intent
+  const alreadyOpenTile = $sessionTiles.get().some(tile => tile.storedSessionId === storedSessionId)
+  const alreadyMain = !alreadyOpenTile && $selectedStoredSessionId.get() === storedSessionId
+
+  const opensTile =
+    !alreadyMain &&
+    resolved !== 'main' &&
+    resolved !== 'window' &&
+    (alreadyOpenTile ||
+      resolved === 'tab' ||
+      (resolved === 'stack' &&
+        (Boolean(workspaceScope.workspaceMode === 'bots') ||
+          mainChatOccupied($activeSessionId.get(), $selectedStoredSessionId.get()))))
+
+  // A picker click is an explicit reselect. Main reselects need the same
+  // resume request as a sidebar click when the route itself does not change.
+  // Tile reselects refresh through the tile's own attach path; sending their id
+  // through the main route queue leaves an unconsumed request for a later chat.
+  if (!opensTile && resolved !== 'window') {
+    requestSessionResume(storedSessionId)
+  }
 
   openSession(storedSessionId, navigate, resolved, workspaceScope)
+
+  if (opensTile && alreadyOpenTile) {
+    void sessionTileDelegate()
+      ?.resumeTile(storedSessionId, { refreshTranscript: true })
+      .then(runtimeId => patchSessionTile(storedSessionId, { error: undefined, runtimeId }))
+      .catch(error =>
+        patchSessionTile(storedSessionId, {
+          error: error instanceof Error ? error.message : String(error)
+        })
+      )
+  }
 }
 
 /**

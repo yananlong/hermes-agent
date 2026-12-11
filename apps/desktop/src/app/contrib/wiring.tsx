@@ -1436,7 +1436,7 @@ export function ContribWiring({ children }: { children: ReactNode }) {
             onClose={closeOverlayToPreviousRoute}
             onOpenSession={sessionId => {
               closeOverlayToPreviousRoute()
-              openSession(sessionId, navigate, 'stack')
+              openSessionFromPicker(sessionId, navigate, 'stack')
             }}
             owner={{ connectionId: activeConnectionId || 'local', profile: activeGatewayProfile }}
           />

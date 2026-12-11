@@ -8,6 +8,7 @@ import { isCardToolName } from '@/lib/tool-render-class'
 import type { ToolResultMetadata } from '@/lib/tool-result-metadata'
 import type { SessionMessage, StoredToolCallLabels } from '@/types/hermes'
 
+import { nativeRowKey, nativeRowMessageId } from './native-row-id'
 import type { ChatMessage, ChatMessagePart, GatewayEventPayload } from './types'
 
 function toolId(payload: GatewayEventPayload | undefined): string {
@@ -1197,7 +1198,20 @@ export function applyStoredToolResult(messages: ChatMessage[], toolMessage: Sess
       continue
     }
 
-    messages[i] = { ...message, parts, serverRowSpan: (message.serverRowSpan ?? 1) + 1 }
+    const nativeRowIds = toolMessage.codex_native_row_id
+      ? [...new Set([...(message.nativeRowIds ?? []), nativeRowKey(toolMessage.codex_native_row_id)])]
+      : message.nativeRowIds
+    messages[i] = {
+      ...message,
+      parts,
+      serverRowSpan: (message.serverRowSpan ?? 1) + 1,
+      ...(nativeRowIds?.length
+        ? {
+            nativeRowIds,
+            ...(message.rowId === undefined ? { id: nativeRowMessageId(nativeRowIds[0]) } : {})
+          }
+        : {})
+    }
 
     return true
   }
