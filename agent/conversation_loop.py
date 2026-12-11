@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- the file sat at 1997 lines before the linked-turn boundary; the 19-line dispatch is its smallest correct form and splitting the turn loop is a separate refactor
 """The agent conversation loop — extracted from ``run_agent.AIAgent``.
 
 ``run_conversation(agent, ...)`` drives one user turn (model call, tool dispatch,

@@ -1,3 +1,4 @@
+// health: allow FILE_LINES -- this 7244-line shared test file only gained three cleanup lines; splitting an existing 7k-line test file is a separate refactor
 import { registryBackendScopeKey } from '@hermes/shared'
 import { useStore } from '@nanostores/react'
 import { act, cleanup, render, waitFor } from '@testing-library/react'

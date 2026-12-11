@@ -30,7 +30,7 @@ import {
   Archive,
 } from "lucide-react";
 import { api } from "@/lib/api";
-import { isLinkedForeignSession } from "@/lib/linked-session";
+import { resumeInChatTitle } from "@/lib/linked-session";
 import { formatSessionPruneResult } from "@/lib/session-prune";
 import { shouldRefreshSessions } from "@/lib/session-refresh";
 import {
@@ -57,6 +57,8 @@ import {
   sourceLabel,
 } from "./SessionsPage_sources";
 import { StructuredReasoning } from "@/components/StructuredReasoning";
+import { MessageReasoning } from "@/components/MessageReasoning";
+import { SnippetHighlight } from "@/components/SnippetHighlight";
 import { PlatformsCard } from "@/components/PlatformsCard";
 import { shouldRenderStructuredReasoning } from "@/lib/reasoning-markup";
 import { Toast } from "@nous-research/ui/ui/components/toast";
@@ -85,36 +87,6 @@ import { usePageHeader } from "@/contexts/usePageHeader";
 import { PluginSlot } from "@/plugins";
 import { isDashboardEmbeddedChatEnabled } from "@/lib/dashboard-flags";
 import { apiErrorFromResponse, errorMessage } from "@/lib/api-error";
-
-
-/** Render an FTS5 snippet with highlighted matches.
- *  The backend wraps matches in >>> and <<< delimiters. */
-function SnippetHighlight({ snippet }: { snippet: string }) {
-  const parts: React.ReactNode[] = [];
-  const regex = />>>(.*?)<<</g;
-  let last = 0;
-  let match: RegExpExecArray | null;
-  let i = 0;
-  while ((match = regex.exec(snippet)) !== null) {
-    if (match.index > last) {
-      parts.push(snippet.slice(last, match.index));
-    }
-    parts.push(
-      <mark key={i++} className="bg-warning/30 text-warning px-0.5">
-        {match[1]}
-      </mark>,
-    );
-    last = regex.lastIndex;
-  }
-  if (last < snippet.length) {
-    parts.push(snippet.slice(last));
-  }
-  return (
-    <p className="font-mondwest normal-case mt-0.5 min-w-0 max-w-full truncate text-xs text-text-secondary">
-      {parts}
-    </p>
-  );
-}
 
 function ToolCallBlock({
   toolCall,
@@ -356,35 +328,7 @@ function MessageBubble({
 }
 
 /**
- * Chain-of-thought for one assistant row.
- *
- * A linked Codex/Responses transcript carries the model's reasoning on the row itself, and the
- * TUI renders it as a thinking block. The preview is the one surface that did not, so a linked
- * thread read here showed answers with no visible reasoning. Collapsed by default to keep the
- * timeline scannable.
- */
-function MessageReasoning({
-  msg,
-  highlightTerms,
-}: {
-  msg: SessionMessage;
-  highlightTerms?: string[];
-}) {
-  const reasoning = msg.reasoning ?? msg.reasoning_content;
-  if (msg.role !== "assistant" || !reasoning) return null;
-  return (
-    <details className="mt-1 rounded border border-border-subtle bg-surface-subtle px-2 py-1">
-      <summary className="cursor-pointer text-xs font-medium text-text-tertiary">
-        Reasoning
-      </summary>
-      <div className="mt-1 text-sm text-text-secondary">
-        <StructuredReasoning content={reasoning} highlightTerms={highlightTerms} />
-      </div>
-    </details>
-  );
-}
-
-/** Message list with auto-scroll to first search hit. */
+ * Message list with auto-scroll to first search hit. */
 function MessageList({
   messages,
   highlight,
@@ -485,16 +429,16 @@ function SessionRow({
       </Badge>
 
       {resumeInChatEnabled && (
-        // A linked foreign row (Codex / Claude / Mistral) opens in chat like any other session: the
-        // pane is read-only for it (the native tool owns its transcript and its model), which only
-        // the tooltip says. Refusing to open it hid the transcript entirely, which read as "no
-        // history" for a thread that has plenty.
         <Button
           ghost
           size="icon"
           className="text-muted-foreground hover:text-success"
           aria-label={t.sessions.resumeInChat}
-          title={isLinkedForeignSession(session) ? t.sessions.linkedResumeDisabled : t.sessions.resumeInChat}
+          title={resumeInChatTitle(
+            session,
+            t.sessions.linkedResumeDisabled,
+            t.sessions.resumeInChat
+          )}
           onClick={(e) => {
             e.stopPropagation();
             navigate(`/chat?resume=${encodeURIComponent(session.id)}`);

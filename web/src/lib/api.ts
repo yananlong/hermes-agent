@@ -1,3 +1,4 @@
+// health: allow FILE_LINES -- the 2496-line API client gained the linked-session type fields; splitting the client's types is a separate refactor
 import {
   buildHermesWebSocketUrl,
   type ModelOptionProvider,
