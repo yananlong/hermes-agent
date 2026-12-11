@@ -38,6 +38,94 @@ it('lets the agents shortcut leave the composer without stealing redo', () => {
   expect(shouldPassThroughToGlobalHandler('y', key)).toBe(false)
 })
 
+it('lists stored children when the live registry is empty after a restart', () => {
+  const data = {
+    subagents: [],
+    stored: [
+      {
+        subagent_id: 'sa-1',
+        child_session_id: 'kid-1',
+        parent_id: null,
+        depth: 0,
+        goal: 'audit the live log',
+        delegation_id: 'del-1',
+        model: 'glm-5.3',
+        started_at: 100.5,
+        ended_at: 160.25,
+        status: 'completed'
+      },
+      {
+        subagent_id: 'sa-2',
+        child_session_id: 'kid-2',
+        parent_id: 'sa-1',
+        depth: 1,
+        goal: null,
+        status: 'failed'
+      }
+    ],
+    delegations: []
+  }
+
+  const rows = mergeAgentRoster([], data)
+  expect(rows.map(r => r.id)).toEqual(['sa-1', 'sa-2'])
+  expect(rows[0]).toMatchObject({
+    depth: 0,
+    delegationId: 'del-1',
+    durationSeconds: 59.75,
+    goal: 'audit the live log',
+    model: 'glm-5.3',
+    parentId: null,
+    startedAt: 100_500,
+    status: 'completed'
+  })
+  // A stored row without a goal still gets a chat-openable label; nesting is kept.
+  expect(rows[1]).toMatchObject({ depth: 1, goal: 'subagent', parentId: 'sa-1', status: 'failed' })
+})
+
+it('keeps the live or event row when a stored row repeats its id', () => {
+  const event: SubagentProgress = {
+    id: 'child',
+    goal: 'inspect',
+    depth: 0,
+    index: 0,
+    parentId: null,
+    notes: [],
+    thinking: [],
+    tools: ['read_file'],
+    taskCount: 1,
+    status: 'completed',
+    summary: 'done',
+    toolCount: 5
+  }
+  const data = {
+    subagents: [{ subagent_id: 'live-child', status: 'running', tool_count: 2 }],
+    stored: [
+      { subagent_id: event.id, goal: 'stored view', status: 'completed' },
+      { subagent_id: 'live-child', goal: 'stored view', status: 'completed' }
+    ],
+    delegations: []
+  }
+
+  const rows = mergeAgentRoster([event], data)
+  const byId = new Map(rows.map(r => [r.id, r]))
+  // The event row (summary, tools) and the live row (running) both win over stored.
+  expect(byId.get('child')).toMatchObject({ summary: 'done', toolCount: 5 })
+  expect(byId.get('live-child')?.status).toBe('running')
+})
+
+it('reads an unknown stored status as completed', () => {
+  const data = {
+    subagents: [],
+    stored: [
+      { subagent_id: 'sa-x', status: 'weird-future-status' },
+      { subagent_id: 'sa-y', status: null }
+    ],
+    delegations: []
+  }
+
+  expect(mergeAgentRoster([], data).map(r => r.status)).toEqual(['completed', 'completed'])
+})
+
 it('merges one row per actual child and does not notify unchanged snapshots', () => {
   const data = {
     subagents: [{ subagent_id: 'child', delegation_id: 'batch', goal: 'inspect', started_at: 1 }],

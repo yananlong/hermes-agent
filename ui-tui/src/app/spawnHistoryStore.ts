@@ -147,6 +147,8 @@ function normaliseSubagent(raw: unknown): SubagentProgress {
     outputTail: arr(o.outputTail) as SubagentProgress['outputTail'],
     outputTokens: n(o.outputTokens),
     parentId: s(o.parentId) ?? null,
+    reasoning: s(o.reasoning),
+    reasoningTruncated: o.reasoningTruncated === true,
     reasoningTokens: n(o.reasoningTokens),
     startedAt: n(o.startedAt),
     status: normalizeSubagentStatus(o.status, 'completed'),

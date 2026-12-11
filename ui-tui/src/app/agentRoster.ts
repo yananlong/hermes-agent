@@ -47,11 +47,61 @@ export function mergeAgentRoster(events: SubagentProgress[], data: SubagentListR
     })
   }
 
+  // Stored rows: the durable roster of children this conversation already ran
+  // (gateway/subagent_stored_roster.py). After a restart or renderer reload the
+  // live registry and the in-process turn events are empty, so these rows are
+  // the only way a reopened parent can still find and reopen a finished child
+  // — Enter opens the same authorized `session.transcript(subagent_id)` chat.
+  // The server never repeats a live child here; skipping known ids keeps the
+  // richer live/event row (steer state, tools, summary) the single view anyway.
+  for (const [index, s] of data.stored?.entries() ?? []) {
+    if (merged.has(s.subagent_id)) {
+      continue
+    }
+
+    const started = typeof s.started_at === 'number' ? s.started_at : undefined
+    const ended = typeof s.ended_at === 'number' ? s.ended_at : undefined
+
+    merged.set(s.subagent_id, {
+      depth: s.depth ?? 0,
+      delegationId: s.delegation_id ?? undefined,
+      durationSeconds: started != null && ended != null ? Math.max(0, ended - started) : undefined,
+      goal: s.goal || 'subagent',
+      id: s.subagent_id,
+      index,
+      model: s.model ?? undefined,
+      notes: [],
+      parentId: s.parent_id ?? null,
+      startedAt: started != null ? started * 1000 : undefined,
+      status: storedStatus(s.status),
+      summary: undefined,
+      taskCount: 1,
+      thinking: [],
+      toolCount: 0,
+      tools: []
+    })
+  }
+
   // Async records are completion units, not agents. Independent completions can
   // give them different IDs from the actual children; never invent extra rows.
 
   return [...merged.values()]
 }
+
+const KNOWN_STATUSES: ReadonlySet<string> = new Set([
+  'completed',
+  'error',
+  'failed',
+  'interrupted',
+  'queued',
+  'running',
+  'timeout'
+])
+
+/** A stored row's wire status into the roster vocabulary; an unknown or missing
+ * value still names a child that stopped, so it reads `completed`. */
+const storedStatus = (raw: string | null | undefined): SubagentProgress['status'] =>
+  typeof raw === 'string' && KNOWN_STATUSES.has(raw) ? (raw as SubagentProgress['status']) : 'completed'
 
 export function useAgentRoster() {
   const events = useTurnSelector(s => s.subagents)
