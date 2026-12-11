@@ -8,13 +8,14 @@ collects text chunks, and returns the minimal OpenAI-client shape.
 Subclasses customise the launch defaults and vendor quirks through class attributes
 (``default_command``, ``default_args``, ``command_env_vars``, ``args_env_var``,
 ``marker_base_url``, ``placeholder_model``, ``label``, ``missing_command_hint``,
-``unsupported_transport_hint``) and two hooks (:meth:`ACPClient.model_entry_disabled`,
-:meth:`ACPClient.early_exit_error`).
+``unsupported_transport_hint``) and hooks (:meth:`ACPClient.initialize_params`,
+:meth:`ACPClient.model_entry_disabled`, :meth:`ACPClient.early_exit_error`).
 """
 
 from __future__ import annotations
 
 import contextlib
+import copy
 import errno
 import json
 import logging
@@ -308,6 +309,10 @@ class ACPClient:
         """Error message for a CLI that exited before answering, or None for the generic one."""
         return None
 
+    def initialize_params(self) -> dict[str, Any]:
+        """ACP initialize payload; subclasses can withhold capabilities they do not implement."""
+        return copy.deepcopy(_INITIALIZE_PARAMS)
+
     def _resolve_command(self) -> str:
         return next((v for name in self.command_env_vars if (v := os.getenv(name, "").strip())), "") or self.default_command
 
@@ -487,7 +492,7 @@ class ACPClient:
             raise TimeoutError(f"Timed out waiting for {self.label} response to {method}.")
 
         try:
-            _request("initialize", _INITIALIZE_PARAMS)
+            _request("initialize", self.initialize_params())
             session = _request("session/new", {"cwd": self._acp_cwd, "mcpServers": []}) or {}
             if not str(session.get("sessionId") or "").strip():
                 raise RuntimeError(f"{self.label} did not return a sessionId.")
