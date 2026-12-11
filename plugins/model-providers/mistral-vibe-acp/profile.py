@@ -1,0 +1,53 @@
+"""Hermes provider profile for the Vibe 3 structured ACP transport."""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+from typing import Any
+
+from providers.base import ProviderProfile
+
+from .client import VibeACPClient
+
+DEFAULT_COMMAND = str(Path(__file__).with_name("vibe-acp-local"))
+_LOG = logging.getLogger(__name__)
+
+
+class VibeACPProfile(ProviderProfile):
+    """Vibe's Unified Harness performs inference; Hermes retains all tool execution."""
+
+    def create_client(self, **client_kwargs: Any) -> VibeACPClient:
+        # The bundled launcher, rather than stock `vibe-acp`, installs the reviewed 3.2.1
+        # structured-completion hook inside the Vibe Python process.
+        command = client_kwargs.pop("acp_command", None)
+        process_command = client_kwargs.pop("command", None)
+        args = client_kwargs.pop("acp_args", None)
+        process_args = client_kwargs.pop("args", None)
+        return VibeACPClient(
+            acp_command=command or process_command or DEFAULT_COMMAND,
+            acp_args=args or process_args or (),
+            **client_kwargs,
+        )
+
+    def build_api_kwargs_extras(
+        self,
+        *,
+        reasoning_config: dict | None = None,
+        **_context: Any,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        from agent.reasoning_effort import requested_effort
+
+        effort = requested_effort(reasoning_config)
+        if reasoning_config is not None and effort is None:
+            return {}, {"reasoning_effort": "none"}
+        return {}, ({"reasoning_effort": effort} if effort else {})
+
+    def fetch_models(self, **_kwargs: Any) -> list[str] | None:
+        """Read the exact model aliases Vibe offers over ACP; this does no inference."""
+        try:
+            models = VibeACPClient().list_models(timeout_seconds=30.0)
+            return models or None
+        except Exception:  # health: allow BLE001 -- a catalog probe failure returns None; the traceback is logged below
+            _LOG.debug("Could not read the Vibe ACP model list", exc_info=True)
+            return None
