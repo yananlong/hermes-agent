@@ -408,6 +408,20 @@ export function SubagentRow({ node, depth = 0, nowMs }: { node: SubagentNode; de
         </div>
       ) : null}
 
+      {open && node.reasoning ? (
+        <div className="grid min-w-0 gap-1 pl-6" data-selectable-text="true" data-slot="subagent-reasoning">
+          <p className="text-[0.58rem] font-medium tracking-wider text-muted-foreground/60 uppercase">
+            {t.settings.model.reasoning}
+          </p>
+          {node.reasoningTruncated ? (
+            <p className="text-[0.62rem] text-muted-foreground/65">{t.agents.transcriptTruncated}</p>
+          ) : null}
+          <pre className="max-h-[20vh] overflow-auto overscroll-y-auto whitespace-pre-wrap break-words font-mono text-[0.68rem] leading-relaxed text-muted-foreground/85">
+            {node.reasoning}
+          </pre>
+        </div>
+      ) : null}
+
       {open && fileLines.length > 0 ? (
         <div className="grid min-w-0 gap-0.5 pl-6" data-selectable-text="true">
           <p className="text-[0.58rem] font-medium tracking-wider text-muted-foreground/60 uppercase">
