@@ -1,9 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { stagePastes, takePastes } from '../app/pasteStore.js'
 import { isSessionBusyError, markNextSubmitVoice, submitPrompt, type SubmitPromptDeps } from '../app/submissionCore.js'
 import { captureDestination } from '../app/submissionDestination.js'
+import { turnController } from '../app/turnController.js'
+import { getTurnState } from '../app/turnStore.js'
 import { getUiState, patchUiState, resetUiState } from '../app/uiStore.js'
 import type { GatewayClient } from '../gatewayClient.js'
+import type { QueueItem } from '../hooks/useQueue.js'
 import { $persistedSessions, consumeProgramResumeEnv, resetProgramResumeStateForTests } from '../lib/programResume.js'
 
 // A gateway double whose `input.detect_drop` resolution we control, so we can
@@ -222,6 +226,180 @@ it('never downgrades ambiguous or conflicting durable submissions to legacy deli
     await vi.waitFor(() => expect(settle).toHaveBeenLastCalledWith(false))
     expect(request).toHaveBeenCalledTimes(1)
   }
+})
+
+describe('submissionCore.submitPrompt — accepted busy corrections render as their user message', () => {
+  beforeEach(() => {
+    resetUiState()
+    patchUiState({ sid: 'sess-1', busy: true, status: 'running…' })
+  })
+
+  const correction = (over: Partial<QueueItem> = {}): QueueItem => ({
+    controlMethod: 'session.redirect',
+    display: 'actually run fast_sleep',
+    executionGeneration: 4,
+    submissionId: 'c-1',
+    text: 'actually run fast_sleep',
+    ...over
+  })
+
+  const userPaints = (deps: SubmitPromptDeps) =>
+    vi.mocked(deps.appendMessage).mock.calls.filter(([msg]) => msg.role === 'user').map(([msg]) => msg)
+
+  it.each([
+    ['session.redirect', 'redirected'],
+    ['session.steer', 'queued']
+  ] as const)('paints an accepted %s ack (%s) as the user message, above the notice', async (controlMethod, status) => {
+    const request = vi.fn(async () => ({ status, text: 'actually run fast_sleep', execution_generation: 4 }))
+    const gw = { isCanonical: true, request } as unknown as GatewayClient
+    const deps = makeDeps(gw)
+    const settle = vi.fn()
+    const item = correction({ controlMethod, settle })
+
+    submitPrompt(item.text, deps, true, item.display, {
+      behindTurn: true,
+      destination: captureDestination(),
+      queueItem: item,
+      skipDetectDrop: true
+    })
+
+    await vi.waitFor(() => expect(settle).toHaveBeenCalledWith(true))
+    // The words steer the live turn: they are the user's message on screen, not just a receipt.
+    expect(userPaints(deps)).toEqual([{ role: 'user', text: 'actually run fast_sleep' }])
+    expect(deps.sys).toHaveBeenCalledTimes(1)
+    expect(deps.sys).toHaveBeenCalledWith(`correction ${status}`)
+    expect(vi.mocked(deps.appendMessage).mock.invocationCallOrder[0]).toBeLessThan(
+      vi.mocked(deps.sys).mock.invocationCallOrder[0]!
+    )
+  })
+
+  it('renders the chip display with its paste sections, consuming the staged paste', async () => {
+    stagePastes('use [[ paste ]] now', 'use PASTE_BODY now', [{ kind: 'paste', label: '[[ paste ]]', text: 'PASTE_BODY' }])
+    const request = vi.fn(async () => ({ status: 'redirected', text: 'use PASTE_BODY now', execution_generation: 4 }))
+    const deps = makeDeps({ isCanonical: true, request } as unknown as GatewayClient)
+    const item = correction({ display: 'use [[ paste ]] now', text: 'use PASTE_BODY now' })
+
+    submitPrompt(item.text, deps, true, item.display, {
+      behindTurn: true,
+      destination: captureDestination(),
+      queueItem: item,
+      skipDetectDrop: true
+    })
+
+    await vi.waitFor(() => expect(userPaints(deps).length).toBe(1))
+    expect(userPaints(deps)).toEqual([
+      { role: 'user', text: 'use [[ paste ]] now', pastes: [{ label: '[[ paste ]]', text: 'PASTE_BODY' }] }
+    ])
+    // The staged paste is consumed by the accepted paint: a non-consuming read would
+    // leave it staged, so a later paint of the same text would re-render the sections.
+    expect(takePastes('use PASTE_BODY now')).toBeUndefined()
+  })
+
+  it('seals the streamed narration the correction interrupts into history BEFORE the correction row', async () => {
+    turnController.fullReset()
+    patchUiState({ sid: 'sess-1', busy: true, status: 'running…' })
+
+    try {
+      const request = vi.fn(async () => ({ status: 'redirected', text: 'actually run fast_sleep', execution_generation: 4 }))
+      const deps = makeDeps({ isCanonical: true, request } as unknown as GatewayClient)
+      const item = correction({})
+
+      // A live turn the correction follows: narration streamed, then a tool started —
+      // recordToolStart flushes the narration into a sealed segment, as in production.
+      turnController.recordMessageDelta({ text: 'Running the slow probe first.' })
+      turnController.recordToolStart('t-1', 'Terminal', 'sleep 20')
+
+      submitPrompt(item.text, deps, true, item.display, {
+        behindTurn: true,
+        destination: captureDestination(),
+        queueItem: item,
+        skipDetectDrop: true
+      })
+
+      // The already-watched output is archived above the correction, so the words land
+      // after it — not sandwiched above the tool trail they interrupt.
+      await vi.waitFor(() =>
+        expect(vi.mocked(deps.appendMessage).mock.calls.map(([msg]) => `${msg.role}:${msg.text}`)).toEqual([
+          'assistant:Running the slow probe first.',
+          'user:actually run fast_sleep'
+        ])
+      )
+      // The live region no longer holds what the transcript carries, and the turn
+      // itself is untouched: still busy, the tool still running, post-correction
+      // deltas seeding a fresh tail below the painted row.
+      expect(getTurnState().streamSegments).toEqual([])
+      expect(getUiState().busy).toBe(true)
+      expect(getTurnState().tools.map(tool => tool.id)).toEqual(['t-1'])
+
+      turnController.recordMessageDelta({ text: 'Now with the fast path.' })
+      expect(turnController.bufRef).toBe('Now with the fast path.')
+      expect(getTurnState().streamSegments).toEqual([])
+    } finally {
+      turnController.fullReset()
+    }
+  })
+
+  it.each([
+    ['refused by the live agent', { status: 'rejected', text: 'actually run fast_sleep', execution_generation: 4 }],
+    ['acknowledged against a stale generation', { status: 'redirected', text: 'actually run fast_sleep', execution_generation: 99 }]
+  ] as const)('paints nothing for a correction %s', async (_name, reply) => {
+    const request = vi.fn(async () => reply)
+    const deps = makeDeps({ isCanonical: true, request } as unknown as GatewayClient)
+    const settle = vi.fn()
+    const item = correction({ settle })
+
+    submitPrompt(item.text, deps, true, item.display, {
+      behindTurn: true,
+      destination: captureDestination(),
+      queueItem: item,
+      skipDetectDrop: true
+    })
+
+    await vi.waitFor(() => expect(settle).toHaveBeenCalledWith(false))
+    expect(userPaints(deps)).toEqual([])
+    expect(deps.sys).toHaveBeenCalledTimes(1)
+  })
+
+  it('paints nothing while a refused undelivered correction is re-admitted as a prompt', async () => {
+    const request = vi.fn(async (method: string) =>
+      method === 'session.redirect'
+        ? { status: 'rejected', delivered: false, text: 'actually run fast_sleep', execution_generation: 4 }
+        : { status: 'queued' }
+    )
+    const deps = makeDeps({ isCanonical: true, request } as unknown as GatewayClient)
+    const item = correction({ settle: vi.fn() })
+
+    submitPrompt(item.text, deps, true, item.display, {
+      behindTurn: true,
+      destination: captureDestination(),
+      queueItem: item,
+      skipDetectDrop: true
+    })
+
+    await vi.waitFor(() => expect(request).toHaveBeenCalledWith('prompt.submit', expect.anything()))
+    expect(userPaints(deps)).toEqual([])
+  })
+
+  it('paints nothing when the owning session is no longer focused at the ack', async () => {
+    let ack!: (value: unknown) => void
+    const request = vi.fn(() => new Promise(resolve => { ack = resolve }))
+    const deps = makeDeps({ isCanonical: true, request } as unknown as GatewayClient)
+    const settle = vi.fn()
+    const item = correction({ settle })
+
+    submitPrompt(item.text, deps, true, item.display, {
+      behindTurn: true,
+      destination: captureDestination(),
+      queueItem: item,
+      skipDetectDrop: true
+    })
+    patchUiState({ sid: 'other-session' })
+    ack({ status: 'redirected', text: 'actually run fast_sleep', execution_generation: 4 })
+
+    await vi.waitFor(() => expect(settle).toHaveBeenCalledWith(true))
+    expect(userPaints(deps)).toEqual([])
+    expect(deps.sys).not.toHaveBeenCalled()
+  })
 })
 
 describe('submissionCore.isSessionBusyError', () => {
