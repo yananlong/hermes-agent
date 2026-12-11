@@ -129,7 +129,10 @@ def _publish_subagent(turn, event_type, payload) -> None:
 def publish_progress(turn, event_type, name, preview, kwargs) -> None:
     """``subagent.*``, ``reasoning.available`` and the MoA facade events from the agent's progress callback; a classic CLI renders MoA references whatever its reasoning display (main's ``_on_tool_progress``), while other viewers get them only with reasoning shown."""
     if isinstance(event_type, str) and event_type.startswith("subagent."):
-        if event_type == "subagent.text":
+        # Reply and real-reasoning deltas carry child identity to the parent's child-chat view.
+        # Only reasoning follows the parent's display gate; the child watch mirror applies its
+        # independent gate to that same reasoning lane.
+        if event_type == "subagent.reasoning" and not show_reasoning(turn):
             return
         from tui_gateway.tool_progress import _subagent_payload
         _publish_subagent(turn, event_type, _subagent_payload(

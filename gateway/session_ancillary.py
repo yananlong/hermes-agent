@@ -7,11 +7,14 @@ reconciles only the requesting profile's MCP servers; ``file.attach`` stages for
 import asyncio
 from functools import partial
 from pathlib import Path
+import logging
 import sys
 
 from gateway.session_busy_controls import authorize
 from gateway.session_contract import SUBSCRIPTION_REQUIRED
 from persistence.core.errors import AuthorityRefusal
+
+logger = logging.getLogger('gateway.session')
 
 
 _SUBAGENT_FIELDS = (
@@ -247,12 +250,15 @@ async def read(connection, ref, params, *, kind):
             return locked_projection(authority, live, ref, partial(_project, authority, ref, params, kind), lock=False)
 
         def run():
-            # The receipt and lineage reads touch state.db, so they run BEFORE the event lock (no storage
-            # I/O under it: persistence.core.io_guard): ``approval.pending`` takes that lock on the loop.
+            # The receipt, lineage and stored-roster reads touch state.db, so they run BEFORE the event
+            # lock (no storage I/O under it: persistence.core.io_guard): ``approval.pending`` takes that
+            # lock on the loop.
             target = physical_target(authority, ref)
             lineage = _process_lineage(authority, ref, live) if kind == 'processes' else frozenset()
             stored = _compression_lineage(getattr(authority, 'persistence', None), target) if kind == 'subagents' else None
-            return locked_projection(authority, live, ref, partial(_project, authority, ref, params, kind, lineage, stored, target))
+            finished = _stored_roster(authority, target) if kind == 'subagents' else ()
+            return locked_projection(authority, live, ref, partial(
+                _project, authority, ref, params, kind, lineage, stored, target, finished))
 
         return _while_live(authority, live, ref, run)
     return await asyncio.to_thread(project)
@@ -277,7 +283,7 @@ def locked_projection(authority, live, ref, project, *, lock=True):
         return _while_live(authority, live, ref, project)
 
 
-def _project(authority, ref, params, kind, lineage=frozenset(), stored=None, target=None):
+def _project(authority, ref, params, kind, lineage=frozenset(), stored=None, target=None, finished=()):
     if kind == 'control':
         # Persisted per session id, never the route's live objects: readable after a messaging
         # route moved on to another conversation.
@@ -285,9 +291,13 @@ def _project(authority, ref, params, kind, lineage=frozenset(), stored=None, tar
     _require_current_route(authority, ref, target=target)
     agent, records = _owner_objects(authority, ref, include_fallback_evicted=kind == 'subagents', stored=stored)
     if kind == 'subagents':
-        return {'subagents': [subagent_row(record) for record in records], 'delegations': []}
+        live = {record.get('subagent_id') for record in records}
+        return {'subagents': [subagent_row(record) for record in records],
+                'stored': [row for row in finished if row['subagent_id'] not in live],
+                'delegations': []}
     if kind == 'tail':
-        return subagent_tail(records, params['subagent_id'])
+        return subagent_tail(records, params['subagent_id'],
+                             show_reasoning=_session_shows_reasoning(authority, ref))
     return {'processes': process_snapshot(authority, ref, agent, records, lineage)}
 
 
@@ -640,6 +650,20 @@ def _compression_lineage(db, session_id):
     return frozenset(found if isinstance(found, (list, tuple)) else ()) | ids
 
 
+def _stored_roster(authority, target):
+    """The conversation's stored delegate children (``gateway/subagent_stored_roster.py``): one
+    bounded read of the authority's own store, before the session's event lock. The live roster
+    forgets ended children and dies with a renderer reload, so a reopened parent could no longer
+    name the children it had already run; a store error degrades to no rows."""
+    from gateway.subagent_stored_roster import stored_child_rows
+    from gateway.session_persistence import authority_persistence
+    try:
+        return stored_child_rows(authority_persistence(authority), target)
+    except Exception:
+        logger.debug('subagent.list: stored-children read failed for %s', target, exc_info=True)
+        return ()
+
+
 def subagent_row(record):
     """One ``subagent.list`` row; ``child_session_id`` is the child's own stored session, the one
     ``session.transcript`` reads for its ``subagent_id``."""
@@ -648,7 +672,19 @@ def subagent_row(record):
             'child_session_id': child if isinstance(child, str) and child else None}
 
 
-def subagent_tail(records, subagent_id):
+def _session_shows_reasoning(authority, ref):
+    """The owner's session display preference, falling back to that local surface's launch default."""
+    live = authority.sessions[ref.session_id]
+    shown = getattr(live, 'show_reasoning', None)
+    if shown is not None:
+        return shown is True
+    from gateway.local_viewer_events import launch_shows_reasoning
+    from gateway.session_policy import policy_for_source
+    policy = policy_for_source(authority.runner, live.source)
+    return launch_shows_reasoning(policy, authority)
+
+
+def subagent_tail(records, subagent_id, *, show_reasoning=True):
     result = {'subagent_id': subagent_id, 'available': False, 'text': '', 'truncated': False}
     record = next((r for r in records if r.get('subagent_id') == subagent_id), None)
     path = getattr(record.get('agent'), '_live_transcript_path', None) if record else None
@@ -661,7 +697,11 @@ def subagent_tail(records, subagent_id):
             text = stream.read(_TAIL_BYTES).decode('utf-8', errors='ignore')
     except OSError:
         return result
-    return {**result, 'available': True, 'text': text, 'truncated': size > _TAIL_BYTES}
+    truncated = size > _TAIL_BYTES
+    if not show_reasoning:
+        from tui_gateway.subagent_tail import hide_reasoning_rows
+        text = hide_reasoning_rows(text, truncated=truncated)
+    return {**result, 'available': True, 'text': text, 'truncated': truncated}
 
 
 def _process_lineage(authority, ref, live):

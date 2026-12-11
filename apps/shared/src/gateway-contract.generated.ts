@@ -2793,9 +2793,10 @@ export interface SessionMistralLinkResult {
   session_id: string
   already_linked: boolean
 }
-/** ``delegations``: recently failed async delegation tasks for the session (durable store), newest first. */
+/** ``delegations``: recently failed async delegation tasks for the session (durable store), newest first. ``stored``: the session's finished delegate children (durable store), newest first and capped; the live roster stays the single live view of a running child. */
 export interface SubagentListResult {
   subagents?: SubagentSnapshot[]
+  stored?: StoredSubagentSnapshot[]
   delegations?: FailedDelegation[]
 }
 /** ``methods_subagents._SUBAGENT_SNAPSHOT_FIELDS`` projection of one live child record. */
@@ -2815,6 +2816,19 @@ export interface SubagentSnapshot {
 }
 /** Lifecycle of one delegated child (``agent/subagents/child_run.py``); ``failed`` / ``error`` / ``timeout`` / ``interrupted`` / ``completed`` are terminal. */
 export type SubagentStatus = 'queued' | 'running' | 'completed' | 'failed' | 'error' | 'timeout' | 'interrupted'
+/** One delegate child this session has already run, enumerated from the profile's store (the live roster forgets ended children and dies with a renderer reload). ``child_session_id`` is the child's current stored segment, the one ``session.transcript`` with ``subagent_id`` reads; a child still in the live roster is never repeated here. */
+export interface StoredSubagentSnapshot {
+  subagent_id: string
+  child_session_id: string
+  parent_id?: string | null
+  depth?: number | null
+  goal?: string | null
+  delegation_id?: string | null
+  model?: string | null
+  started_at?: number | null
+  ended_at?: number | null
+  status?: SubagentStatus | null
+}
 /** ``agent.subagents.background.failed_delegations_for_session`` row: one failed task of an async delegation. */
 export interface FailedDelegation {
   delegation_id: string
@@ -6052,6 +6066,7 @@ export interface StoredTranscriptParams {
   limit?: number
   order?: 'oldest' | 'latest'
   inline_images?: boolean
+  include_tool_results?: boolean
 }
 export interface StoredTranscriptResult {
   session_id: string
@@ -6760,11 +6775,14 @@ export interface SubagentEventPayload {
   files_written?: string[] | null
   output_tail?: SubagentOutputTailEntry[] | null
   tool_name?: string | null
+  tool_call_id?: string | null
+  tool_args?: Record<string, unknown> | null
   text?: string | null
   status?: SubagentStatus | null
   summary?: string | null
   duration_seconds?: number | null
   tool_preview?: string | null
+  is_error?: boolean | null
 }
 /** ``agent/subagents/results.py::_extract_output_tail`` row. */
 export interface SubagentOutputTailEntry {
@@ -7396,7 +7414,7 @@ export interface RpcMethods {
   'spawn_tree.save': { params: SpawnTreeSaveParams; result: SpawnTreeSaveResult }
   /** Hard-interrupt one owned child; ``found`` is false when it already finished. */
   'subagent.interrupt': { params: SubagentIdParams; result: SubagentInterruptResult }
-  /** Live children owned by this session (other sessions' children never leak). */
+  /** Live children owned by this session plus its stored delegate children from the profile's store (other sessions' children never leak). */
   'subagent.list': { params: SessionParams; result: SubagentListResult }
   /** Per-conversation counts of live delegated children and running background processes, limited to conversations stored in the named profile (launch profile when omitted). Needs no attached session. */
   'subagent.roster': { params: ProfileParams; result: SubagentRosterResult }
@@ -7840,7 +7858,7 @@ export interface CanonicalRpcMethods {
   /** The session.usage dict on demand: what main's classic CLI read off its agent. */
   'session.stats': { params: SessionStatsParams; result: SessionStats }
   'session.steer': { params: CanonicalCorrectionParams; result: CanonicalCorrectionResult }
-  /** One page of a stored conversation's display rows across its compression lineage (live rows and rows a compaction archived, each logical message once, and each compaction handoff as a `row_kind: 'compaction'` row at its position), from the oldest or the newest. Never attaches the caller. A page holds at most `limit` (1-500) rows, compaction rows included, plus up to 64 tool results of the call at its edge, and at most 2 MiB of JSON, cut between tool groups (a single larger row keeps only its role, kind, time, ids and the head of its text, and carries `truncated`). Oldest order: read on until a page is empty, then poll with the same `next_cursor` for the rows written since; `reset: true` means the rows the cursor covered changed shape, so the reply starts again from the first page. Latest order: read on until `next_cursor` is null; its cursor stays valid across later compactions and turns. A rotated lineage past `sessions.max_resume_messages` pages only its current segment (a cursor from before it crossed, or a latest-order cursor from before a compaction rotated that segment, answers `reset: true`). `subagent_id` reads a delegated Hermes child. `codex_subagent_thread_id` reads a Codex child only when its read-only native parent ancestry reaches this authorized session and its immediate parent history references the child; the request never resumes or mutates Codex threads. The two child selectors are mutually exclusive. With `subagent_id`, running children come from the parent's roster and finished children from their stored rows when their ancestry reaches this conversation. A foreign or unknown child selector is `available: false`. Refusals: invalid_params (a cursor issued for another session, child or order, or not by this read), not_found, permission_denied, profile_mismatch. */
+  /** One page of a stored conversation's display rows across its compression lineage (live rows and rows a compaction archived, each logical message once, and each compaction handoff as a `row_kind: 'compaction'` row at its position), from the oldest or the newest. Never attaches the caller. A page holds at most `limit` (1-500) rows, compaction rows included, plus up to 64 tool results of the call at its edge, and at most 2 MiB of JSON, cut between tool groups (a single larger row keeps only its role, kind, time, ids and the head of its text, and carries `truncated`). Oldest order: read on until a page is empty, then poll with the same `next_cursor` for the rows written since; `reset: true` means the rows the cursor covered changed shape, so the reply starts again from the first page. Latest order: read on until `next_cursor` is null; its cursor stays valid across later compactions and turns. A rotated lineage past `sessions.max_resume_messages` pages only its current segment (a cursor from before it crossed, or a latest-order cursor from before a compaction rotated that segment, answers `reset: true`). `subagent_id` reads a delegated Hermes child. `codex_subagent_thread_id` reads a Codex child only when its read-only native parent ancestry reaches this authorized session and its immediate parent history references the child; the request never resumes or mutates Codex threads. The two child selectors are mutually exclusive. With `subagent_id`, running children come from the parent's roster and finished children from their stored rows when their ancestry reaches this conversation. `include_tool_results: true` preserves tool output bodies for that child-only read. A foreign or unknown child selector is `available: false`. Refusals: invalid_params (a cursor issued for another session, child or order, or not by this read), not_found, permission_denied, profile_mismatch. */
   'session.transcript': { params: StoredTranscriptParams; result: StoredTranscriptResult }
   /** The git checkouts this conversation and its subagents ran commands or edited files in, one row per (folder, lane); folders that no longer exist are omitted. */
   'session.worktrees': { params: CanonicalSessionParams; result: SessionWorktreesResult }
@@ -8117,14 +8135,20 @@ export interface BackendGatewayEventMap {
   'subagent.complete': SubagentEventPayload
   /** Batched tool-name progress from a child. */
   'subagent.progress': SubagentEventPayload
+  /** One verbatim provider reasoning delta from a child, in stream order; emitted to the parent session when its reasoning display is enabled and mirrored to the child watch when that session enables reasoning. */
+  'subagent.reasoning': SubagentEventPayload
   /** delegate_task accepted a child goal (before the child starts). */
   'subagent.spawn_requested': SubagentEventPayload
   /** A delegated child started running. */
   'subagent.start': SubagentEventPayload
-  /** A child's reasoning chunk. */
+  /** One verbatim child assistant-reply delta in stream order, identity-stamped for the parent child-chat view and mirrored to the child watch. */
+  'subagent.text': SubagentEventPayload
+  /** A child's activity preview (first line of its current reply, or a wait notice) — never its reasoning. */
   'subagent.thinking': SubagentEventPayload
-  /** A child called a tool. */
+  /** A child started a tool call; tool_call_id and redacted tool_args identify the live call. */
   'subagent.tool': SubagentEventPayload
+  /** A child tool call settled; its result body remains in the authorized child transcript. */
+  'subagent.tool.completed': SubagentEventPayload
   /** An agent-owned background process closed. */
   'terminal.close': TerminalClosePayload
   /** Legacy thinking-text chunk (thinking_callback). */
@@ -8218,10 +8242,13 @@ export const GATEWAY_EVENT_TYPES = [
   'status.update',
   'subagent.complete',
   'subagent.progress',
+  'subagent.reasoning',
   'subagent.spawn_requested',
   'subagent.start',
+  'subagent.text',
   'subagent.thinking',
   'subagent.tool',
+  'subagent.tool.completed',
   'terminal.close',
   'thinking.delta',
   'tip.show',

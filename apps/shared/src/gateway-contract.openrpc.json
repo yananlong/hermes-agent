@@ -4382,7 +4382,7 @@
     },
     {
       "name": "subagent.list",
-      "summary": "Live children owned by this session (other sessions' children never leak).",
+      "summary": "Live children owned by this session plus its stored delegate children from the profile's store (other sessions' children never leak).",
       "params": [
         {
           "name": "params",
@@ -48065,6 +48065,121 @@
         "title": "SteerStatus",
         "type": "string"
       },
+      "StoredSubagentSnapshot": {
+        "additionalProperties": false,
+        "description": "One delegate child this session has already run, enumerated from the profile's store (the\nlive roster forgets ended children and dies with a renderer reload). ``child_session_id`` is\nthe child's current stored segment, the one ``session.transcript`` with ``subagent_id`` reads;\na child still in the live roster is never repeated here.",
+        "properties": {
+          "subagent_id": {
+            "title": "Subagent Id",
+            "type": "string"
+          },
+          "child_session_id": {
+            "title": "Child Session Id",
+            "type": "string"
+          },
+          "parent_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Parent Id"
+          },
+          "depth": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Depth"
+          },
+          "goal": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Goal"
+          },
+          "delegation_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Delegation Id"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Model"
+          },
+          "started_at": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Started At"
+          },
+          "ended_at": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Ended At"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SubagentStatus"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
+        "required": [
+          "subagent_id",
+          "child_session_id"
+        ],
+        "title": "StoredSubagentSnapshot",
+        "type": "object"
+      },
       "StoredTranscriptParams": {
         "additionalProperties": false,
         "properties": {
@@ -48137,6 +48252,11 @@
           "inline_images": {
             "default": false,
             "title": "Inline Images",
+            "type": "boolean"
+          },
+          "include_tool_results": {
+            "default": false,
+            "title": "Include Tool Results",
             "type": "boolean"
           }
         },
@@ -48713,6 +48833,31 @@
             "default": null,
             "title": "Tool Name"
           },
+          "tool_call_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Tool Call Id"
+          },
+          "tool_args": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Tool Args"
+          },
           "text": {
             "anyOf": [
               {
@@ -48771,6 +48916,18 @@
             ],
             "default": null,
             "title": "Tool Preview"
+          },
+          "is_error": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Is Error"
           }
         },
         "required": [
@@ -48833,13 +48990,20 @@
       },
       "SubagentListResult": {
         "additionalProperties": false,
-        "description": "``delegations``: recently failed async delegation tasks for the session (durable store), newest first.",
+        "description": "``delegations``: recently failed async delegation tasks for the session (durable store), newest\nfirst. ``stored``: the session's finished delegate children (durable store), newest first and\ncapped; the live roster stays the single live view of a running child.",
         "properties": {
           "subagents": {
             "items": {
               "$ref": "#/components/schemas/SubagentSnapshot"
             },
             "title": "Subagents",
+            "type": "array"
+          },
+          "stored": {
+            "items": {
+              "$ref": "#/components/schemas/StoredSubagentSnapshot"
+            },
+            "title": "Stored",
             "type": "array"
           },
           "delegations": {
@@ -55484,7 +55648,7 @@
     },
     {
       "name": "session.transcript",
-      "summary": "One page of a stored conversation's display rows across its compression lineage (live rows and rows a compaction archived, each logical message once, and each compaction handoff as a `row_kind: 'compaction'` row at its position), from the oldest or the newest. Never attaches the caller. A page holds at most `limit` (1-500) rows, compaction rows included, plus up to 64 tool results of the call at its edge, and at most 2 MiB of JSON, cut between tool groups (a single larger row keeps only its role, kind, time, ids and the head of its text, and carries `truncated`). Oldest order: read on until a page is empty, then poll with the same `next_cursor` for the rows written since; `reset: true` means the rows the cursor covered changed shape, so the reply starts again from the first page. Latest order: read on until `next_cursor` is null; its cursor stays valid across later compactions and turns. A rotated lineage past `sessions.max_resume_messages` pages only its current segment (a cursor from before it crossed, or a latest-order cursor from before a compaction rotated that segment, answers `reset: true`). `subagent_id` reads a delegated Hermes child. `codex_subagent_thread_id` reads a Codex child only when its read-only native parent ancestry reaches this authorized session and its immediate parent history references the child; the request never resumes or mutates Codex threads. The two child selectors are mutually exclusive. With `subagent_id`, running children come from the parent's roster and finished children from their stored rows when their ancestry reaches this conversation. A foreign or unknown child selector is `available: false`. Refusals: invalid_params (a cursor issued for another session, child or order, or not by this read), not_found, permission_denied, profile_mismatch.",
+      "summary": "One page of a stored conversation's display rows across its compression lineage (live rows and rows a compaction archived, each logical message once, and each compaction handoff as a `row_kind: 'compaction'` row at its position), from the oldest or the newest. Never attaches the caller. A page holds at most `limit` (1-500) rows, compaction rows included, plus up to 64 tool results of the call at its edge, and at most 2 MiB of JSON, cut between tool groups (a single larger row keeps only its role, kind, time, ids and the head of its text, and carries `truncated`). Oldest order: read on until a page is empty, then poll with the same `next_cursor` for the rows written since; `reset: true` means the rows the cursor covered changed shape, so the reply starts again from the first page. Latest order: read on until `next_cursor` is null; its cursor stays valid across later compactions and turns. A rotated lineage past `sessions.max_resume_messages` pages only its current segment (a cursor from before it crossed, or a latest-order cursor from before a compaction rotated that segment, answers `reset: true`). `subagent_id` reads a delegated Hermes child. `codex_subagent_thread_id` reads a Codex child only when its read-only native parent ancestry reaches this authorized session and its immediate parent history references the child; the request never resumes or mutates Codex threads. The two child selectors are mutually exclusive. With `subagent_id`, running children come from the parent's roster and finished children from their stored rows when their ancestry reaches this conversation. `include_tool_results: true` preserves tool output bodies for that child-only read. A foreign or unknown child selector is `available: false`. Refusals: invalid_params (a cursor issued for another session, child or order, or not by this read), not_found, permission_denied, profile_mismatch.",
       "params": [
         {
           "name": "params",
@@ -56719,6 +56883,18 @@
       ]
     },
     {
+      "name": "subagent.reasoning",
+      "summary": "One verbatim provider reasoning delta from a child, in stream order; emitted to the parent session when its reasoning display is enabled and mirrored to the child watch when that session enables reasoning.",
+      "params": [
+        {
+          "name": "payload",
+          "schema": {
+            "$ref": "#/components/schemas/SubagentEventPayload"
+          }
+        }
+      ]
+    },
+    {
       "name": "subagent.spawn_requested",
       "summary": "delegate_task accepted a child goal (before the child starts).",
       "params": [
@@ -56743,8 +56919,20 @@
       ]
     },
     {
+      "name": "subagent.text",
+      "summary": "One verbatim child assistant-reply delta in stream order, identity-stamped for the parent child-chat view and mirrored to the child watch.",
+      "params": [
+        {
+          "name": "payload",
+          "schema": {
+            "$ref": "#/components/schemas/SubagentEventPayload"
+          }
+        }
+      ]
+    },
+    {
       "name": "subagent.thinking",
-      "summary": "A child's reasoning chunk.",
+      "summary": "A child's activity preview (first line of its current reply, or a wait notice) \u2014 never its reasoning.",
       "params": [
         {
           "name": "payload",
@@ -56756,7 +56944,19 @@
     },
     {
       "name": "subagent.tool",
-      "summary": "A child called a tool.",
+      "summary": "A child started a tool call; tool_call_id and redacted tool_args identify the live call.",
+      "params": [
+        {
+          "name": "payload",
+          "schema": {
+            "$ref": "#/components/schemas/SubagentEventPayload"
+          }
+        }
+      ]
+    },
+    {
+      "name": "subagent.tool.completed",
+      "summary": "A child tool call settled; its result body remains in the authorized child transcript.",
       "params": [
         {
           "name": "payload",

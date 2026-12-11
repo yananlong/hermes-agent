@@ -319,7 +319,8 @@ def _display_row_identity(m: dict, msg: dict) -> None:
         msg["codex_native_row_id"] = native_row_id
 
 
-def _history_to_messages(history: list[dict], *, profile_home=None, image_urls: bool = True) -> list[dict]:
+def _history_to_messages(history: list[dict], *, profile_home=None, image_urls: bool = True,
+                         include_tool_results: bool = False) -> list[dict]:
     """``image_urls=False`` is the ``inline_images=false`` projection (#116511): image parts render ``[image]``
     so a remote client's history read stays kilobytes instead of re-transmitting every stored attachment."""
     from agent.history_commentary import project_history_commentary
@@ -369,7 +370,8 @@ def _history_to_messages(history: list[dict], *, profile_home=None, image_urls: 
                              # history is a native transcript read, so preserve its result content
                              # for the tool-call part renderer without widening ordinary history.
                              **({"content": m.get("content")} if (
-                                 name in {"write_file", "patch", "skill_manage", "clarify"}
+                                 include_tool_results
+                                 or name in {"write_file", "patch", "skill_manage", "clarify"}
                                  or (codex_native and "content" in m
                                      and m.get("content") is not None)
                              ) else {}),

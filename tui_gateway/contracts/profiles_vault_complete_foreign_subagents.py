@@ -1015,15 +1015,37 @@ class FailedDelegation(Result):
     completed_at: float | None = None
 
 
+class StoredSubagentSnapshot(Result):
+    """One delegate child this session has already run, enumerated from the profile's store (the
+    live roster forgets ended children and dies with a renderer reload). ``child_session_id`` is
+    the child's current stored segment, the one ``session.transcript`` with ``subagent_id`` reads;
+    a child still in the live roster is never repeated here."""
+
+    subagent_id: str
+    child_session_id: str
+    parent_id: str | None = None
+    depth: int | None = None
+    goal: str | None = None
+    delegation_id: str | None = None
+    model: str | None = None
+    started_at: float | None = None
+    ended_at: float | None = None
+    status: SubagentStatus | None = None
+
+
 class SubagentListResult(Result):
-    """``delegations``: recently failed async delegation tasks for the session (durable store), newest first."""
+    """``delegations``: recently failed async delegation tasks for the session (durable store), newest
+    first. ``stored``: the session's finished delegate children (durable store), newest first and
+    capped; the live roster stays the single live view of a running child."""
 
     subagents: list[SubagentSnapshot] = Field(default_factory=list)
+    stored: list[StoredSubagentSnapshot] = Field(default_factory=list)
     delegations: list[FailedDelegation] = Field(default_factory=list)
 
 
 method("subagent.list", params=SessionParams, result=SubagentListResult,
-       doc="Live children owned by this session (other sessions' children never leak).")
+       doc="Live children owned by this session plus its stored delegate children from the profile's "
+           "store (other sessions' children never leak).")
 
 
 class SubagentRosterTask(Result):
