@@ -281,12 +281,12 @@ def test_linked_codex_approvals_use_session_gateway_and_never_auto_approve(monke
     from types import SimpleNamespace
     from agent.codex_runtime import _ensure_codex_session
     from gateway.session_context import clear_session_vars, set_session_vars
-    from tools import approval
-    from tools.approval_context import reset_current_session_key, set_current_session_key
+    from approval import gate as approval
+    from approval.context import reset_current_session_key, set_current_session_key
 
     monkeypatch.setattr(session_mod, "CodexAppServerClient", _WireClient)
     monkeypatch.setattr("tools.terminal_tool._get_approval_callback", lambda: None)
-    monkeypatch.setattr("tools.approval.is_approval_bypass_active", lambda: True)
+    monkeypatch.setattr("approval.gate.is_approval_bypass_active", lambda: True)
     db = open_persistence(profile_scope(home=tmp_path))
     session_key, cards = "desktop:linked-codex", []
     tokens = set_session_vars(platform="desktop", session_key=session_key, cwd="/tmp")
@@ -332,7 +332,7 @@ def test_linked_codex_approvals_use_session_gateway_and_never_auto_approve(monke
         assert session._respond_elicitation({"serverName": session_mod.HERMES_TOOLS_MCP_SERVER_NAME})["action"] == "decline"
         approval.unregister_gateway_notify(session_key)
         assert session._decide_exec_approval({"command": "echo no viewer"}) == "decline"
-        monkeypatch.setattr("tools.approval_prompt.request_elicitation_consent", lambda *a, **k: "cancel")
+        monkeypatch.setattr("approval.prompt.request_elicitation_consent", lambda *a, **k: "cancel")
         assert session._decide_exec_approval({"command": "echo timed out"}) == "decline"
     finally:
         approval.unregister_gateway_notify(session_key)

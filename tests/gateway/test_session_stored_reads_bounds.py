@@ -80,6 +80,22 @@ async def test_a_row_too_large_for_a_page_is_bounded_whole(tmp_path, monkeypatch
         await owner.close()
 
 
+def test_bounding_keeps_compact_native_identity_but_rejects_oversized_values():
+    from gateway.session_stored_reads import _bounded
+
+    native_row_id = "codex:" + "a" * 64
+    row = _bounded({"role": "tool", "name": "exec_command", "codex_native_row_id": native_row_id,
+                    "content": "z" * 10_000}, 1024)
+    assert row["codex_native_row_id"] == native_row_id
+    assert row["truncated"] is True
+    assert len(json.dumps(row)) <= 1024
+
+    oversized_id = "codex:" + "b" * 200
+    malformed = _bounded({"role": "tool", "codex_native_row_id": oversized_id,
+                          "content": "large output"}, 1024)
+    assert "codex_native_row_id" not in malformed
+
+
 @pytest.mark.asyncio
 async def test_tool_results_keep_their_calls_label_when_a_page_is_cut(tmp_path, monkeypatch):
     with _session(tmp_path, monkeypatch) as (db, _authority, owner, ref, target):
