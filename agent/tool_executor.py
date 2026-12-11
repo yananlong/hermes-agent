@@ -1051,7 +1051,10 @@ def _begin_tool_execution(agent, ref: _ToolCallRef, display_index: int | None) -
         except Exception as callback_error:
             logging.debug("Tool progress callback error: %s", callback_error)
         else:
-            _safe_callback(agent.tool_progress_callback, "Tool progress", "tool.started", function_name, preview, display_args)
+            # The call id lets downstream relays (delegated child chat) pair start/completion
+            # frames per call instead of by tool name; args are already display-redacted.
+            _safe_callback(agent.tool_progress_callback, "Tool progress", "tool.started", function_name, preview,
+                           display_args, tool_call_id=tool_call_id)
     _safe_callback(agent.tool_start_callback, "Tool start", tool_call_id, function_name, display_args)
 
     if not agent._checkpoint_mgr.enabled or function_args.get("device") == "user":
@@ -1191,10 +1194,13 @@ def _commit_tool_result(
 
     if not blocked:
         # ``tool.completed`` projects AFTER the canonical append + flush so resume can
-        # reconstruct the result even if the UI bridge dies mid-projection.
+        # reconstruct the result even if the UI bridge dies mid-projection. The call id
+        # pairs this frame with its ``tool.started``; ``result`` stays on this local feed
+        # (relays drop it; full outputs are read from the transcript).
         _safe_callback(
             agent.tool_progress_callback, "Tool progress",
-            "tool.completed", function_name, None, None, duration=tool_duration, is_error=is_error, result=function_result,
+            "tool.completed", function_name, None, None, tool_call_id=tool_call_id,
+            duration=tool_duration, is_error=is_error, result=function_result,
         )
     if isinstance(function_result, str) and len(function_result) >= _LARGE_TOOL_RESULT_TRIM_CHARS:
         agent._trim_after_tool_batch = True

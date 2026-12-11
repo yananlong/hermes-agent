@@ -46,18 +46,28 @@ class TestExecuteToolCalls:
         assert "search result" in messages[0]["content"]
 
     def test_sequential_tool_calls_run_without_delay(self, agent):
-        """Two sequential tool calls execute back-to-back with no sleep between them."""
+        """Two sequential tool calls execute back-to-back with no sleep between them.
+
+        The boot-probe worker thread polls its probe subprocesses with ``time.sleep``
+        (subprocess polling internals) concurrently with the test; only a pause on the
+        executing thread would be an artificial inter-tool delay."""
         tc1 = _mock_tool_call(name="web_search", arguments="{}", call_id="c1")
         tc2 = _mock_tool_call(name="web_search", arguments="{}", call_id="c2")
         mock_msg = _mock_assistant_msg(content="", tool_calls=[tc1, tc2])
         messages = []
+        main_thread, main_thread_sleeps = threading.main_thread(), []
+
+        def _record_sleep(_delay):
+            if threading.current_thread() is main_thread:
+                main_thread_sleeps.append(_delay)
+
         with (
             patch("tools.calls.handle_function_call", return_value="ok") as mock_hfc,
-            patch("agent.tool_executor.time.sleep") as mock_sleep,
+            patch("agent.tool_executor.time.sleep", _record_sleep),
         ):
             agent._execute_tool_calls_sequential(mock_msg, messages, "task-1")
         assert mock_hfc.call_count == 2
-        mock_sleep.assert_not_called()
+        assert not main_thread_sleeps, "sequential tool calls must run back-to-back"
         tool_results = [m for m in messages if m["role"] == "tool"]
         assert [m["tool_call_id"] for m in tool_results] == ["c1", "c2"]
 
@@ -478,6 +488,25 @@ class TestConcurrentToolExecution:
 
         assert starts == [("c1", "web_search", {"query": "hello"})]
         assert completes == [("c1", "web_search", {"query": "hello"}, '{"success": true}')]
+
+    def test_sequential_progress_events_carry_the_tool_call_id(self, agent):
+        """``tool.started``/``tool.completed`` expose the call id so downstream relays (the
+        delegated child chat) pair start/completion frames per call, not by tool name."""
+        tool_call = _mock_tool_call(name="web_search", arguments='{"query":"hello"}', call_id="c1")
+        mock_msg = _mock_assistant_msg(content="", tool_calls=[tool_call])
+        messages = []
+        progress = []
+        agent.tool_progress_callback = lambda event, name, preview, args, **kw: progress.append((event, kw))
+
+        with patch("tools.calls.handle_function_call", return_value='{"success": true}'):
+            agent._execute_tool_calls_sequential(mock_msg, messages, "task-1")
+
+        started = [kw for event, kw in progress if event == "tool.started"]
+        completed = [kw for event, kw in progress if event == "tool.completed"]
+        assert [kw.get("tool_call_id") for kw in started] == ["c1"]
+        assert [kw.get("tool_call_id") for kw in completed] == ["c1"]
+        assert completed[0].get("duration") is not None
+        assert "is_error" in completed[0]
 
 
     def test_sequential_browser_type_callbacks_redact_api_key(self, agent):

@@ -434,6 +434,15 @@ def _run_single_child(
         release_unstarted(child)
         raise
     run = _ChildRun(child, parent_agent, task_index, goal, _subagent_id, child_progress_cb, heartbeat=heartbeat)
+    if child_progress_cb is not None:
+        # Provider reasoning deltas (native reasoning_content chunks, inline think text) ride the SAME
+        # run-time callback chain as the reply stream — the live-log tee and the relay's identity
+        # kwargs included. Wired here, not at build time: ``_build_children`` wraps
+        # ``child.tool_progress_callback`` with the live-transcript observer AFTER the agent exists,
+        # and the wiring must observe those wrapped events (the build-time thinking_callback does
+        # not, which is fine for one-line wait notices). Without a relay there is no consumer: the
+        # child keeps reasoning_callback unset (zero behavior change).
+        child.reasoning_callback = run.relay_reasoning
     # Set when a timed-out Future still owns the child: closing it from this
     # thread before the worker settles races the conversation's finally path.
     _child_close_deferred = False
@@ -548,7 +557,10 @@ def _build_children(
         # _flush contract and swallows writer failures).
         _writer = live_writers[i] if i < len(live_writers) else None
         if _writer is not None:
-            child.tool_progress_callback = wrap_progress_callback(getattr(child, "tool_progress_callback", None), _writer)
+            child.tool_progress_callback = wrap_progress_callback(
+                getattr(child, "tool_progress_callback", None), _writer,
+                subagent_id=getattr(child, "_subagent_id", None),
+            )
             child._live_transcript_path = str(_writer.path)
         if route.report() is not None:
             child._delegate_route = route.report()
