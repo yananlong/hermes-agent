@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import os
-from typing import Any
+from typing import Any, TypeGuard
 
 from tui_gateway import git_probe
 
@@ -159,7 +159,7 @@ def _is_container_path(raw: str) -> bool:
     return raw.startswith("/") and not raw.startswith("//")
 
 
-def _is_absolute_host_path(raw: str, path_api=None) -> bool:
+def _is_absolute_host_path(raw: object, path_api=None) -> TypeGuard[str]:
     """Whether *raw* is absolute according to the gateway host's filesystem syntax.
 
     Linked Codex workspaces are local to the gateway. On Windows, that includes drive paths;
@@ -1058,7 +1058,7 @@ def _install_session_cwd(session: dict, cwd: str) -> None:
     session.update(cwd=cwd, explicit_cwd=True, cwd_pinned=True, cwd_from_settle=False)
     _register_session_cwd(session)
     with contextlib.suppress(Exception):
-        from tools.terminal_tool_lifecycle import cleanup_vm
+        from terminal_backends.lifecycle import cleanup_vm
         cleanup_vm(session["session_key"])
 
 
@@ -1066,7 +1066,7 @@ def _install_session_cwd(session: dict, cwd: str) -> None:
 def _linked_codex_resume(thread_id: str, cwd: str, profile_home, *, override: bool, accept_native: bool = False):
     """Hold Codex's per-thread writer lock for one same-ID resume and its caller's durable work."""
     scope = {"profile_home": str(profile_home) if profile_home else None}
-    with _session_profile_runtime_scope(scope):
+    with _session_profile_runtime_scope(scope):  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
         from agent.transports.codex_app_server import CodexAppServerError
         from agent.transports.codex_app_server_session import CodexAppServerSession, CodexThreadResumeError
         from hermes_cli.codex_runtime_switch import get_configured_codex_binary
@@ -1232,7 +1232,7 @@ def _linked_codex_workspace_operation_lock(db, thread_id: str):
                 handle.flush()
             handle.seek(0)
             try:
-                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)  # ty: ignore[missing-attribute]  # Windows-only msvcrt lock API
             except OSError as exc:
                 handle.close()
                 if exc.errno in (errno.EACCES, errno.EDEADLK, errno.EAGAIN,
@@ -1257,7 +1257,7 @@ def _linked_codex_workspace_operation_lock(db, thread_id: str):
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
             elif msvcrt is not None:
                 handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)  # ty: ignore[missing-attribute]  # Windows-only msvcrt lock API
         except OSError:
             pass
         finally:

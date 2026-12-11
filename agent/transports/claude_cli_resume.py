@@ -367,6 +367,8 @@ def _start_readers(proc: subprocess.Popen, lines: queue.Queue, stderr_tail: dequ
 
 def _write_prompt(proc: subprocess.Popen, prompt: str) -> None:
     """Feed a dash-leading prompt to ``claude -p`` on stdin; a closed pipe is the child's error."""
+    if proc.stdin is None:
+        return
     try:
         proc.stdin.write(prompt if prompt.endswith("\n") else prompt + "\n")
         proc.stdin.flush()

@@ -519,7 +519,7 @@ def _record_turns(record: Mapping[str, Any]) -> list[tuple[str, str]]:
     Delegates to the linked-history projection so the write path confirms exactly the rows the
     display path would read back: one set of rules for ``projection_delta`` payloads and plain rows.
     """
-    return mistral_linked_history._record_turns(record)
+    return mistral_linked_history._record_turns(dict(record))
 
 
 # --------------------------------------------------------------------------------------------------

@@ -53,7 +53,7 @@ def linked_thread_id(store, session_id: str) -> str | None:
                                 detail="linked Codex thread identity is invalid") from exc
 
 
-def linked_history_identity(profile_id: str, session_id: str, owner_session_id: str, thread_id: str) -> str:
+def linked_history_identity(profile_id: str, session_id: str, owner_session_id: str, thread_id: str | None) -> str:
     """Opaque binding for an authorized profile/session pair and its current native thread."""
     value = json.dumps([profile_id, session_id, owner_session_id, thread_id], separators=(",", ":"))
     return "codex:" + hashlib.sha256(value.encode("utf-8")).hexdigest()
@@ -123,6 +123,7 @@ def linked_codex_session_route(store, session_id: str) -> tuple[str | None, dict
         return None
     sessions = getattr(store, "sessions", None)
     get_row = getattr(sessions, "get", None) or getattr(store, "get_session", None)
+    assert callable(get_row)
     row = get_row(session_id)
     model = row.get("model") if isinstance(row, dict) else getattr(row, "model", None)
     return (model if isinstance(model, str) and model.strip() else None), runtime

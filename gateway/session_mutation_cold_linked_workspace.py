@@ -70,13 +70,13 @@ def commit_unopened_linked_workspace(authority, request: ColdLinkedWorkspaceRequ
 
     def effective_local_cwd(native):
         effective = getattr(native, 'effective_cwd', None)
-        if not server._is_absolute_host_path(effective):
+        if not server._is_absolute_host_path(effective):  # ty: ignore[missing-attribute]  # published by session_workdir.register(bind_module)
             raise AuthorityRefusal('storage_unavailable', field='workspace',
                                     detail='Codex did not report a local absolute workspace')
-        return server._linked_codex_local_cwd(effective, profile_home)
+        return server._linked_codex_local_cwd(effective, profile_home)  # ty: ignore[missing-attribute]  # published by session_workdir.register(bind_module)
 
     try:
-        with server._linked_codex_workspace_operation_lock(store, thread_id):
+        with server._linked_codex_workspace_operation_lock(store, thread_id):  # ty: ignore[missing-attribute]  # published by session_workdir.register(bind_module)
             if linked_thread_id(store, sid) != thread_id:
                 raise AuthorityRefusal('revision_conflict', field='workspace',
                                         detail='linked thread identity changed')
@@ -85,7 +85,7 @@ def commit_unopened_linked_workspace(authority, request: ColdLinkedWorkspaceRequ
                 return claim['replay']
             intent, recovering = claim['intent'], claim['recovery']
             if recovering:
-                with server._linked_codex_resume(thread_id, target, profile_home,
+                with server._linked_codex_resume(thread_id, target, profile_home,  # ty: ignore[missing-attribute]  # published by session_workdir.register(bind_module)
                                                  override=False, accept_native=True) as native:
                     effective = effective_local_cwd(native)
                     if os.path.realpath(effective) == os.path.realpath(target):
@@ -94,7 +94,7 @@ def commit_unopened_linked_workspace(authority, request: ColdLinkedWorkspaceRequ
                         raise AuthorityRefusal('revision_conflict', field='workspace',
                             detail=('Codex moved elsewhere. Restore its original or requested folder and retry this '
                                     'exact move; choose a new folder only after it completes.'))
-                server._linked_codex_clear_intent(store, sid, intent, intent['from'])
+                server._linked_codex_clear_intent(store, sid, intent, intent['from'])  # ty: ignore[missing-attribute]  # published by session_workdir.register(bind_module)
                 claim = advance(target_cwd=target)
                 if 'replay' in claim:
                     return claim['replay']
@@ -103,11 +103,11 @@ def commit_unopened_linked_workspace(authority, request: ColdLinkedWorkspaceRequ
                     raise AuthorityRefusal('revision_conflict', field='workspace',
                                             detail='workspace recovery could not be restarted')
             try:
-                with server._linked_codex_resume(thread_id, target, profile_home, override=True) as native:
+                with server._linked_codex_resume(thread_id, target, profile_home, override=True) as native:  # ty: ignore[missing-attribute]  # published by session_workdir.register(bind_module)
                     return commit_intent(intent, effective_local_cwd(native))
             except CodexThreadResumeError as exc:
                 if 'active writer' in str(exc).lower():
-                    server._linked_codex_clear_intent(store, sid, intent, intent['from'])
+                    server._linked_codex_clear_intent(store, sid, intent, intent['from'])  # ty: ignore[missing-attribute]  # published by session_workdir.register(bind_module)
                     raise AuthorityRefusal('session_busy', field='workspace',
                         detail='Close this thread in the other Codex client and retry') from exc
                 raise AuthorityRefusal('storage_unavailable', field='workspace',
@@ -118,7 +118,7 @@ def commit_unopened_linked_workspace(authority, request: ColdLinkedWorkspaceRequ
                 detail='Close this thread in the other Codex client and retry') from exc
         raise AuthorityRefusal('storage_unavailable', field='workspace',
             detail='Codex workspace recovery is unavailable; retry this request') from exc
-    except server.LinkedCodexWorkspaceBusy as exc:
+    except server.LinkedCodexWorkspaceBusy as exc:  # ty: ignore[missing-attribute]  # published by session_workdir.register(bind_module)
         raise AuthorityRefusal('session_busy', field='workspace', detail=str(exc)) from exc
-    except server.LinkedCodexWorkspaceError as exc:
+    except server.LinkedCodexWorkspaceError as exc:  # ty: ignore[missing-attribute]  # published by session_workdir.register(bind_module)
         raise AuthorityRefusal('storage_unavailable', field='workspace', detail=str(exc)) from exc

@@ -1003,4 +1003,4 @@ class CLIAgentSetupMixin:
             self._console_print(panel)
         linked = getattr(getattr(self, "_session_db", None), "_linked_histories", {})
         if isinstance(linked, dict) and getattr(self, "_resume_read_id", None) in linked:
-            self._console_print("[dim]Use /history to browse linked history and scroll up for older messages.[/]")
+            self._console_print("[dim]Use /history to browse linked history and scroll up for older messages.[/]")  # ty: ignore[missing-attribute]  # method on the composed CLI class

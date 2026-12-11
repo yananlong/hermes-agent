@@ -151,7 +151,7 @@ class CLITuiRuntimeMixin:
                     and self._consume_pending_resume_selection(user_input)):
                 return
             # ...and the same after a bare `/link-thread` lists native threads.
-            if getattr(self, "_pending_link_threads", None) and self._consume_pending_link_selection(user_input):
+            if getattr(self, "_pending_link_threads", None) and self._consume_pending_link_selection(user_input):  # ty: ignore[missing-attribute]  # method on the composed CLI class
                 return
             if not is_seeded_query:
                 if self.handle_bang_shell(user_input):
