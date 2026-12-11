@@ -211,7 +211,7 @@ class _Relay:
                 output_thread.join(timeout=1)
             self.stop.set()
             signal.signal(signal.SIGWINCH, old_winch)
-            if saved_termios is not None:
+            if saved_termios is not None and self.stdin_fd is not None:
                 import termios
                 termios.tcsetattr(self.stdin_fd, termios.TCSADRAIN, saved_termios)
             self.ws.close()

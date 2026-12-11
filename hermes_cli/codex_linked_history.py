@@ -212,6 +212,7 @@ def _current_policy_rows(record: dict, *, manager, held: bool, callbacks, sessio
     status = record.get("status")
     interrupted = isinstance(status, str) and ("interrupt" in status.lower() or "cancel" in status.lower())
     if final_row is not None and (held or not interrupted):
+        assert isinstance(final_text, str)
         _rewrite_native_final(final_row, final_text, held=held, callbacks=callbacks, manager=manager,
                               session_id=session_id, thread_id=thread_id, turn_id=record["id"],
                               model=model, platform=platform)

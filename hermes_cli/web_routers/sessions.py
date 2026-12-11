@@ -1092,7 +1092,7 @@ async def get_session_messages(
                 status_code=503, detail="Unable to load the linked history of this session") from exc
         if thread_id:
             try:
-                from tui_gateway.server import _session_profile_runtime_scope
+                from tui_gateway.server import _session_profile_runtime_scope  # ty: ignore[missing-module-member]  # published by model_switch.register(bind_module)
                 from gateway.session_linked_codex import read_display_history_window
                 owner_row = store.sessions.get(sid)
                 owning_home = _history_profile_home(profile)
