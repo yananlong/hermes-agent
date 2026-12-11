@@ -242,7 +242,6 @@ def test_picking_openai_keeps_the_codex_route_and_validates_as_codex(monkeypatch
     monkeypatch.setattr(model_switch, "get_model_capabilities", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(model_switch, "get_model_info", lambda *_args, **_kwargs: None)
     monkeypatch.setattr("agent.native_compaction.resolve_native_compaction_capabilities", lambda **_kwargs: {})
-    monkeypatch.setattr("hermes_cli.model_picker_usage.large_model_notice", lambda *_args, **_kwargs: None)
 
     result = model_switch.switch_model(
         raw_input="gpt-6.1-terra", current_provider="anthropic", current_model="claude-sonnet",
