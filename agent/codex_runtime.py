@@ -882,7 +882,7 @@ def _codex_turn_service_tier(agent) -> str | None:
 def _request_codex_gateway_approval(command: str, description: str, *, allow_permanent: bool = False) -> str:
     """Forward one Codex approval to the session's existing interactive approval queue."""
     from agent.redact import redact_approval_display
-    from tools.approval_prompt import request_elicitation_consent
+    from approval.prompt import request_elicitation_consent
 
     verdict = request_elicitation_consent(
         redact_approval_display(command), redact_approval_display(description),
