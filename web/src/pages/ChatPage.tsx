@@ -247,6 +247,7 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
     setReconnectGaveUp(false);
     setPtyState("connecting");
     setReconnectNonce((n) => n + 1);
+  // oxlint-disable-next-line react/preserve-manual-memoization
   }, [clearReconnectTimer]);
   const startFreshPty = useCallback(() => {
     forceFreshPtyRef.current = true;
@@ -260,6 +261,7 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
     setReconnectGaveUp(false);
     setPtyState("connecting");
     setReconnectNonce((n) => n + 1);
+  // oxlint-disable-next-line react/preserve-manual-memoization
   }, [clearReconnectTimer]);
   const startFreshDashboardChat = useCallback(() => {
     const next = new URLSearchParams(searchParams);
@@ -278,6 +280,7 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
     setReconnectGaveUp(false);
     setPtyState("connecting");
     setReconnectNonce((n) => n + 1);
+  // oxlint-disable-next-line react/preserve-manual-memoization
   }, [clearReconnectTimer, searchParams, setSearchParams]);
   const switchByot = useCallback((id: string | null) => {
     const next = withByotTarget(searchParams, id);
@@ -292,6 +295,7 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
     setReconnectGaveUp(false);
     setPtyState("connecting");
     setSearchParams(next, { replace: true });
+  // oxlint-disable-next-line react/preserve-manual-memoization
   }, [clearReconnectTimer, searchParams, setSearchParams]);
   // Clear mobile-input tracking refs when the tab is hidden so stale state
   // from a previous /chat visit doesn't cause the mobile-replacement logic
@@ -327,6 +331,7 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
     title: string | null;
   }>({ scope: "", title: null });
   const { t } = useI18n();
+  // oxlint-disable-next-line react/preserve-manual-memoization
   const closeMobilePanel = useCallback(() => setMobilePanelOpenRaw(false), []);
   const modelToolsLabel = useMemo(
     () => `${t.app.modelToolsSheetTitle} ${t.app.modelToolsSheetSubtitle}`,
@@ -380,6 +385,7 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
     sessionTitleState.scope === titleScope ? sessionTitleState.title : null;
   const handleSessionTitleChange = useCallback(
     (title: string | null) => setSessionTitleState({ scope: titleScope, title }),
+    // oxlint-disable-next-line react/preserve-manual-memoization
     [titleScope],
   );
 

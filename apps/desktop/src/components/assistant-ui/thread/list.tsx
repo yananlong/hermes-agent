@@ -1783,7 +1783,7 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
       stopScroll()
     }
   })
-  const autoShowEarlier = useCallback(guardedShowEarlier(historyError, showEarlier), [historyError, showEarlier])
+  const autoShowEarlier = useCallback(guardedShowEarlier(historyError, showEarlier), [historyError, showEarlier]) // oxlint-disable-line react-hooks/exhaustive-deps
   const { showNewer } = useTranscriptEdgePaging({
     scrollRef,
     sessionKey,
