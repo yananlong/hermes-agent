@@ -88,7 +88,12 @@ as extra agents.
 - Existing sort/filter, spawn-pause, timeline, and replay controls remain available.
 
 The roster hydrates from the session-scoped `subagent.list` RPC alongside streamed events.
-Only an open tail view polls `subagent.tail`; steering uses the existing `subagent.steer` RPC.
+Its `stored` rows enumerate the conversation's finished delegate children from the profile's
+store (newest first, bounded, one row per child at its current stored segment), so a parent that
+reconnected or reloaded still names every child it has already run; a child still in the live
+roster is never repeated there, and opening a stored row uses the same
+`session.transcript` read with `subagent_id` as a live one. Only an open tail view polls
+`subagent.tail`; steering uses the existing `subagent.steer` RPC.
 No model tool schema or prompt-caching behavior changes.
 
 ## App model
@@ -324,8 +329,11 @@ Primary event types the client handles today:
 | `voice.transcript`         | `{ text, no_speech_limit? }`                                                |
 | `subagent.spawn_requested` | `{ subagent_id?, task_index, goal?, depth?, parent_id? }`                   |
 | `subagent.start`           | `{ subagent_id?, task_index, goal?, depth?, parent_id? }`                   |
-| `subagent.thinking`        | `{ text }`                                                                  |
-| `subagent.tool`            | `{ tool_name?, tool_preview?, text? }`                                      |
+| `subagent.thinking`        | `{ text }` (activity preview, not reasoning)                                |
+| `subagent.reasoning`       | `{ text, subagent_id?, child_session_id? }` (parent panel follows the parent's reasoning display; child watch mirrors follow the child's) |
+| `subagent.text`            | `{ text, subagent_id?, child_session_id? }` (child reply delta for the parent child-chat view) |
+| `subagent.tool`            | `{ tool_name?, tool_call_id?, tool_args?, tool_preview?, text? }`           |
+| `subagent.tool.completed`  | `{ tool_name?, tool_call_id?, duration_seconds?, is_error? }` (result body comes from the child transcript) |
 | `subagent.progress`        | `{ text }`                                                                  |
 | `subagent.complete`        | `{ status, summary?, text?, duration_seconds? }`                            |
 | `error`                    | `{ message }`                                                               |

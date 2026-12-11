@@ -2,9 +2,11 @@ import { PassThrough } from 'node:stream'
 
 import { Box, renderSync } from '@hermes/ink'
 import React from 'react'
+import stripAnsi from 'strip-ansi'
 import { expect, it, vi } from 'vitest'
 
 import { $delegationState, resetDelegationState } from '../app/delegationStore.js'
+import { patchTurnState } from '../app/turnStore.js'
 import { AgentsOverlay } from '../components/agentsOverlay.js'
 import type { GatewayClient } from '../gatewayClient.js'
 import { DEFAULT_THEME } from '../theme.js'
@@ -45,5 +47,59 @@ it('does not undo an acknowledged pause when opening status resolves late', asyn
     view.unmount()
     view.cleanup()
     resetDelegationState()
+  }
+})
+
+it('renders live child reasoning in the ordinary /agents detail pane', async () => {
+  resetDelegationState()
+  patchTurnState({
+    subagents: [
+      {
+        depth: 0,
+        goal: 'Review the wire contract',
+        id: 'child-reasoning',
+        index: 0,
+        notes: [],
+        parentId: null,
+        reasoning: '  Check the event fields first.\nThen verify the child identity.',
+        reasoningTruncated: false,
+        status: 'running',
+        taskCount: 1,
+        thinking: [],
+        toolCount: 0,
+        tools: []
+      }
+    ]
+  })
+
+  const request = vi.fn(async () => ({}))
+  const stdout = Object.assign(new PassThrough(), { columns: 80, rows: 20, isTTY: false })
+  const stdin = Object.assign(new PassThrough(), { isTTY: true, setRawMode: () => {}, ref: () => {}, unref: () => {} })
+  let output = ''
+  stdout.on('data', chunk => {
+    output += stripAnsi(chunk.toString())
+  })
+
+  const view = renderSync(
+    <Box height={20}>
+      <AgentsOverlay gw={{ request } as unknown as GatewayClient} onClose={() => {}} t={DEFAULT_THEME} />
+    </Box>,
+    {
+      stdout: stdout as unknown as NodeJS.WriteStream,
+      stdin: stdin as unknown as NodeJS.ReadStream,
+      stderr: new PassThrough() as unknown as NodeJS.WriteStream,
+      patchConsole: false
+    }
+  )
+
+  try {
+    await vi.waitFor(() => expect(output).toContain('Review the wire contract'))
+    stdin.write('d')
+    await vi.waitFor(() => expect(output).toContain('Check the event fields first.'))
+    await vi.waitFor(() => expect(output).toContain('Then verify the child identity.'))
+  } finally {
+    view.unmount()
+    view.cleanup()
+    patchTurnState({ subagents: [] })
   }
 })

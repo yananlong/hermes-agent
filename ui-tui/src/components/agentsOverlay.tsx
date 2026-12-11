@@ -1,5 +1,9 @@
 import { Box, NoSelect, ScrollBox, type ScrollBoxHandle, Text, useInput, useStdout } from '@hermes/ink'
-import type { DelegationPauseResponse, DelegationStatusResponse, SubagentInterruptResponse } from '@hermes/shared/gateway-types'
+import type {
+  DelegationPauseResponse,
+  DelegationStatusResponse,
+  SubagentInterruptResponse
+} from '@hermes/shared/gateway-types'
 import { useStore } from '@nanostores/react'
 import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react'
 
@@ -40,6 +44,7 @@ import type { SubagentNode, SubagentProgress } from '../types.js'
 
 import { AgentLiveTail, AgentSteerForm, rosterViewport } from './agentControls.js'
 import { buildProcessBlock, ProcessRowLine, processSummary } from './agentsPanel.js'
+import { ChildChatView } from './childChat.js'
 import { listRowStyle } from './overlayPrimitives.js'
 import { OverlayScrollbar } from './overlayScrollbar.js'
 
@@ -467,6 +472,22 @@ function Detail({ id, node, t }: { id?: string; node: SubagentNode; t: Theme }) 
         </OverlaySection>
       ) : null}
 
+      {item.reasoning ? (
+        <OverlaySection
+          defaultOpen
+          id="reasoning"
+          t={t}
+          title={`${D.reasoningSuffix('')
+            .replace(/^\s*·\s*/, '')
+            .trim()}${item.reasoningTruncated ? ' …' : ''}`}
+        >
+          {item.reasoningTruncated ? <Text color={t.color.muted}>… earlier reasoning omitted</Text> : null}
+          <Text color={t.color.text} wrap="wrap">
+            {item.reasoning}
+          </Text>
+        </OverlaySection>
+      ) : null}
+
       {item.summary ? (
         <OverlaySection defaultOpen id="summary" t={t} title={T.section.summary}>
           <Text color={t.color.text} wrap="wrap">
@@ -659,12 +680,16 @@ export function AgentsOverlay({ gw, initialHistoryIndex = 0, onClose, t }: Agent
   const [now, setNow] = useState(() => Date.now())
   // cc-style view switching: list = full-width row picker, detail = full-width
   // scrollable pane.  Two panes side-by-side in Ink fought Yoga flex.
-  const [mode, setMode] = useState<'detail' | 'list' | 'steer' | 'tail'>('list')
-  const { sid } = useStore($uiState)
+  // chat = the selected child's own scrollable transcript (Enter), tail = the
+  // compact operational log (t), steer = the steer form (e).
+  const [mode, setMode] = useState<'chat' | 'detail' | 'list' | 'steer' | 'tail'>('list')
+  const { sid, showReasoning } = useStore($uiState)
   const processRows = useProcessRows(now)
 
   const detailScrollRef = useRef<null | ScrollBoxHandle>(null)
   const prevLiveCountRef = useRef(liveSubagents.length)
+  // Where 'e' (steer) was opened from; the steer form returns there on close.
+  const steerReturnRef = useRef<'chat' | 'detail'>('detail')
 
   // ── Derived state ──────────────────────────────────────────────────
 
@@ -827,6 +852,8 @@ export function AgentsOverlay({ gw, initialHistoryIndex = 0, onClose, t }: Agent
     }
 
     if (ch === 'e' && selected && sid && !replayMode) {
+      steerReturnRef.current = mode === 'chat' ? 'chat' : 'detail'
+
       return setMode('steer')
     }
 
@@ -867,7 +894,7 @@ export function AgentsOverlay({ gw, initialHistoryIndex = 0, onClose, t }: Agent
       return killSubtree(selected)
     }
 
-    if (mode === 'detail' || mode === 'tail') {
+    if (mode === 'chat' || mode === 'detail' || mode === 'tail') {
       if (key.leftArrow || ch === 'h') {
         return setMode('list')
       }
@@ -908,8 +935,15 @@ export function AgentsOverlay({ gw, initialHistoryIndex = 0, onClose, t }: Agent
     }
 
     // List mode.
-    if ((key.return || key.rightArrow || ch === 'l') && selected) {
-      return setMode(key.return && !replayMode ? 'tail' : 'detail')
+    // Enter opens the child's own chat for every row (live and replay): the
+    // owner-authorized transcript read serves both; the compact tail stays on
+    // 't' and the snapshot detail on 'd' / '→'.
+    if (key.return && selected) {
+      return setMode('chat')
+    }
+
+    if ((key.rightArrow || ch === 'l') && selected) {
+      return setMode('detail')
     }
 
     if (key.upArrow || ch === 'k' || key.wheelUp) {
@@ -992,7 +1026,14 @@ export function AgentsOverlay({ gw, initialHistoryIndex = 0, onClose, t }: Agent
       </Box>
 
       {mode === 'steer' && selected && sid ? (
-        <AgentSteerForm cols={cols} gw={gw} id={selected.item.id} onClose={() => setMode('detail')} sid={sid} t={t} />
+        <AgentSteerForm
+          cols={cols}
+          gw={gw}
+          id={selected.item.id}
+          onClose={() => setMode(steerReturnRef.current)}
+          sid={sid}
+          t={t}
+        />
       ) : rows.length === 0 ? (
         <Box flexDirection="column" flexGrow={1}>
           <Text color={t.color.muted}>{T.empty}</Text>
@@ -1026,11 +1067,21 @@ export function AgentsOverlay({ gw, initialHistoryIndex = 0, onClose, t }: Agent
             flexGrow={1}
             flexShrink={1}
             ref={detailScrollRef}
-            stickyScroll={mode === 'tail'}
+            stickyScroll={mode === 'chat' || mode === 'tail'}
           >
             <Box flexDirection="column" paddingBottom={4} paddingRight={1}>
               {selected && mode === 'tail' && sid && !replayMode ? (
                 <AgentLiveTail gw={gw} id={selected.item.id} key={selected.item.id} sid={sid} t={t} />
+              ) : selected && mode === 'chat' && sid ? (
+                <ChildChatView
+                  gw={gw}
+                  id={selected.item.id}
+                  item={selected.item}
+                  key={selected.item.id}
+                  showReasoning={showReasoning}
+                  sid={sid}
+                  t={t}
+                />
               ) : selected ? (
                 <Detail id={selected.item.id} node={selected} t={t} />
               ) : null}
@@ -1065,7 +1116,7 @@ export function AgentsOverlay({ gw, initialHistoryIndex = 0, onClose, t }: Agent
           </Text>
         ) : (
           <Text color={t.color.muted} wrap="truncate-end">
-            {T.hint.detail(controlsHint)}
+            {mode === 'chat' ? T.hint.chat : T.hint.detail(controlsHint)}
           </Text>
         )}
       </Box>

@@ -31,6 +31,13 @@ import { bootSeededPin, invalidateBootBackground, writeBootTheme } from '../lib/
 import { defaultThemeForCurrentBackground, fromSkin, skinIsLight, type Theme, themeToneHex } from '../theme.js'
 import type { Msg, SubagentProgress } from '../types.js'
 
+import {
+  applyChildLiveDelta,
+  applyChildToolCompleted,
+  applyChildToolStart,
+  childChatIsTerminal,
+  markChildChatSettled
+} from './childChatStore.js'
 import { applyConnectionRequest, applyConnectionUpdate } from './connectionOperationStore.js'
 import { applyDelegationStatus, getDelegationState } from './delegationStore.js'
 import { createBillingVerificationPresenter, createFreeTierChallengePresenter } from './gatewayBrowserLinks.js'
@@ -620,10 +627,18 @@ function applyDeferredPickOutcome(
     const info = getUiState().info
 
     if (info && typeof update.model === 'string' && update.model) {
-      patchUiState({ info: { ...info, model: update.model, ...(typeof update.provider === 'string' ? { provider: update.provider } : {}) } })
+      patchUiState({
+        info: {
+          ...info,
+          model: update.model,
+          ...(typeof update.provider === 'string' ? { provider: update.provider } : {})
+        }
+      })
     }
 
-    sys(t('slashCmd.session.model.deferredRefused', String(update.target_model ?? ''), String(update.reason ?? 'refused')))
+    sys(
+      t('slashCmd.session.model.deferredRefused', String(update.target_model ?? ''), String(update.reason ?? 'refused'))
+    )
 
     return
   }
@@ -633,17 +648,20 @@ function applyDeferredPickOutcome(
     // The confirmed resend is the same selection: its level commits with the model.
     const arg = `${pick.model ?? ''}${pick.provider ? ` --provider ${pick.provider}` : ''}${pick.reasoning ? ` --reasoning ${pick.reasoning}` : ''}`
 
-    openModelConfirmation(update.confirm_message as string | undefined, String(update.target_model ?? pick.model ?? ''), () =>
-      void mutateCanonicalSession(gw, sid, 'model', arg, undefined, update.confirm as string).then(
-        mutation => {
-          // Refused again (a queued turn or another pick moved the session first): say so once,
-          // never re-ask in a loop.
-          if (mutation?.result.status === 'confirmation_required') {
-            sys(t('slashCmd.session.model.confirmStale'))
-          }
-        },
-        (error: unknown) => sys(`error: ${error instanceof Error ? error.message : String(error)}`)
-      )
+    openModelConfirmation(
+      update.confirm_message as string | undefined,
+      String(update.target_model ?? pick.model ?? ''),
+      () =>
+        void mutateCanonicalSession(gw, sid, 'model', arg, undefined, update.confirm as string).then(
+          mutation => {
+            // Refused again (a queued turn or another pick moved the session first): say so once,
+            // never re-ask in a loop.
+            if (mutation?.result.status === 'confirmation_required') {
+              sys(t('slashCmd.session.model.confirmStale'))
+            }
+          },
+          (error: unknown) => sys(`error: ${error instanceof Error ? error.message : String(error)}`)
+        )
     )
   }
 }
@@ -1755,6 +1773,39 @@ export function createGatewayEventHandler(ctx: GatewayEventHandlerContext): (ev:
         return
       }
 
+      case 'subagent.reasoning': {
+        const payload = ev.payload
+        const delta = payload?.text
+
+        // The reasoning lane is a verbatim stream: whitespace-only chunks are
+        // meaningful and must not be compacted like the activity preview.
+        if (!payload || typeof delta !== 'string' || delta.length === 0) {
+          return
+        }
+
+        if (payload.subagent_id) {
+          // An open child chat renders the same verbatim delta in its live lane.
+          applyChildLiveDelta(payload.subagent_id, 'reasoning', delta)
+        }
+
+        turnController.upsertSubagent(
+          payload,
+          current => {
+            const combined = `${current.reasoning ?? ''}${delta}`
+            const limit = 8 * 1024
+            const truncated = Boolean(current.reasoningTruncated) || combined.length > limit
+
+            return {
+              reasoning: truncated ? combined.slice(-limit) : combined,
+              reasoningTruncated: truncated
+            }
+          },
+          { createIfMissing: false }
+        )
+
+        return
+      }
+
       case 'subagent.tool': {
         if (!ev.payload) {
           return
@@ -1765,6 +1816,11 @@ export function createGatewayEventHandler(ctx: GatewayEventHandlerContext): (ev:
           ev.payload.tool_preview ?? ev.payload.text ?? ''
         )
 
+        if (ev.payload.subagent_id) {
+          // An open child chat pairs this start with its completion by call id.
+          applyChildToolStart(ev.payload.subagent_id, ev.payload)
+        }
+
         turnController.upsertSubagent(
           ev.payload,
           c => ({
@@ -1773,6 +1829,34 @@ export function createGatewayEventHandler(ctx: GatewayEventHandlerContext): (ev:
           }),
           { createIfMissing: false }
         )
+
+        return
+      }
+
+      case 'subagent.text': {
+        const payload = ev.payload
+
+        // A child's ordinary reply delta (never gated by the reasoning display;
+        // distinct from the `subagent.thinking` activity preview). An open
+        // child chat renders it live; without one the transcript poll delivers
+        // the same text when the child's response flushes.
+        if (payload?.subagent_id && typeof payload.text === 'string' && payload.text.length > 0) {
+          applyChildLiveDelta(payload.subagent_id, 'text', payload.text)
+        }
+
+        return
+      }
+
+      case 'subagent.tool.completed': {
+        if (!ev.payload) {
+          return
+        }
+
+        // Only the open child chat consumes the settlement (duration/error by
+        // call id); the roster's tool lines stay as they are.
+        if (ev.payload.subagent_id) {
+          applyChildToolCompleted(ev.payload.subagent_id, ev.payload)
+        }
 
         return
       }
@@ -1805,6 +1889,10 @@ export function createGatewayEventHandler(ctx: GatewayEventHandlerContext): (ev:
 
         if (!done) {
           return
+        }
+
+        if (done.subagent_id && childChatIsTerminal(String(done.status ?? 'completed'))) {
+          markChildChatSettled(done.subagent_id)
         }
 
         turnController.upsertSubagent(

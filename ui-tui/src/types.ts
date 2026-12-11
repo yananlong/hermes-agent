@@ -45,6 +45,9 @@ export interface SubagentProgress {
   outputTail?: SubagentOutputEntry[]
   outputTokens?: number
   parentId: null | string
+  /** Verbatim child reasoning deltas, bounded to the most recent 8 Ki UTF-16 code units. */
+  reasoning?: string
+  reasoningTruncated?: boolean
   reasoningTokens?: number
   startedAt?: number
   status: SubagentStatus
@@ -60,6 +63,28 @@ export interface SubagentOutputEntry {
   isError: boolean
   preview: string
   tool: string
+}
+
+/** One chronological row of a delegated child's chat view (`/agents` → Enter).
+ * Built from the owner-authorized `session.transcript(subagent_id)` pages plus
+ * the parent stream's live `subagent.*` deltas; text and reasoning stay
+ * verbatim (whitespace and newlines included). */
+export interface ChildChatEntry {
+  createdAt?: number
+  id: string
+  /** Tool rows: settled with an error status (`subagent.tool.completed`). */
+  isError?: boolean
+  /** Assistant reasoning sidecar; rendered only under the reasoning display setting. */
+  reasoning?: string
+  role: 'assistant' | 'system' | 'tool' | 'user'
+  text?: string
+  /** Tool rows: full redacted arguments, the call id that pairs live frames, and
+   * the persisted result body (`include_tool_results` child read). */
+  toolArgs?: Record<string, unknown>
+  toolCallId?: string
+  toolName?: string
+  toolResult?: string
+  truncated?: boolean
 }
 
 export interface SubagentNode {
