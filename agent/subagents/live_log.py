@@ -34,6 +34,12 @@ _KICKOFF_MAX = 500
 # Stream deltas are buffered and flushed as one assistant line when another
 # event type arrives (or on completion); capped so a huge reply can't hold memory.
 _STREAM_BUFFER_FLUSH_CHARS = 4000
+# Provider reasoning is buffered by line, then grouped into compact ``think`` events.
+# Never split an unfinished line at the hard cap: arbitrary credentials can span that
+# boundary, so an overlong line is withheld in full while the writer keeps a bounded buffer.
+_REASONING_NEWLINE_FLUSH_CHARS = 240
+_REASONING_LINE_MAX_CHARS = 4000
+_REASONING_LONG_LINE = "[reasoning line withheld: exceeds safe log limit]\n"
 _TIME_FMT = "%Y-%m-%d %H:%M:%S"
 
 
@@ -100,6 +106,11 @@ class LiveTranscriptWriter:
         self._lock = threading.Lock()
         self._stream_buf: list[str] = []
         self._stream_len = 0
+        self._reasoning_buf: list[str] = []
+        self._reasoning_len = 0
+        self._reasoning_complete: list[str] = []
+        self._reasoning_complete_len = 0
+        self._reasoning_line_dropped = False
         self.path: Optional[Path] = None
         with _best_effort(f"init ({delegation_id} task {task_index})"):
             goal_line = _one_line(goal, _KICKOFF_MAX)
@@ -142,6 +153,7 @@ class LiveTranscriptWriter:
 
     def tool_start(self, name: str, args_preview: Any = None) -> None:
         self.flush_stream()
+        self.flush_reasoning()
         self.event("tool", f"-> {name or '?'}({_one_line(args_preview, _ARGS_MAX)})")
 
     def tool_result(self, name: str, result: Any = None,
@@ -156,6 +168,7 @@ class LiveTranscriptWriter:
     def marker(self, text: str) -> None:
         """Lifecycle marker: start / final / error / interrupt / budget."""
         self.flush_stream()
+        self.flush_reasoning()
         self.event("final", _one_line(text, _ASSISTANT_MAX))
 
     def add_stream_delta(self, delta: str) -> None:
@@ -171,6 +184,61 @@ class LiveTranscriptWriter:
         if self._stream_buf:
             text, self._stream_buf, self._stream_len = "".join(self._stream_buf), [], 0
             self.assistant_text(text)
+
+    def add_reasoning_delta(self, delta: str) -> None:
+        """Buffer streamed provider reasoning (``subagent.reasoning``), flushed as bounded
+        ``think`` lines — never one line per token. The .log stays a compact operational view
+        (one-line, truncated, redacted): it is not a verbatim reasoning record; the child's
+        SessionDB transcript is. A line longer than the safe buffer limit is replaced as a
+        whole, because flushing any fragment could split a credential across redaction calls."""
+        if not delta or not self._ok:
+            return
+        offset = 0
+        while offset < len(delta):
+            newline = delta.find("\n", offset)
+            end = len(delta) if newline < 0 else newline + 1
+            segment = delta[offset:end]
+            complete_line = newline >= 0
+            body_len = len(segment) - int(complete_line)
+
+            if self._reasoning_line_dropped:
+                if complete_line:
+                    self._reasoning_line_dropped = False
+            elif self._reasoning_len + body_len > _REASONING_LINE_MAX_CHARS:
+                self._reasoning_buf.clear()
+                self._reasoning_len = 0
+                self._reasoning_complete.append(_REASONING_LONG_LINE)
+                self._reasoning_complete_len += len(_REASONING_LONG_LINE)
+                # The placeholder is safe to write immediately; discard the rest of this
+                # line until its newline and never retain an unbounded raw buffer.
+                self._flush_reasoning_complete()
+                self._reasoning_line_dropped = not complete_line
+            else:
+                self._reasoning_buf.append(segment)
+                self._reasoning_len += len(segment)
+                if complete_line:
+                    self._reasoning_complete.extend(self._reasoning_buf)
+                    self._reasoning_complete_len += self._reasoning_len
+                    self._reasoning_buf.clear()
+                    self._reasoning_len = 0
+                    if self._reasoning_complete_len >= _REASONING_NEWLINE_FLUSH_CHARS:
+                        self._flush_reasoning_complete()
+            offset = end
+
+    def _flush_reasoning_complete(self) -> None:
+        if self._reasoning_complete:
+            text, self._reasoning_complete = "".join(self._reasoning_complete), []
+            self._reasoning_complete_len = 0
+            self.thinking(text)
+
+    def flush_reasoning(self) -> None:
+        if self._reasoning_buf and not self._reasoning_line_dropped:
+            self._reasoning_complete.extend(self._reasoning_buf)
+            self._reasoning_complete_len += self._reasoning_len
+            self._reasoning_buf.clear()
+            self._reasoning_len = 0
+        self._reasoning_line_dropped = False
+        self._flush_reasoning_complete()
 
     def _on_complete(self, tool_name, preview, args, kwargs):
         dur = kwargs.get("duration_seconds")
@@ -190,6 +258,8 @@ class LiveTranscriptWriter:
         "_thinking": lambda s, n, p, a, kw: s.thinking(str(n or p or "")),
         # cb("reasoning.available", "_thinking", <text>, None)
         "reasoning.available": lambda s, n, p, a, kw: s.thinking(str(p or "")),
+        # cb("subagent.reasoning", None, <delta>, None) — buffered think lines, never per-token writes.
+        "subagent.reasoning": lambda s, n, p, a, kw: s.add_reasoning_delta(str(p or "")),
         "subagent.text": lambda s, n, p, a, kw: s.add_stream_delta(str(p or "")),
         "subagent.start": lambda s, n, p, a, kw: s.event("start", _one_line(p, _KICKOFF_MAX)),
         "subagent.complete": _on_complete}
@@ -212,19 +282,29 @@ class LiveTranscriptWriter:
             f"error: {_one_line(entry['error'], _RESULT_MAX)}" if entry.get("error") else ""))
 
 
-def wrap_progress_callback(inner_cb, writer: LiveTranscriptWriter):
+def wrap_progress_callback(inner_cb, writer: LiveTranscriptWriter, *, subagent_id: Optional[str] = None):
     """Wrap a child's tool_progress_callback (may be None) so events also land in
     the log; writer failures never propagate. Preserves the ``_flush`` contract."""
 
     def _cb(event_type, tool_name=None, preview=None, args=None, **kwargs):
-        with _best_effort("observe"):
-            writer.observe(event_type, tool_name, preview, args, **kwargs)
+        # A child can relay a grandchild's text/reasoning through this callback. It
+        # belongs in the grandchild's own transcript, not the wrapper's child log.
+        nested_stream = (
+            event_type in {"subagent.text", "subagent.reasoning"}
+            and subagent_id is not None
+            and kwargs.get("subagent_id") is not None
+            and kwargs["subagent_id"] != subagent_id
+        )
+        if not nested_stream:
+            with _best_effort("observe"):
+                writer.observe(event_type, tool_name, preview, args, **kwargs)
         if inner_cb is not None:
             inner_cb(event_type, tool_name, preview, args, **kwargs)
 
     def _flush():
         with _best_effort("flush"):
             writer.flush_stream()
+            writer.flush_reasoning()
         if callable(getattr(inner_cb, "_flush", None)):
             inner_cb._flush()
 

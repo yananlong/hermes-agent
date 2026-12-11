@@ -102,21 +102,30 @@ class DelegateEvent(str, enum.Enum):
 
     TASK_PROGRESS = "delegate.task_progress"
     TASK_THINKING = "delegate.task_thinking"
+    TASK_REASONING = "delegate.task_reasoning"
     TASK_TOOL_STARTED = "delegate.tool_started"
     TASK_TOOL_COMPLETED = "delegate.tool_completed"
 
 # Legacy child-agent event strings → DelegateEvent.
 _LEGACY_EVENT_MAP: dict[str, DelegateEvent] = {
     "_thinking": DelegateEvent.TASK_THINKING,
-    "reasoning.available": DelegateEvent.TASK_THINKING,
+    # Both real-reasoning producers: the child intake lane and any reasoning.available
+    # emitter. The activity preview keeps its own lane (_thinking → subagent.thinking).
+    "subagent.reasoning": DelegateEvent.TASK_REASONING,
+    "reasoning.available": DelegateEvent.TASK_REASONING,
     "tool.started": DelegateEvent.TASK_TOOL_STARTED,
     "tool.completed": DelegateEvent.TASK_TOOL_COMPLETED,
+    # Already-relayed descendant tool events (a middle child passes them up through its own
+    # callback): the external strings normalize to the same lanes so the descendant's identity
+    # kwargs, call id and args survive every ancestor relay.
+    "subagent.tool": DelegateEvent.TASK_TOOL_STARTED,
+    "subagent.tool.completed": DelegateEvent.TASK_TOOL_COMPLETED,
     "subagent_progress": DelegateEvent.TASK_PROGRESS,
 }
 
 # Event → _ChildProgressRelay method name. Lifecycle strings are emitted by the orchestrator itself (not
 # DelegateEvent). Any other DelegateEvent (TASK_TOOL_STARTED) takes the tool-started
-# path; None means "recognised but ignored".
+# path.
 _LIFECYCLE_EVENTS = frozenset({"subagent.spawn_requested", "subagent.start", "subagent.complete", "subagent.text"})
 _EVENT_HANDLERS: dict[Any, Optional[str]] = {
     "subagent.spawn_requested": "_on_spawn_requested",
@@ -124,8 +133,9 @@ _EVENT_HANDLERS: dict[Any, Optional[str]] = {
     "subagent.complete": "_on_complete",
     "subagent.text": "_on_text",
     DelegateEvent.TASK_THINKING: "_on_thinking",
+    DelegateEvent.TASK_REASONING: "_on_reasoning",
     DelegateEvent.TASK_PROGRESS: "_on_progress",
-    DelegateEvent.TASK_TOOL_COMPLETED: None,
+    DelegateEvent.TASK_TOOL_COMPLETED: "_on_tool_completed",
 }
 
 def _normalize_event(event_type: Any) -> Any:
@@ -322,7 +332,12 @@ class _ChildProgressRelay:
     """Callable relaying one child's events to the parent display. CLI: prints tree-view lines above the parent's
     delegation spinner. Gateway: batches tool names (``_BATCH_SIZE``) and relays to the parent's progress callback,
     threading the identity kwargs (subagent_id, parent_id, depth, model, toolsets) into every event so the TUI can
-    rebuild the live spawn tree and route per-branch controls back by ``subagent_id``."""
+    rebuild the live spawn tree and route per-branch controls back by ``subagent_id``.
+
+    Tool calls relay as a start/completion pair keyed by ``tool_call_id``: ``subagent.tool`` carries the redacted
+    ``tool_args`` and ``subagent.tool.completed`` the duration and error flag — never the raw result body (the
+    child's transcript owns full outputs). A middle child forwards its descendants' already-relayed tool events
+    unchanged, so nested identity survives every ancestor relay."""
 
     _BATCH_SIZE = 5
 
@@ -368,6 +383,14 @@ class _ChildProgressRelay:
             with _quiet("Parent callback failed: %s"):
                 self.parent_cb(event_type, tool_name, preview, args, **{**self._identity_kwargs(), **kwargs})
 
+    def _is_nested(self, kwargs: dict[str, Any]) -> bool:
+        """True when the event's kwargs already carry a descendant's identity: a middle child's
+        callback relays its grandchild's events upward, and those must keep the grandchild's
+        ``subagent_id`` instead of being re-stamped with this child's. The direct executor
+        callback never stamps one, so a bare event stays this child's own."""
+        sid = kwargs.get("subagent_id")
+        return sid is not None and sid != self.subagent_id
+
     def _tree_line(self, text: str) -> None:
         """Print one tree-view line above the CLI spinner (no-op without a spinner)."""
         if self.spinner:
@@ -410,8 +433,19 @@ class _ChildProgressRelay:
 
     def _on_text(self, tool_name, preview, args, kwargs):
         # Streamed child reply text, relayed verbatim for gateway watch windows;
-        # inert on CLI/TUI (their progress handlers ignore non-tool events).
-        self._relay("subagent.text", preview=preview)
+        # inert on CLI/TUI (their progress handlers ignore non-tool events). A nested
+        # subagent already stamped its own identity; keep it while this event bubbles up.
+        self._relay("subagent.text", preview=preview, **kwargs)
+
+    def _on_reasoning(self, tool_name, preview, args, kwargs):
+        # Provider reasoning delta, relayed VERBATIM (no trimming, no whitespace collapse) with the
+        # child's identity kwargs so surfaces can route it per child. No CLI tree line: a per-delta
+        # 💭 would flood the parent console; the child-watch mirror and the live transcript own display.
+        text = preview if preview is not None else (tool_name or "")
+        if text:
+            # A nested child's identity must survive every ancestor relay, otherwise the
+            # gateway routes its stream to the middle child's watch session.
+            self._relay("subagent.reasoning", preview=text, **kwargs)
 
     # ── DelegateEvent handlers ──
     def _on_thinking(self, tool_name, preview, args, kwargs):
@@ -430,6 +464,12 @@ class _ChildProgressRelay:
                 self.parent_cb("subagent_progress", f"{self._prefix()}{summary_text}")
 
     def _on_tool_started(self, tool_name, preview, args, kwargs):
+        if self._is_nested(kwargs):
+            # A descendant's tool event already carries its own identity, call id and args:
+            # forward it unchanged and keep it out of this child's counters, registry row,
+            # tree lines and tool-name batch.
+            self._relay("subagent.tool", tool_name, preview, args, **kwargs)
+            return
         self.tool_count += 1
         if self.subagent_id is not None:
             with _active_subagents_lock:
@@ -443,10 +483,31 @@ class _ChildProgressRelay:
             short = _short(preview, 35) if preview else ""
             self._tree_line(f'{line}  "{short}"' if short else line)
         if self.parent_cb:
-            self._relay("subagent.tool", tool_name, preview, args)
+            # tool_call_id pairs start/completion frames per call; tool_args are the
+            # display-redacted arguments the executor already prepared.
+            self._relay("subagent.tool", tool_name, preview, args,
+                        tool_call_id=kwargs.get("tool_call_id"), tool_args=args)
             self.batch.append(tool_name or "")
             if len(self.batch) >= self._BATCH_SIZE:
                 self._flush()
+
+    def _on_tool_completed(self, tool_name, preview, args, kwargs):
+        # Completion reaches surfaces with its call id, duration and error flag but NEVER the
+        # raw result body: full outputs are read from the child's own transcript through the
+        # owner-authorized session.transcript(subagent_id, include_tool_results=true) pager,
+        # so an unbounded payload can't ride the progress lane. The executor's ``duration``
+        # rides the wire as ``duration_seconds`` (the subagent.complete convention).
+        if self._is_nested(kwargs):
+            self._relay("subagent.tool.completed", tool_name, preview, **kwargs)
+            return
+        fields: dict[str, Any] = {}
+        if kwargs.get("tool_call_id") is not None:
+            fields["tool_call_id"] = kwargs["tool_call_id"]
+        if kwargs.get("duration") is not None:
+            fields["duration_seconds"] = kwargs["duration"]
+        if kwargs.get("is_error") is not None:
+            fields["is_error"] = kwargs["is_error"]
+        self._relay("subagent.tool.completed", tool_name, **fields)
 
     def __call__(self, event_type, tool_name: str | None = None, preview: str | None = None, args=None, **kwargs):
         key = _normalize_event(event_type)

@@ -434,6 +434,15 @@ def _run_single_child(
         release_unstarted(child)
         raise
     run = _ChildRun(child, parent_agent, task_index, goal, _subagent_id, child_progress_cb, heartbeat=heartbeat)
+    if child_progress_cb is not None:
+        # Provider reasoning deltas (native reasoning_content chunks, inline think text) ride the SAME
+        # run-time callback chain as the reply stream — the live-log tee and the relay's identity
+        # kwargs included. Wired here, not at build time: ``_build_children`` wraps
+        # ``child.tool_progress_callback`` with the live-transcript observer AFTER the agent exists,
+        # and the wiring must observe those wrapped events (the build-time thinking_callback does
+        # not, which is fine for one-line wait notices). Without a relay there is no consumer: the
+        # child keeps reasoning_callback unset (zero behavior change).
+        child.reasoning_callback = run.relay_reasoning
     # Set when a timed-out Future still owns the child: closing it from this
     # thread before the worker settles races the conversation's finally path.
     _child_close_deferred = False
