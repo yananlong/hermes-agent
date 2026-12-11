@@ -856,6 +856,14 @@ class AuthorityConnection:
             # A micro-compaction merge stays in ``messages`` (an undo target); its originals are what shows.
             display['display_messages'] = display_projection(
                 [row for row in history if not model_only(row)], self.authority.profile_id)
+        # Accepted-but-undelivered corrections of the running turn (the durable journal): a
+        # reconnecting client rebuilds the bubbles the live viewers already saw. Only the
+        # corrections fields are projected — durable history owns the turn's rows.
+        from gateway import session_corrections
+        inflight = None if linked_codex else await session_corrections.inflight(
+            self.authority, ref, live, snapshot.handle)
+        if inflight is not None:
+            display['inflight'] = inflight
         return {'session_id': ref.session_id, 'stored_session_id': ref.session_id,
                 **await _resume_transcript(self.authority, ref, snapshot, history, omit,
                                            linked_codex=linked_codex, linked_target=target,

@@ -9075,6 +9075,18 @@
             ],
             "default": null,
             "title": "Delivered"
+          },
+          "correction_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Correction Id"
           }
         },
         "required": [

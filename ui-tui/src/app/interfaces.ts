@@ -636,6 +636,8 @@ export interface SlashHandlerContext {
   }
   slashFlightRef: MutableRefObject<number>
   transcript: {
+    /** Append one row to the settled transcript (the same appendMessage submissions use). */
+    appendMessage: (msg: Msg) => void
     page: (text: string, title?: string) => void
     panel: (title: string, sections: PanelSection[]) => void
     send: (text: string, showUserMessage?: boolean, displayText?: string, expandOverride?: (value: string) => string,

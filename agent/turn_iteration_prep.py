@@ -478,7 +478,10 @@ def apply_retry_restarts(
             )
             # The correction that tripped the cap was never applied; hand it back as the
             # next user turn (result["pending_steer"]) instead of losing it to clear_interrupt().
-            _unapplied = agent._drain_pending_redirect()
+            # The drain does NOT mark its journaled tickets consumed: the text is re-buffered
+            # for a seam that may never deliver it, so the authority's settlement must still
+            # see the correction as undelivered and requeue the words itself.
+            _unapplied = agent._drain_pending_redirect(mark_consumed=False)
             if _unapplied:
                 agent.steer(_unapplied)
             return _verdict("break")
