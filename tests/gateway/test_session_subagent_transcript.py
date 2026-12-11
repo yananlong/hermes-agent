@@ -70,6 +70,55 @@ def test_finished_children_are_read_from_the_store(receipt):
     assert _texts(nested) == [('user', 'nested goal'), ('assistant', 'nested final')]
 
 
+def test_stored_roster_names_finished_children_beside_the_live_one(receipt):
+    """``subagent.list`` also enumerates the conversation's stored children (its ``stored`` rows),
+    so a viewer that knows no ids — a parent reopened after a restart — can still open any child
+    it has already run."""
+    stored = {row['subagent_id']: row for row in receipt['list']['stored']}
+    # The live child is never repeated; every other stored child is named at its current segment.
+    assert set(stored) == {'sa-1-done', 'sa-0-nested', 'sa-2-empty', 'sa-3-tools', 'sa-1-orch', 'sa-0-deep'}
+    done = stored['sa-1-done']
+    assert done['child_session_id'] == 'done-child-2' and done['status'] == 'completed', done
+    assert done['goal'] == 'done ledger goal' and done['delegation_id'] == 'del-done', done
+    assert done['model'] == 'ledger-model' and done['ended_at'] is not None, done
+    assert done['parent_id'] is None and done['depth'] == 0, done
+    nested = stored['sa-0-nested']
+    assert nested['parent_id'] == 'sa-1-done' and nested['depth'] == 1, nested
+    assert nested['status'] == 'running' and nested['child_session_id'] == 'nested-child', nested
+    assert stored['sa-0-deep']['parent_id'] == 'sa-1-orch' and stored['sa-0-deep']['depth'] == 1
+    tools = stored['sa-3-tools']
+    assert tools['status'] == 'completed' and tools['ended_at'] is not None and tools['goal'] is None
+    # Rows carry identity and outcome, never transcript content.
+    assert all(set(row) == {'subagent_id', 'child_session_id', 'parent_id', 'depth', 'goal',
+                            'delegation_id', 'model', 'started_at', 'ended_at', 'status'}
+               for row in stored.values())
+
+
+def test_stored_roster_survives_the_empty_registry_of_a_restarted_parent(receipt):
+    stored = {row['subagent_id']: row for row in receipt['stored_roster']}
+    assert set(stored) == {'sa-0-live', 'sa-1-done', 'sa-0-nested', 'sa-2-empty', 'sa-3-tools',
+                           'sa-1-orch', 'sa-0-deep'}
+    assert stored['sa-0-live']['child_session_id'] == 'live-child'
+    assert stored['sa-1-done']['child_session_id'] == 'done-child-2'
+    # A queued child's reserved row carries no markers, and another conversation's children —
+    # foreign, or under a branch of this conversation — never enter the roster.
+    assert not {'sa-3-queued', 'sa-0-foreign', 'sa-0-branch'} & set(stored)
+
+
+def test_child_chat_opt_in_preserves_tool_results_with_args(receipt):
+    compact, full = receipt['tools_default'], receipt['tools_full']
+    [compact_tool] = [row for row in compact['rows'] if row['role'] == 'tool']
+    [full_tool] = [row for row in full['rows'] if row['role'] == 'tool']
+    assert compact_tool['args'] == {'command': 'printf exact output'}
+    assert 'content' not in compact_tool
+    assert full_tool['args'] == {'command': 'printf exact output'}
+    assert full_tool['content'] == 'actual tool result output'
+    assert [row['role'] for row in full['rows'] if row['row_kind'] == 'message'] == [
+        'user', 'tool', 'assistant',
+    ]
+    assert receipt['parent_tool_details_refused']['message'] == 'invalid_params'
+
+
 def test_children_of_other_conversations_are_never_served(receipt):
     for name in ('sa-0-foreign', 'sa-0-branch', 'sa-9-unknown'):
         reply = receipt[name]

@@ -403,9 +403,19 @@ def test_progress_publishes_subagent_lifecycle_events_for_local_viewers():
     relay('subagent.spawn_requested', preview='inspect viewer payloads')
     relay('subagent.start')
     relay('tool.started', 'read_file', 'README.md', {'path': 'README.md'})
-    relay('reasoning.available', preview='hidden chain of thought')
+    # The activity-preview lane: children emit the legacy ``_thinking`` event (intake's
+    # reply-first-line); its relayed text follows the viewer's show_reasoning.
+    relay('_thinking', 'hidden activity preview')
+    # Real reasoning follows the parent's display gate independently of the child mirror.
+    relay('subagent.reasoning', preview='hidden reasoning delta ', child_session_id='child-sess-1')
     live.show_reasoning = True
-    relay('reasoning.available', preview='visible chain of thought')
+    relay('_thinking', 'visible activity preview')
+    # Real reasoning is a different lane. The parent's display gate applies to each delta, and
+    # the identity and text survive into its subagent panel unchanged.
+    relay('reasoning.available', preview='whole-block reasoning')
+    relay('subagent.reasoning', preview='streamed reasoning delta ')
+    relay('subagent.reasoning', preview='grandchild delta ✓\n', child_session_id='grandchild-sess',
+          subagent_id='sa-1-grand', parent_id='sa-0-abc12345', depth=2)
     relay('subagent.text', preview='streamed child token')
     relay._flush()
     relay('subagent.complete', status='completed', summary='all clear', duration_seconds=1.5)
@@ -413,20 +423,35 @@ def test_progress_publishes_subagent_lifecycle_events_for_local_viewers():
     kinds = [kind for kind, _ in published]
     assert kinds == [
         'subagent.spawn_requested', 'subagent.start', 'subagent.tool',
-        'subagent.thinking', 'subagent.thinking', 'subagent.progress', 'subagent.complete',
+        'subagent.thinking', 'subagent.thinking', 'subagent.reasoning', 'subagent.reasoning',
+        'subagent.reasoning', 'subagent.text', 'subagent.progress', 'subagent.complete',
     ]
     for kind, payload in published:
         EVENTS[kind].payload.model_validate(payload)
-        assert payload['subagent_id'] == 'sa-0-abc12345'
         assert payload['goal'] == 'inspect viewer payloads'
         assert payload['task_index'] == 0 and payload['task_count'] == 2
-        assert payload['child_session_id'] == 'child-sess-1'
         assert payload['delegation_id'] == 'deleg_12345678'
+        if payload['subagent_id'] == 'sa-0-abc12345':
+            assert payload['child_session_id'] == 'child-sess-1'
+        else:
+            assert payload['subagent_id'] == 'sa-1-grand'
+            assert payload['child_session_id'] == 'grandchild-sess'
     tool_payload = published[2][1]
     assert tool_payload['tool_name'] == 'read_file' and tool_payload['tool_preview'] == 'README.md'
+    assert tool_payload['tool_args'] == {'path': 'README.md'}
     assert 'text' not in published[3][1]
-    assert published[4][1]['text'] == 'visible chain of thought'
-    assert published[6][1]['status'] == 'completed' and published[6][1]['summary'] == 'all clear'
+    assert published[4][1]['text'] == 'visible activity preview'
+    reasoning = [payload for kind, payload in published if kind == 'subagent.reasoning']
+    assert [payload['text'] for payload in reasoning] == [
+        'whole-block reasoning', 'streamed reasoning delta ', 'grandchild delta ✓\n',
+    ]
+    assert [payload['subagent_id'] for payload in reasoning] == [
+        'sa-0-abc12345', 'sa-0-abc12345', 'sa-1-grand',
+    ]
+    assert [payload['child_session_id'] for payload in reasoning] == [
+        'child-sess-1', 'child-sess-1', 'grandchild-sess',
+    ]
+    assert published[-1][1]['status'] == 'completed' and published[-1][1]['summary'] == 'all clear'
 
     # Registered background child descending from the turn's agent publishes without borrowing the next turn's execution identity; unregistered or foreign-parent children (even with matching owner_agent_session_id) are rejected.
     class _RecordingEvents(SessionEvents):

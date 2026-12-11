@@ -562,7 +562,10 @@ def _build_children(
             # _flush contract and swallows writer failures).
             _writer = live_writers[i] if i < len(live_writers) else None
             if _writer is not None:
-                child.tool_progress_callback = wrap_progress_callback(getattr(child, "tool_progress_callback", None), _writer)
+                child.tool_progress_callback = wrap_progress_callback(
+                    getattr(child, "tool_progress_callback", None), _writer,
+                    subagent_id=getattr(child, "_subagent_id", None),
+                )
                 child._live_transcript_path = str(_writer.path)
             if route.report() is not None:
                 child._delegate_route = route.report()

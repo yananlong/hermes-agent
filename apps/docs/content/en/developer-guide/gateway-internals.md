@@ -58,7 +58,11 @@ session IDs; tails are bounded to 16 KiB. Missing or retired children return
 `available: false`. These are reads, not child steering or stop controls.
 
 `subagent.list` rows also carry `child_session_id`: the child's own stored session
-(`null` until it has one). A child's stored transcript, live or finished, is
+(`null` until it has one). Its `stored` rows are the same conversation's finished delegate
+children, enumerated from the profile's store (newest first, bounded, one row per child at its
+current stored segment — `gateway/subagent_stored_roster.py`), so a parent reopened after a
+restart or a renderer reload still names the children it has already run; a child in the live
+roster is never repeated there. A child's stored transcript, live or finished, is
 `session.transcript` with `subagent_id` (see [Gateway local sessions](./gateway-local-sessions.md)).
 
 Managed-worker policies return `unsupported_projection` for process/subagent reads:

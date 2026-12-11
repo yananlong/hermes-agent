@@ -42,6 +42,7 @@ def seed(store, target):
     child('live-child', target, 'sa-0-live')
     child('done-child', target, 'sa-1-done')
     child('empty-child', target, 'sa-2-empty')
+    child('tools-child', target, 'sa-3-tools')
     # The finished child compressed once: the continuation inherits its model_config.
     _append(store, 'done-child', 'user', 'done goal')
     store.sessions.end('done-child', 'compression')
@@ -70,6 +71,28 @@ def seed(store, target):
                        ('foreign-done', ['FOREIGN_PRIVATE']),
                        ('foreign-child', ['FOREIGN_PRIVATE']), ('branch-child', ['BRANCH_PRIVATE'])]:
         rows[sid] = [_append(store, sid, 'user' if i == 0 else 'assistant', text) for i, text in enumerate(texts)]
+    from tests.fixtures.storage_seed import seed_messages
+    rows['tools-child'] = seed_messages(store, 'tools-child',
+        {'role': 'user', 'content': 'tool task'},
+        {'role': 'assistant', 'content': '', 'tool_calls': [{
+            'id': 'call-tools-1', 'type': 'function', 'function': {
+                'name': 'terminal', 'arguments': json.dumps({'command': 'printf exact output'}),
+            },
+        }]},
+        {'role': 'tool', 'tool_call_id': 'call-tools-1', 'tool_name': 'terminal',
+         'content': 'actual tool result output'},
+        {'role': 'assistant', 'content': 'tool task complete'},
+    )
+    # The stored roster's outcome view: two finished children ended like a closed child agent does,
+    # and one of them carries the delegation ledger's record (goal, model, outcome).
+    store.sessions.end('done-child-2', 'agent_close')
+    store.sessions.end('tools-child', 'agent_close')
+    from persistence.authority.subagents import SubagentState, SubagentWrite
+    store.coordination.put_subagent(subagent_id='sa-1-done', write=SubagentWrite(
+        state=SubagentState.COMPLETED, pinned=False, stop_cause=None, owner_pid=os.getpid(),
+        owner_started_at=None, expires_at=None,
+        document={'goal': 'done ledger goal', 'model': 'ledger-model', 'outcome': 'completed',
+                  'delegation_id': 'del-done', 'session_id': 'done-child'}), expected=None)
     return rows
 
 
@@ -138,6 +161,10 @@ async def probe():
             _register_child(queued, parent, 'queued goal', owner_session_id=None,
                             owner_transport=None, owner_session_record=None)
             try:
+                receipt['tools_default'] = await transcript(ws, sid, 'sa-3-tools')
+                receipt['tools_full'] = await transcript(ws, sid, 'sa-3-tools', include_tool_results=True)
+                receipt['parent_tool_details_refused'] = await transcript(
+                    ws, sid, None, include_tool_results=True)
                 receipt['queued_child'] = await transcript(ws, sid, 'sa-3-queued')
             finally:
                 _unregister_subagent('sa-3-queued', agent=queued)
@@ -205,6 +232,9 @@ async def probe():
             receipt['empty_compacted'] = await transcript(ws, sid, 'sa-2-empty', cursor=receipt['empty']['next_cursor'])
             # Ended: gone from the registry, still readable from the store.
             receipt['live_ended'] = await transcript(ws, sid, 'sa-0-live')
+            # The registry is empty now (a restarted parent's view): the stored roster still names
+            # every child this conversation ran, each at its current stored segment.
+            receipt['stored_roster'] = (await rpc(ws, 'subagent.list', session_id=sid))['result']['stored']
             for name in ('sa-1-done', 'sa-0-nested', 'sa-0-foreign', 'sa-0-branch', 'sa-9-unknown'):
                 receipt[name] = await transcript(ws, sid, name)
             # A reaction on a row of the segment before the rotation: shown archived, owned by the ancestor.

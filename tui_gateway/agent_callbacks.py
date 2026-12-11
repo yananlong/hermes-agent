@@ -25,8 +25,13 @@ _child_mirrors_lock = threading.Lock()
 _active_child_runs: dict[tuple[str | None, str], float] = {}
 # Anything quiet this long lost its completion event — don't pin "running".
 _CHILD_RUN_STALE_S = 3600.0
-_CHILD_DELTA_EVENTS = {"subagent.thinking": "reasoning.delta", "subagent.text": "message.delta",
-                       "subagent.start": "message.delta"}
+# Relayed child events → the native stream event a child-watch window renders. ``subagent.reasoning``
+# is the child's REAL provider reasoning (mirrored as reasoning.delta, gated on the child session's
+# show_reasoning below); ``subagent.thinking`` is only an activity preview (the reply's first line or a
+# wait notice) and lands on the status line, never the reasoning pane; ``subagent.start`` carries the
+# goal as a one-time header; ``subagent.text`` streams the reply.
+_CHILD_DELTA_EVENTS = {"subagent.thinking": "thinking.delta", "subagent.text": "message.delta",
+                       "subagent.start": "message.delta", "subagent.reasoning": "reasoning.delta"}
 
 
 def _child_run_active(child_key: str, profile_home) -> bool:
@@ -56,11 +61,12 @@ def _mirror_subagent_to_child(event_type: str, payload: dict, profile_home) -> N
     csid = live[0]
     text = str(payload.get("text") or "")
     with _child_mirrors_lock:
-        st = _child_mirrors.setdefault(key, {"seq": 0, "open_tool": None, "started": False})
+        st = _child_mirrors.setdefault(key, {"seq": 0, "open_tools": {}, "started": False})
         if not st["started"]:
             st["started"] = True
             _emit("message.start", csid)
-        # thinking/text/start (the child's goal, as a one-time header) are plain deltas.
+        # thinking/text/start (plain deltas: activity status, reply stream, the goal header) and
+        # reasoning (the child's provider reasoning — only when that window shows reasoning).
         if event_type in _CHILD_DELTA_EVENTS:
             if text:
                 mapped = _CHILD_DELTA_EVENTS[event_type]
@@ -68,25 +74,42 @@ def _mirror_subagent_to_child(event_type: str, payload: dict, profile_home) -> N
                     return
                 _emit(mapped, csid, {"text": f"{text}\n" if event_type == "subagent.start" else text})
             return
-        if event_type not in ("subagent.tool", "subagent.complete"):
+        if event_type not in ("subagent.tool", "subagent.tool.completed", "subagent.complete"):
             return
-        if st["open_tool"]:
-            open_tool = st["open_tool"]
-            st["open_tool"] = None
-            if _tool_progress_enabled(csid) or _tool_lifecycle_required_for_ui(str(open_tool.get("name") or "")):
-                _emit("tool.complete", csid, open_tool)
+        if event_type == "subagent.tool.completed":
+            tool_id = str(payload.get("tool_call_id") or "")
+            tool = st["open_tools"].pop(tool_id, None) if tool_id else None
+            if tool is not None:
+                if payload.get("duration_seconds") is not None:
+                    tool["duration_s"] = payload["duration_seconds"]
+                if _tool_progress_enabled(csid) or _tool_lifecycle_required_for_ui(str(tool.get("name") or "")):
+                    _emit("tool.complete", csid, tool)
+            return
         if event_type == "subagent.tool":
             st["seq"] += 1
             tool_name = str(payload.get("tool_name") or "tool")
-            tool = {"name": tool_name,
-                    "tool_id": f"submirror:{child_key}:{st['seq']}", "args": {}}
+            tool_id = str(payload.get("tool_call_id") or f"submirror:{child_key}:{st['seq']}")
+            if not payload.get("tool_call_id"):
+                # Older relays have no stable id or completion frame. Keep their historical
+                # one-open-tool projection; current relays may run calls concurrently and
+                # close them by their exact id below.
+                for stale_id, stale in list(st["open_tools"].items()):
+                    if stale_id.startswith(f"submirror:{child_key}:"):
+                        st["open_tools"].pop(stale_id, None)
+                        if _tool_progress_enabled(csid) or _tool_lifecycle_required_for_ui(str(stale.get("name") or "")):
+                            _emit("tool.complete", csid, stale)
+            tool = {"name": tool_name, "tool_id": tool_id,
+                    "args": payload.get("tool_args") if isinstance(payload.get("tool_args"), dict) else {}}
             if preview := str(payload.get("tool_preview") or payload.get("text") or ""):
                 tool["preview"] = preview
             if not _tool_progress_enabled(csid) and not _tool_lifecycle_required_for_ui(tool_name):
                 return
-            st["open_tool"] = tool
-            _emit("tool.start", csid, tool)
+            st.setdefault("open_tools", {})[tool_id] = tool
+            _emit("tool.start", csid, dict(tool))
         else:
+            for tool in st.get("open_tools", {}).values():
+                if _tool_progress_enabled(csid) or _tool_lifecycle_required_for_ui(str(tool.get("name") or "")):
+                    _emit("tool.complete", csid, tool)
             summary = str(payload.get("summary") or payload.get("text") or "")
             # A completed child may summarize an HTTP response. Preserve its success
             # verdict so Desktop does not mistake "HTTP 200 OK" for a provider failure.
