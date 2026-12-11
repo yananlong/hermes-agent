@@ -361,8 +361,11 @@ def _wait_for(proc: subprocess.Popen, timeout: float, cancel_event: Any):
 def _terminate(proc: subprocess.Popen) -> tuple[str, str]:
     """SIGTERM the child's process group, escalate to SIGKILL, and reap it."""
     if proc.poll() is not None:
-        stdout, stderr = proc.communicate()
-        return stdout or "", stderr or ""
+        try:
+            stdout, stderr = proc.communicate(timeout=_TERM_GRACE_SECONDS)
+            return stdout or "", stderr or ""
+        except subprocess.TimeoutExpired:  # a grandchild still holds the pipe
+            return "", ""
     _signal_group(proc, getattr(signal, "SIGTERM", signal.SIGINT))
     try:
         return proc.communicate(timeout=_TERM_GRACE_SECONDS)
@@ -395,7 +398,7 @@ def _hide_flags() -> dict[str, Any]:
     try:
         from hermes_cli._subprocess_compat import windows_hide_flags
         return {"creationflags": windows_hide_flags()}
-    except Exception:  # pragma: no cover - optional nicety
+    except ImportError:  # pragma: no cover - optional nicety
         return {}
 
 

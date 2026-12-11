@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from hermes_cli.active_sessions import _FileLock
+from persistence.conversation.sessions import is_linked_foreign_config
 from tools.context import run_async
 
 log = logging.getLogger(__name__)
@@ -35,7 +36,6 @@ def _bot_chat_tip(home: Path) -> str | None:
 
     if not store_exists(profile_scope(home=home)):
         return None
-    from persistence.conversation.sessions import is_linked_foreign_config
     with open_persistence_reader(home) as store:
         row = store.sessions.get_by_title('Bot Chat')
         return store.lineage.tip(row.session_id) if row and not is_linked_foreign_config(row.model_config) else None

@@ -210,7 +210,7 @@ class CodexDaemonPeerClient:
             if ws is not None or task is not None:
                 self._loop.call(self._teardown(ws, task), timeout=timeout)
         except Exception:  # pragma: no cover - teardown best-effort
-            pass
+            logger.debug("codex daemon peer close failed", exc_info=True)
         self._loop.stop()
 
     async def _teardown(self, ws, task) -> None:
@@ -220,7 +220,7 @@ class CodexDaemonPeerClient:
             try:
                 await ws.close()
             except Exception:  # pragma: no cover - teardown best-effort
-                pass
+                logger.debug("codex daemon peer socket close failed", exc_info=True)
 
     def __enter__(self) -> CodexDaemonPeerClient:
         return self
@@ -350,7 +350,7 @@ async def _read_peer_frames(peer: CodexDaemonPeerClient) -> None:
         raise
     except Exception as exc:
         peer._note_diagnostic(f"<peer connection lost> {exc}")
-        logger.info("codex daemon peer connection ended: %s", exc)
+        logger.info("codex daemon peer connection ended: %s", exc, exc_info=True)
     finally:
         # close() tears its own connection down; only an unexpected drop marks the
         # transport dead so the session loop retires on the next poll.
@@ -381,18 +381,18 @@ def connect_daemon_peer(codex_home: Path | str, *,
     try:
         peer = CodexDaemonPeerClient(socket_path=socket_path)
     except Exception as exc:  # a stale socket file is the common "daemon gone" shape
-        logger.debug("codex daemon control socket refused a peer (%s); spawning instead", exc)
+        logger.debug("codex daemon control socket refused a peer (%s); spawning instead", exc, exc_info=True)
         return None
     try:
         peer.initialize(client_name="hermes", client_title="Hermes Agent", client_version=client_version)
         logger.info("joined the codex app-server daemon: socket=%s", socket_path)
         return peer
     except Exception as exc:
-        logger.debug("codex daemon peer probe failed (%s); spawning instead", exc)
+        logger.debug("codex daemon peer probe failed (%s); spawning instead", exc, exc_info=True)
         try:
             peer.close()
         except Exception:  # pragma: no cover - diagnostic best-effort
-            pass
+            logger.debug("codex daemon peer close after failed probe failed", exc_info=True)
         return None
 
 
@@ -414,6 +414,7 @@ def resolve_probe_codex_home(codex_home: Optional[str] = None) -> Optional[Path]
 
         configured = get_secret("CODEX_HOME")
     except Exception:  # unscoped multiplex context: the spawn site raises the real error
+        logger.debug("CODEX_HOME secret scope unavailable; falling back to the environment", exc_info=True)
         configured = None
     if isinstance(configured, str) and configured.strip():
         return Path(configured.strip()).expanduser()
@@ -427,7 +428,7 @@ def resolve_probe_codex_home(codex_home: Optional[str] = None) -> Optional[Path]
         if _is_routed_home(get_hermes_home()):
             return None
     except Exception:  # pragma: no cover - launch-scope resolution must not block probing
-        pass
+        logger.debug("routed-home check failed; treating the Codex home as shared", exc_info=True)
     return Path.home() / ".codex"
 
 

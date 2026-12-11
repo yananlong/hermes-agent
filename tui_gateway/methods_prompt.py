@@ -918,6 +918,18 @@ def _linked_foreign_submit_refusal(rid, session: dict):
                 data={"linked_agent": agent, "reason": "linked_session_read_only"})
 
 
+def _admitted_submit_session(rid, params: dict):
+    """The session prompt.submit may start, or the refusal to return instead.
+
+    The linked-pointer verdict is checked before the busy queue, db row and agent build, so
+    a refusal leaves the session untouched.
+    """
+    session, err = _sess_nowait(params, rid)  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
+    if err:
+        return session, err
+    return session, _linked_foreign_submit_refusal(rid, session)
+
+
 # Per-turn client surfaces that carry a model-bound note (session_notifications._hud_surface_note);
 # the canonical admission path shares the same set (gateway.session_surface).
 from gateway.session_surface import SURFACES as _CLIENT_SURFACES
@@ -944,13 +956,9 @@ def _(rid, params: dict) -> dict:
         # Client-side barge-in: latch so this turn's model message carries the note.
         from speech.synthesis.streaming import mark_speech_interrupted
         mark_speech_interrupted()
-    session, err = _sess_nowait(params, rid)
+    session, err = _admitted_submit_session(rid, params)
     if err:
         return err
-    if (linked_refusal := _linked_foreign_submit_refusal(rid, session)) is not None:
-        # An agent this build cannot append to is refused before the busy queue, db row and agent
-        # build, so nothing starts on (or beside) the native thread.
-        return linked_refusal
     from bots.relay import DeliveryAuthor
 
     # Only the relay handler can build a DeliveryAuthor. A dict here is a client claiming a sender.

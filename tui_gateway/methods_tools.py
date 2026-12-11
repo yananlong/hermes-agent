@@ -986,6 +986,15 @@ _SLASH_BUILTINS = {
     "compress": _cmd_compress, "compact": _cmd_compress,
     "memory": _cmd_memory, "skills": _cmd_skills}
 
+def _early_slash_response(rid, session, base: str):
+    """slash.exec responses that run no command: a renamed command, or a setting on a linked Codex row."""
+    if retired := _tools_mod("hermes_cli.commands").retired_command_notice(base):  # ty: ignore[unresolved-reference]
+        return _ok(rid, {"output": retired})  # renamed: runs nothing, no slash worker  # ty: ignore[unresolved-reference]
+    if base in {"model", "reasoning", "fast", "personality", "codex-runtime"} and _session_is_codex_linked(session):  # ty: ignore[unresolved-reference]
+        return _err(rid, 4002, "Manage this linked thread's settings in Codex before reopening it in Hermes")  # ty: ignore[unresolved-reference]
+    return None
+
+
 @method("command.dispatch")
 def _(rid, params: dict) -> dict:
     name, arg = _resolve_name(params.get("name", "").lstrip("/")), params.get("arg", "")
@@ -1046,10 +1055,8 @@ def _(rid, params: dict) -> dict:
     base = (parts[0] if parts else "").lower()
     arg = parts[1] if len(parts) > 1 else ""
     sid = params.get("session_id", "")
-    if retired := _tools_mod("hermes_cli.commands").retired_command_notice(base):
-        return _ok(rid, {"output": retired})  # renamed: runs nothing, no slash worker
-    if base in {"model", "reasoning", "fast", "personality", "codex-runtime"} and _session_is_codex_linked(session):
-        return _err(rid, 4002, "Manage this linked thread's settings in Codex before reopening it in Hermes")
+    if (early := _early_slash_response(rid, session, base)) is not None:
+        return early
     live_output = _live_slash_command_output(sid, session, base, arg)
     if live_output is not None:
         return _ok(rid, {"output": live_output or "(no output)"})

@@ -25,6 +25,7 @@ existing foreign RPCs return, and reasons are path-free sentences.
 from __future__ import annotations
 
 import importlib.util
+import logging
 import os
 import re
 import shutil
@@ -33,6 +34,8 @@ import subprocess
 from pathlib import Path
 
 from hermes_cli.linked_send_admission import AGENT_LABELS, agent_label, linked_send_refusal
+
+logger = logging.getLogger(__name__)
 
 AGENTS = ("codex", "claude", "mistral")
 
@@ -197,6 +200,7 @@ def _transport_binary(agent: str, config) -> Path | None:
         module = importlib.import_module(module_name)
         resolved = getattr(module, getter_name)(config if isinstance(config, dict) else {})
     except Exception:  # a transport mid-change, a typed "missing binary", or no install at all
+        logger.debug("transport resolver %s failed for %s", getter_name, agent, exc_info=True)
         return None
     candidate = Path(str(resolved)).expanduser()
     return candidate if candidate.is_absolute() and candidate.is_file() else None
@@ -252,6 +256,7 @@ def append_supported(agent: str) -> bool:
 
             return "resume_thread_id" in inspect.signature(CodexAppServerSession.__init__).parameters
         except Exception:  # pragma: no cover - an unimportable transport cannot append either
+            logger.debug("codex app-server session import failed", exc_info=True)
             return False
     spec = _APPEND_RUNNERS.get(agent)
     if spec is None:
@@ -260,6 +265,7 @@ def append_supported(agent: str) -> bool:
     try:
         return callable(getattr(importlib.import_module(module_name), runner_name, None))
     except Exception:  # pragma: no cover - an unimportable adapter cannot append either
+        logger.debug("linked adapter %s could not be imported for %s", module_name, agent, exc_info=True)
         return False
 
 
@@ -314,6 +320,7 @@ def host_capabilities(*, profile_home=None, config=None, probe_version: bool = F
         try:
             config = load_config()
         except Exception:  # pragma: no cover - a broken config still reports stores/CLIs
+            logger.debug("profile config load failed; reporting host capabilities without it", exc_info=True)
             config = {}
     return {"host": host,
             "agents": [agent_capability(agent, profile_home=profile_home, config=config,
