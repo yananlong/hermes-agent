@@ -380,7 +380,7 @@ def _terminate(proc: subprocess.Popen) -> tuple[str, str]:
 def _signal_group(proc: subprocess.Popen, sig: int) -> None:
     with suppress(ProcessLookupError, PermissionError, OSError, AttributeError):
         if os.name == "posix":
-            os.killpg(os.getpgid(proc.pid), sig)
+            os.killpg(os.getpgid(proc.pid), sig)  # windows-footgun: ok — inside os.name == "posix"
         elif sig == getattr(signal, "SIGKILL", None):  # pragma: no cover - windows
             proc.kill()
         else:  # pragma: no cover - windows
@@ -390,7 +390,7 @@ def _signal_group(proc: subprocess.Popen, sig: int) -> None:
 def _spawn_isolation_kwargs() -> dict[str, Any]:
     """Own process group on POSIX (so a kill takes the tree) / hidden console on Windows."""
     if os.name == "posix":
-        return {"start_new_session": True}
+        return {"start_new_session": True}  # detached-spawn: ok — the spawn site kills the group with the child
     return {"creationflags": _hide_flags().get("creationflags", 0)}  # pragma: no cover - windows
 
 
