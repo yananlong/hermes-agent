@@ -81,6 +81,7 @@ import {
   shouldFollowPtyOutput,
 } from "@/lib/pty-scroll";
 import { installTerminalTouchScroll } from "@/lib/terminal-touch-scroll";
+import { installTerminalWheelScroll } from "@/lib/terminal-transcript-scroll";
 import { uploadChatImage } from "@/lib/chatImagePaste";
 import { attachChatImageDropListeners } from "@/lib/chat-image-drop";
 import { maybeReloadForLoopbackWsAuthFailure } from "@/lib/dashboard-auth-reload";
@@ -790,21 +791,10 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
     fitRef.current = fit;
     term.loadAddon(fit);
 
-    // Dashboard chat should scroll the browser-side transcript, not send
-    // mouse-wheel protocol bytes through the PTY.
-    term.attachCustomWheelEventHandler((ev) => {
-      const delta = ev.deltaY;
-      if (!delta) {
-        return false;
-      }
-
-      const step = Math.max(1, Math.round(Math.abs(delta) / 50));
-      term.scrollLines(delta > 0 ? step : -step);
-
-      ev.preventDefault();
-      ev.stopPropagation();
-      return false;
-    });
+    // The dashboard hosts the real Ink TUI in this PTY. Route wheel/touch
+    // scrolling through its transcript viewport so linked-history paging can
+    // run at Ink's viewport edge instead of moving xterm's output buffer.
+    installTerminalWheelScroll(term);
     const cleanupTouchScroll = installTerminalTouchScroll(host, term);
 
     const unicode11 = new Unicode11Addon();
