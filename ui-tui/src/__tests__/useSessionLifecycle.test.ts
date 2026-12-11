@@ -10,6 +10,7 @@ import { patchUiState, resetUiState } from '../app/uiStore.js'
 import {
   hydrateLiveSessionInflight,
   liveSessionInflightMessages,
+  persistedCorrectionPrefix,
   signalFreshSessionBoundary,
   writeActiveSessionFile
 } from '../app/useSessionLifecycle.js'
@@ -92,5 +93,140 @@ describe('live session activation in-flight state', () => {
 
     expect(turnController.bufRef).toBe('')
     expect(getTurnState().streaming).toBe('')
+  })
+
+  it('rebuilds accepted corrections at their arrival boundaries: sealed output above, tail streaming below', () => {
+    const inflight = {
+      assistant: 'First half of the reply. Second half after the correction.',
+      corrections: ['change the approach'],
+      correction_offsets: ['First half of the reply.'.length],
+      streaming: true,
+      user: 'write a long answer'
+    }
+
+    expect(liveSessionInflightMessages(inflight)).toEqual([
+      { role: 'user', text: 'write a long answer' },
+      { role: 'assistant', text: 'First half of the reply.' },
+      { role: 'user', text: 'change the approach' }
+    ])
+
+    hydrateLiveSessionInflight(inflight)
+
+    expect(turnController.bufRef).toBe(' Second half after the correction.')
+  })
+
+  it('keeps multiple corrections in arrival order, clamping out-of-range offsets to the snapshot end', () => {
+    const inflight = {
+      assistant: 'one two',
+      corrections: ['first steer', 'second steer'],
+      correction_offsets: [3, 99],
+      streaming: true,
+      user: 'go'
+    }
+
+    expect(liveSessionInflightMessages(inflight)).toEqual([
+      { role: 'user', text: 'go' },
+      { role: 'assistant', text: 'one' },
+      { role: 'user', text: 'first steer' },
+      { role: 'assistant', text: ' two' },
+      { role: 'user', text: 'second steer' }
+    ])
+
+    hydrateLiveSessionInflight(inflight)
+
+    expect(turnController.bufRef).toBe('')
+  })
+
+  it('still shows corrections without trustworthy offsets, after the prompt, hydrating the full reply', () => {
+    const inflight = {
+      assistant: 'the streamed reply so far',
+      corrections: ['a correction from an older gateway'],
+      streaming: true,
+      user: 'the prompt'
+    }
+
+    expect(liveSessionInflightMessages(inflight)).toEqual([
+      { role: 'user', text: 'the prompt' },
+      { role: 'user', text: 'a correction from an older gateway' }
+    ])
+
+    hydrateLiveSessionInflight(inflight)
+
+    expect(turnController.bufRef).toBe('the streamed reply so far')
+  })
+
+  it('does not repaint a correction the loop already flushed, and keeps the rest in arrival order', () => {
+    // The reconnect landed after the turn loop applied and persisted the FIRST correction:
+    // history owns it, the journal still carries both until the claim settles.
+    const durable = [
+      { role: 'user' as const, text: 'write a long answer' },
+      { role: 'assistant' as const, text: 'First half of the reply.' },
+      { role: 'user' as const, text: 'first steer' }
+    ]
+    const inflight = {
+      assistant: '',
+      corrections: ['first steer', 'second steer'],
+      correction_offsets: [0, 0],
+      streaming: true,
+      user: ''
+    }
+
+    expect(persistedCorrectionPrefix(['first steer', 'second steer'], durable)).toBe(1)
+    expect(liveSessionInflightMessages(inflight, durable)).toEqual([{ role: 'user', text: 'second steer' }])
+
+    hydrateLiveSessionInflight(inflight, durable)
+
+    expect(turnController.bufRef).toBe('')
+  })
+
+  it('projects no correction rows when every journal entry already has its durable row', () => {
+    const durable = [
+      { role: 'user' as const, text: 'write a long answer' },
+      { role: 'assistant' as const, text: 'First half.' },
+      { role: 'user' as const, text: 'first steer' },
+      { role: 'assistant' as const, text: 'Second half.' },
+      { role: 'user' as const, text: 'second steer' }
+    ]
+
+    expect(liveSessionInflightMessages({
+      assistant: '',
+      corrections: ['first steer', 'second steer'],
+      correction_offsets: [0, 0],
+      streaming: true,
+      user: ''
+    }, durable)).toEqual([])
+  })
+
+  it('reconnect then reload neither loses nor duplicates a correction across the flush boundary', () => {
+    const inflight = {
+      assistant: '',
+      corrections: ['first steer', 'second steer'],
+      correction_offsets: [0, 0],
+      streaming: true,
+      user: ''
+    }
+    // Reconnect #1: nothing flushed yet — the journal is the only source of the words.
+    const beforeFlush = [{ role: 'user' as const, text: 'write a long answer' }]
+    expect(liveSessionInflightMessages(inflight, beforeFlush)).toEqual([
+      { role: 'user', text: 'first steer' },
+      { role: 'user', text: 'second steer' }
+    ])
+
+    // Reload #2: the loop flushed the first correction (its assistant segment too).
+    const afterFlush = [
+      { role: 'user' as const, text: 'write a long answer' },
+      { role: 'assistant' as const, text: 'First half of the reply.' },
+      { role: 'user' as const, text: 'first steer' }
+    ]
+    const reload = [
+      ...afterFlush,
+      ...liveSessionInflightMessages(inflight, afterFlush).map(msg => ({ role: msg.role, text: msg.text }))
+    ]
+
+    expect(reload.filter(msg => msg.role === 'user').map(msg => msg.text)).toEqual([
+      'write a long answer',
+      'first steer',
+      'second steer'
+    ])
   })
 })

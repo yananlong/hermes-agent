@@ -1,0 +1,260 @@
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { PassThrough } from 'node:stream'
+
+import { renderSync, Text } from '@hermes/ink'
+import { canonicalEvent } from '@hermes/shared/gateway-canonical'
+import { useStore } from '@nanostores/react'
+import React from 'react'
+import { expect, it, vi } from 'vitest'
+
+import { createGatewayEventHandler } from '../app/createGatewayEventHandler.js'
+import { turnController } from '../app/turnController.js'
+import { getTurnState } from '../app/turnStore.js'
+import { $uiState, patchUiState, resetUiState } from '../app/uiStore.js'
+import { useSubmission } from '../app/useSubmission.js'
+import { useQueue } from '../hooks/useQueue.js'
+
+// The arrival-order contract for an accepted mid-turn correction (#73793's TUI mirror):
+// the words land AFTER the assistant/tool output the user already watched stream, the
+// turn keeps running below them, and completion's archive never inverts that order.
+// One shared transcript collector observes both the submission pipeline and the
+// gateway event handler, exactly as useMainApp threads one appendMessage into both.
+
+type Painted = Array<{ role: string; text: string; tools?: string[] }>
+
+function mount(
+  busyInputMode: 'interrupt' | 'steer',
+  controlReply: () => Promise<unknown> = () => Promise.resolve({ status: 'redirected', execution_generation: 1 })
+) {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), 'ink-correction-seal-')))
+  vi.stubEnv('HERMES_HOME', home)
+  resetUiState()
+
+  const info = { model: 'test', skills: {}, tools: {}, profile_name: 'default',
+    stored_session_id: 'stored-owner', execution_epoch: '1', execution_generation: 1, running: true }
+
+  patchUiState({ sid: 'owner', info, busy: true, status: 'running…', busyInputMode })
+  const calls: Array<{ method: string; params: any }> = []
+
+  const request = vi.fn((method: string, params: any) => {
+    calls.push({ method, params })
+
+    if (method === 'input.detect_drop') { return Promise.resolve({ matched: false }) }
+
+    if (method === 'session.redirect' || method === 'session.steer') { return controlReply() }
+
+    if (method === 'prompt.submit') {
+      return Promise.resolve({ admission_id: `adm-${params.submission_id}`, input_id: params.submission_id,
+        target_session_id: 'stored-owner', target_profile_home: home, status: 'queued' })
+    }
+
+    throw new Error(`unexpected RPC: ${method}`)
+  })
+
+  const gw = { request, isCanonical: true } as any
+  let queue!: ReturnType<typeof useQueue>
+  let submission!: ReturnType<typeof useSubmission>
+  const painted: Painted = []
+
+  const appendMessage = (msg: any) => { painted.push({ role: msg.role, text: msg.text, ...(msg.tools && { tools: msg.tools }) }) }
+  const noop = () => {}
+
+  const onEvent = createGatewayEventHandler({
+    composer: { dequeue: () => undefined, queueEditRef: { current: null }, sendQueued: noop, setInput: noop },
+    gateway: { gw, rpc: async () => null },
+    session: { STARTUP_RESUME_ID: '', colsRef: { current: 80 }, newSession: noop, resetSession: noop, resumeById: noop, setCatalog: noop },
+    submission: { submitRef: { current: noop } }, system: { bellOnComplete: false, sys: noop },
+    transcript: { appendMessage, panel: noop, setHistoryItems: noop },
+    voice: { setProcessing: noop, setRecording: noop, setVoiceEnabled: noop }
+  } as any)
+
+  const event = (type: string, payload: Record<string, unknown>) =>
+    onEvent(canonicalEvent({ type, session_id: 'owner',
+      // Lifecycle events (message.start/complete) carry the execution stamp the
+      // owner-epoch fence requires; anything else ignores the extra fields.
+      payload: { execution_epoch: '1', execution_generation: 1, ...payload } } as any) as any)
+
+  const start = () => event('message.start', {})
+  const delta = (text: string) => event('message.delta', { text })
+  const toolStart = (id: string, name: string, context: string) => event('tool.start', { tool_id: id, name, context })
+  const toolComplete = (id: string, name: string) => event('tool.complete', { tool_id: id, name, summary: '' })
+  const complete = (text: string) => event('message.complete', { text })
+
+  function Harness() {
+    const ui = useStore($uiState)
+    queue = useQueue(gw)
+    submission = useSubmission({
+      appendMessage,
+      composerActions: { ...queue, prependQueue: queue.prependQ, takeQueue: queue.takeQ, removeQueue: queue.removeQ,
+        pushHistory: noop, clearIn: noop } as any,
+      composerRefs: { queueRef: queue.queueRef, queueEditRef: queue.queueEditRef, tokensRef: { current: [] } } as any,
+      composerState: { input: '', inputBuf: [], completions: [] } as any,
+      gw, setLastUserMsg: noop, slashRef: { current: () => true },
+      submitRef: { current: noop }, sys: noop
+    })
+
+    return <Text>{ui.status} {queue.queuedDisplay.join('|')}</Text>
+  }
+
+  const instance = renderSync(<Harness />, {
+    stdin: new PassThrough() as any,
+    stdout: Object.assign(new PassThrough(), { columns: 80, rows: 20, isTTY: false }) as any,
+    stderr: new PassThrough() as any, patchConsole: false
+  })
+
+  // Rows the transcript settled, in append order — the assertion surface.
+  const lines = () => painted.map(msg => `${msg.role}:${msg.text}`).filter(line => line !== 'system:')
+  const userRows = (text: string) => painted.filter(msg => msg.role === 'user' && msg.text === text)
+
+  return {
+    calls, lines, userRows,
+    start, delta, toolStart, toolComplete, complete,
+    event,
+    get queue() { return queue }, get submission() { return submission },
+    cleanup() { instance.unmount(); turnController.fullReset(); resetUiState(); vi.unstubAllEnvs(); rmSync(home, { recursive: true, force: true }) }
+  }
+}
+
+const streamedLiveTurn = (h: ReturnType<typeof mount>) => {
+  h.start()
+  h.delta('Running the slow probe first.')
+  h.toolStart('t-1', 'Terminal', 'sleep 20')
+  // recordToolStart flushed the narration into a sealed segment; the tool runs on.
+  expect(getTurnState().streamSegments.map(msg => `${msg.role}:${msg.text}`)).toEqual(['assistant:Running the slow probe first.'])
+}
+
+it('places an accepted redirect after the streamed narration and tool trail it follows, and keeps the turn running below it', async () => {
+  const h = mount('interrupt')
+
+  try {
+    streamedLiveTurn(h)
+    h.submission.dispatchSubmission('redirect correction')
+    await expect.poll(() => h.lines()).toEqual([
+      'assistant:Running the slow probe first.',
+      'user:redirect correction'
+    ])
+    // The live region no longer duplicates the sealed narration; the interrupted
+    // tool keeps its live row (the seal never ends the turn).
+    expect(getTurnState().streamSegments).toEqual([])
+    expect(getTurnState().tools.map(tool => tool.id)).toEqual(['t-1'])
+    expect($uiState.get()).toMatchObject({ busy: true })
+
+    // The redirected model streams BELOW the correction, and completion archives the
+    // post-correction output after it — the order never inverts at the turn boundary.
+    h.delta('Done with the fast')
+    h.toolComplete('t-1', 'Terminal')
+    h.complete('Done with the fast path.')
+    expect(h.lines()).toEqual([
+      'assistant:Running the slow probe first.',
+      'user:redirect correction',
+      'assistant:Done with the fast path.'
+    ])
+    // Single paint: exactly one correction row survived the whole turn.
+    expect(h.userRows('redirect correction')).toHaveLength(1)
+  } finally { h.cleanup() }
+})
+
+it('places an accepted steer (queued ack) the same way a redirect lands', async () => {
+  const h = mount('steer', () => Promise.resolve({ status: 'queued', execution_generation: 1 }))
+
+  try {
+    streamedLiveTurn(h)
+    h.submission.dispatchSubmission('steer while tools run')
+    await expect.poll(() => h.lines()).toEqual([
+      'assistant:Running the slow probe first.',
+      'user:steer while tools run'
+    ])
+    expect(getTurnState().streamSegments).toEqual([])
+    expect($uiState.get()).toMatchObject({ busy: true })
+  } finally { h.cleanup() }
+})
+
+it('lands the correction after the turn archive when the ack follows completion', async () => {
+  let ack!: (value: unknown) => void
+  const h = mount('interrupt', () => new Promise(resolve => { ack = resolve }))
+
+  try {
+    streamedLiveTurn(h)
+    h.submission.dispatchSubmission('late correction')
+    // The turn completes while the control RPC is still in flight.
+    h.delta('All done with the slow probe.')
+    h.toolComplete('t-1', 'Terminal')
+    h.complete('All done with the slow probe.')
+    expect(h.lines()).toEqual([
+      'assistant:Running the slow probe first.',
+      'assistant:All done with the slow probe.'
+    ])
+
+    ack({ status: 'redirected', execution_generation: 1 })
+    await expect.poll(() => h.lines()).toEqual([
+      'assistant:Running the slow probe first.',
+      'assistant:All done with the slow probe.',
+      'user:late correction'
+    ])
+    expect(h.userRows('late correction')).toHaveLength(1)
+  } finally { h.cleanup() }
+})
+
+it('paints nothing and leaves the live turn untouched when the ack arrives unfocused', async () => {
+  let ack!: (value: unknown) => void
+  const h = mount('interrupt', () => new Promise(resolve => { ack = resolve }))
+
+  try {
+    streamedLiveTurn(h)
+    h.submission.dispatchSubmission('unfocused correction')
+    patchUiState({ sid: 'other-session' })
+    ack({ status: 'redirected', execution_generation: 1 })
+    await new Promise(resolve => setImmediate(resolve))
+
+    // Another view owns the screen: no seal, no painted words, the live region intact.
+    expect(h.lines()).toEqual([])
+    expect(getTurnState().streamSegments.map(msg => `${msg.role}:${msg.text}`)).toEqual(['assistant:Running the slow probe first.'])
+  } finally { h.cleanup() }
+})
+
+it('does not repaint the accepted correction from the pending-submissions fanout', async () => {
+  const h = mount('interrupt')
+
+  try {
+    streamedLiveTurn(h)
+    h.submission.dispatchSubmission('redirect correction')
+    await expect.poll(() => h.lines()).toEqual([
+      'assistant:Running the slow probe first.',
+      'user:redirect correction'
+    ])
+
+    // A busy-time admission the authority started paints once from the fanout; the
+    // correction has no admission row, so the fanout can never repaint it. The
+    // started transition must be observed by this client (queued → started).
+    const follower = (status: string) => h.event('session.info', { stored_session_id: 'stored-owner', running: true,
+      execution_generation: 1, revision: 4, execution_epoch: '1',
+      pending: [{ admission_id: 'adm-f', input_id: 'in-f', text: 'queued follower', status, sequence: 1,
+        outcome: null, authority_epoch: 1, execution_generation: null,
+        ref: { profile_id: '/tmp/profile', session_id: 'stored-owner' } }] })
+    follower('queued')
+    follower('started')
+    await expect.poll(() => h.lines()).toEqual([
+      'assistant:Running the slow probe first.',
+      'user:redirect correction',
+      'user:queued follower'
+    ])
+    expect(h.userRows('redirect correction')).toHaveLength(1)
+  } finally { h.cleanup() }
+})
+
+it('does not seal or paint when the correction is refused', async () => {
+  const h = mount('interrupt', () => Promise.resolve({ status: 'rejected', execution_generation: 1 }))
+
+  try {
+    streamedLiveTurn(h)
+    h.submission.dispatchSubmission('refused correction')
+    await expect.poll(() => h.calls.filter(c => c.method === 'session.redirect').length).toBe(1)
+    await new Promise(resolve => setImmediate(resolve))
+
+    // A refused correction adds no row and does not archive the live turn early.
+    expect(h.lines()).toEqual([])
+    expect(getTurnState().streamSegments.map(msg => `${msg.role}:${msg.text}`)).toEqual(['assistant:Running the slow probe first.'])
+  } finally { h.cleanup() }
+})

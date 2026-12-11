@@ -85,11 +85,15 @@ const attachedTranscript = (
   r: Pick<SessionResumeResult, 'inflight' | 'messages'>,
   opened: null | { error: string; window: LinkedHistoryWindow },
   isLinked: boolean
-) => [
-  ...(isLinked ? toLinkedHistoryMessages(opened?.window.rows ?? []) : toTranscriptMessages(r.messages)),
-  ...(opened?.error ? [{ role: 'system' as const, text: opened.error }] : []),
-  ...liveSessionInflightMessages(r.inflight)
-]
+) => {
+  const durable = isLinked ? toLinkedHistoryMessages(opened?.window.rows ?? []) : toTranscriptMessages(r.messages)
+
+  return [
+    ...durable,
+    ...(opened?.error ? [{ role: 'system' as const, text: opened.error }] : []),
+    ...liveSessionInflightMessages(r.inflight, durable)
+  ]
+}
 
 /** True when a linked attach awaited long enough for another attach to supersede it. */
 const staleLinkedAttach = (isLinked: boolean, flight: number, current: number) =>
@@ -134,29 +138,126 @@ export const writeActiveSessionFile = (sessionId: null | string, file = process.
   }
 }
 
-export const liveSessionInflightMessages = (inflight?: null | InflightTurn): Msg[] => {
+/** An accepted mid-turn correction's arrival boundary on a legacy live turn: the rows a
+ *  resume rebuilds (each correction's sealed pre-boundary assistant text, then the
+ *  correction itself, in arrival order) and the post-boundary tail the streaming buffer
+ *  continues from. `correction_offsets` (assistant chars already streamed when each
+ *  correction landed) carry the boundary; when the pairing is not trustworthy (an older
+ *  gateway) the corrections still render as user rows following the prompt — the exact
+ *  boundary is unknowable, but the words stay visible instead of vanishing. */
+export interface InflightCorrectionPlan {
+  rows: Array<{ role: 'assistant' | 'user'; text: string }>
+  tail: string
+}
+
+/** How many LEADING journal corrections already have their durable user row in *messages*.
+ *  Corrections persist in arrival order, so only a prefix of the journal can be on disk; the
+ *  turn's trailing user rows (walk back over the user/assistant rows a live turn appends,
+ *  stop at any other kind) must equal that prefix exactly — text and order — before a
+ *  correction is treated as already painted. A reload that lands after the loop flushed one
+ *  correction therefore shows it once (from history), never twice. */
+export const persistedCorrectionPrefix = (corrections: string[], messages: Msg[] = []): number => {
+  if (!corrections.length || !messages.length) {
+    return 0
+  }
+
+  const run: string[] = []
+
+  for (let index = messages.length - 1; index >= 0 && run.length < corrections.length; index -= 1) {
+    const message = messages[index]!
+
+    if (message.role === 'user') {
+      run.unshift(String(message.text ?? '').trim())
+
+      continue
+    }
+
+    if (message.role === 'assistant') {
+      continue
+    }
+
+    break
+  }
+
+  for (let length = Math.min(corrections.length, run.length); length > 0; length -= 1) {
+    const tail = run.slice(run.length - length)
+
+    if (corrections.slice(0, length).every((text, index) => tail[index] === text)) {
+      return length
+    }
+  }
+
+  return 0
+}
+
+export const planInflightCorrections = (inflight?: null | InflightTurn, messages: Msg[] = []): InflightCorrectionPlan => {
+  const assistant = String(inflight?.assistant ?? '')
+  const all = (inflight?.corrections ?? []).map(text => String(text ?? '').trim()).filter(Boolean)
+  const persisted = persistedCorrectionPrefix(all, messages)
+  const corrections = all.slice(persisted)
+  const rawOffsets = inflight?.correction_offsets
+  const paired =
+    rawOffsets?.length === all.length &&
+    rawOffsets.every(offset => typeof offset === 'number' && offset >= 0)
+
+  if (!corrections.length) {
+    // Everything the journal carries is already on disk: history alone rebuilds the turn.
+    return { rows: [], tail: assistant }
+  }
+
+  if (!paired) {
+    return { rows: corrections.map(text => ({ role: 'user' as const, text })), tail: assistant }
+  }
+
+  // The persisted prefix's own boundary is where this projection starts: the assistant text
+  // before it is durable history too, so it must not be painted again from the tail.
+  const shift = persisted > 0 ? rawOffsets![persisted - 1]! : 0
+  const offsets = rawOffsets!.slice(persisted).map(offset => offset - shift)
+  const remaining = assistant.slice(shift)
+  const rows: InflightCorrectionPlan['rows'] = []
+  let cursor = 0
+
+  for (const [index, text] of corrections.entries()) {
+    // Clamp like the desktop projection: offsets never move backwards past content
+    // already sealed, nor beyond the snapshot's own text.
+    const boundary = Math.min(Math.max(offsets[index]!, cursor), remaining.length)
+    const segment = remaining.slice(cursor, boundary)
+
+    if (segment.trim()) {
+      rows.push({ role: 'assistant', text: segment })
+    }
+
+    rows.push({ role: 'user', text })
+    cursor = boundary
+  }
+
+  return { rows, tail: remaining.slice(cursor) }
+}
+
+export const liveSessionInflightMessages = (inflight?: null | InflightTurn, messages: Msg[] = []): Msg[] => {
   const user = String(inflight?.user ?? '').trim()
 
-  return user
-    ? toTranscriptMessages([
-        {
+  return toTranscriptMessages([
+    ...(user
+      ? [{
           role: 'user',
           text: user,
           ...(inflight?.display_kind ? { display_kind: inflight.display_kind } : {}),
           ...(inflight?.display_metadata ? { display_metadata: inflight.display_metadata } : {})
-        }
-      ])
-    : []
+        }]
+      : []),
+    ...planInflightCorrections(inflight, messages).rows
+  ])
 }
 
-export const hydrateLiveSessionInflight = (inflight?: null | InflightTurn) => {
-  const assistant = String(inflight?.assistant ?? '')
+export const hydrateLiveSessionInflight = (inflight?: null | InflightTurn, messages: Msg[] = []) => {
+  const tail = planInflightCorrections(inflight, messages).tail
 
-  if (!assistant && !inflight?.streaming) {
+  if (!tail && !inflight?.streaming) {
     return
   }
 
-  turnController.hydrateStreamingText(assistant)
+  turnController.hydrateStreamingText(tail)
 }
 
 export const signalFreshSessionBoundary = (
@@ -801,7 +902,7 @@ export function useSessionLifecycle(opts: UseSessionLifecycleOptions) {
           // resetSession dropped the previous session's controls; the snapshot's
           // still-pending approval/clarify prompts are the only way they come back.
           gw.hydrateSharedPrompts?.(r)
-          hydrateLiveSessionInflight(r.inflight)
+          hydrateLiveSessionInflight(r.inflight, toTranscriptMessages(r.messages))
           gw.settleAttach?.(hold, r)
 
           if (r.pending_connection) {
@@ -946,7 +1047,7 @@ export function useSessionLifecycle(opts: UseSessionLifecycleOptions) {
                 usage: usageFrom(info)
               })
               gw.hydrateSharedPrompts?.(r)
-              hydrateLiveSessionInflight(r.inflight)
+              hydrateLiveSessionInflight(r.inflight, toTranscriptMessages(r.messages))
               gw.settleAttach?.(hold, r)
 
               if (r.pending_connection) {

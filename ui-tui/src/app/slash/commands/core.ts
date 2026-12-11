@@ -26,6 +26,7 @@ import {
 import type { Msg, PanelSection } from '../../../types.js'
 import type { StatusBarMode } from '../../interfaces.js'
 import { patchOverlayState } from '../../overlayStore.js'
+import { turnController } from '../../turnController.js'
 import { getUiState, patchUiState, sessionCwd } from '../../uiStore.js'
 import { openRewindPicker } from '../canonicalRewindPicker.js'
 import { canonicalRewind, canonicalTitle } from '../canonicalSessionCommands.js'
@@ -729,6 +730,11 @@ export const coreCommands: SlashCommand[] = [
         .then(
           ctx.guarded<SessionSteerResponse>(r => {
             if (r?.status === 'queued') {
+              // The same visibility contract as a typed busy correction: the accepted
+              // words are the user's message on screen, sealed in AFTER the output the
+              // user already watched, so the reply they steer streams below them.
+              turnController.sealLiveArchive(ctx.transcript.appendMessage)
+              ctx.transcript.appendMessage({ role: 'user', text: payload })
               ctx.transcript.sys(t('slashCmd.core.steer.queued', previewOf(payload)))
             } else {
               // The turn ended before the steer landed (#64578): keep the words as the next turn.

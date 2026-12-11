@@ -468,6 +468,40 @@ class TurnController {
     this.flushPendingNotice()
   }
 
+  /** Seal the streamed-so-far turn content into the transcript so a mid-turn user row
+   *  (an accepted correction's arrival boundary) lands AFTER the output the user
+   *  already watched, and everything the model writes after reading it streams
+   *  below — the desktop's sealAcceptedCorrection contract. Unlike interruptTurn
+   *  this never ends the turn: busy, running tools, activity and todos stay live,
+   *  and new deltas seed fresh segments under the sealed rows. No-op once the
+   *  turn's content is already archived (interrupted or completed). */
+  sealLiveArchive(appendMessage: (msg: Msg) => void) {
+    if (this.interrupted) {
+      return
+    }
+
+    this.closeReasoningSegment()
+    this.flushStreamingSegment()
+
+    const segments = this.segmentMessages
+
+    // Drain the segment bookkeeping off the live store before writing the rows to
+    // the transcript — otherwise each sealed segment renders in both
+    // `turn.streamSegments` and the transcript for one frame (interruptTurn's rule).
+    this.segmentMessages = []
+    this.pendingSegmentTools = []
+    this.interimBoundaryIndex = null
+    // Sealed segments carry their own reasoning snapshot; restart the accumulators
+    // so completion's final details row cannot re-render reasoning already archived.
+    this.activeReasoningText = ''
+    this.reasoningText = ''
+    patchTurnState({ reasoning: '', reasoningTokens: 0, streamPendingTools: [], streamSegments: [] })
+
+    for (const msg of segments) {
+      appendMessage(msg)
+    }
+  }
+
   pruneTransient() {
     this.turnTools = this.turnTools.filter(line => !isTransientTrailLine(line))
     patchTurnState(state => {
