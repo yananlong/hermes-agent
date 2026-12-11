@@ -219,6 +219,16 @@ Sign in with `hermes auth add copilot` (device-code login), or set `COPILOT_GITH
 
 Setup, models and environment variables: [github-copilot plugin docs](https://github.com/NousResearch/hermes-labs-plugins/tree/main/github-copilot).
 
+### Mistral Vibe (structured ACP, plugin)
+
+The `mistral-vibe-acp` provider uses a local Mistral Vibe 3.2.1 install as an inference backend while Hermes keeps the tool loop. It is an out-of-tree model-provider plugin and is not bundled with Hermes:
+
+```bash
+hermes plugins install <owner>/hermes-mistral-vibe-acp
+```
+
+Requirements, isolation, billing caveats and the model context windows: [Mistral Vibe (structured ACP)](./mistral-vibe-acp.md).
+
 ### First-Class API-Key Providers
 
 These providers have built-in support with dedicated provider IDs. Set the API key and use `--provider` to select:
