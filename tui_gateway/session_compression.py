@@ -305,7 +305,7 @@ def _compress_session_history(
     # that has no transcript — so those two are refused here, before any summarizer runs.
     from agent.linked_foreign_turn import linked_compaction_refusal
 
-    linked = _session_linked_foreign_agent(session)
+    linked = _session_linked_foreign_agent(session)  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
     if len(before_messages) < MIN_MESSAGES and linked is None:
         return 0, _get_usage(agent)
     refusal = linked_compaction_refusal(linked)

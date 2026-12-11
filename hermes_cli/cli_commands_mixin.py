@@ -745,9 +745,9 @@ class CLICommandsMixin(CLICommandsSessionToolsMixin, CLIHandoffMixin):
         arg = _command_arg(cmd_original)
         if arg and arg.lower() not in {"list", "ls", "browse"}:
             self._handle_resume_command(f"/resume {arg}")
-        elif not self._session_db:
+        elif not self._session_db:  # ty: ignore[missing-attribute]  # attribute on the composed CLI class
             _cp(_db_unavailable_line())
-        elif not self._show_recent_sessions(reason="sessions"):
+        elif not self._show_recent_sessions(reason="sessions"):  # ty: ignore[missing-attribute]  # method on the composed CLI class
             _cp(f"  {_t('sessions.none_yet')}")
 
     def _handle_link_thread_command(self, cmd_original: str) -> None:

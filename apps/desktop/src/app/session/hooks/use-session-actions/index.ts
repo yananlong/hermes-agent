@@ -1251,7 +1251,7 @@ export function useSessionActions({
 
       const provisional = provisionalTranscriptPaint(
         storedSessionId,
-        () => isCurrentResume() && !resumedSameSelectedSession && !linkedForResume && !takeWarmCache()
+        () => isCurrentResume() && !resumedSameSelectedSession && !(linkedForResume && !capturedOwner) && !takeWarmCache()  // a captured owner proves the cache scope
       )
 
       const listedStored = ownerLookupSessionRows().find(session => sessionMatchesStoredId(session, storedSessionId))

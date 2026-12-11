@@ -493,11 +493,11 @@ def _truncate_history_for_submit(rid, sid, session, params, requested_rebind_ids
     # A rewind/regenerate on a pointer row would rewrite a transcript the native tool owns and
     # leave the two copies disagreeing: refuse for EVERY linked agent, not just Codex.
     from hermes_cli.foreign_linked_store import linked_foreign_kind, linked_foreign_label
-    with _session_db(session) as db, _persistence_for(db) as store:
+    with _session_db(session) as db, _persistence_for(db) as store:  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
         if store is None:
-            return _err(rid, 5008, "session database is unavailable"), {}
+            return _err(rid, 5008, "session database is unavailable"), {}  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
         if kind := linked_foreign_kind(store, session.get("session_key") or sid):
-            return _err(rid, 4008, f"Editing or regenerating a linked {linked_foreign_label(kind)} thread is not supported"), {}
+            return _err(rid, 4008, f"Editing or regenerating a linked {linked_foreign_label(kind)} thread is not supported"), {}  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
     history = _history_without_ephemeral_scaffolding(session.get("history", []))
     resolved = _resolve_truncation_ordinal(rid, sid, session, params, history)
     ordinal, cut_index, err = resolved[0], resolved[1], resolved[2]
@@ -881,7 +881,7 @@ def _linked_foreign_submit_refusal(rid, session: dict):
     if not key:
         return None
     try:
-        with _session_db(session) as db:
+        with _session_db(session) as db:  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
             # No readable row -> cannot be a linked pointer; the store-unavailable case is
             # already refused loudly later by the persist path (5072), so fail open here.
             if db is None:
@@ -897,7 +897,7 @@ def _linked_foreign_submit_refusal(rid, session: dict):
                 record = getter(key) if callable(getter) else None
                 raw_config = getattr(record, "model_config", None) if record is not None else None
     except Exception:
-        logger.warning("prompt.submit: linked-row check failed for session %s", key, exc_info=True)
+        logger.warning("prompt.submit: linked-row check failed for session %s", key, exc_info=True)  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
         return None
     if not is_linked_foreign_config(raw_config):
         return None
@@ -910,11 +910,11 @@ def _linked_foreign_submit_refusal(rid, session: dict):
     refusal = linked_send_refusal(agent)
     if refusal is None:
         return None
-    logger.warning("prompt.submit: REFUSED send on linked %s session %s (read-only pointer row).",
+    logger.warning("prompt.submit: REFUSED send on linked %s session %s (read-only pointer row).",  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
                    agent, key)
     # ``reason`` is the desktop's error-card key for exactly this refusal (error-surface.ts
     # maps it to a "continue it in the native app" card instead of a generic gateway error).
-    return _err(rid, 4008, refusal,
+    return _err(rid, 4008, refusal,  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
                 data={"linked_agent": agent, "reason": "linked_session_read_only"})
 
 

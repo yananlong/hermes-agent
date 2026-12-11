@@ -49,7 +49,11 @@ def terminal_context(request: Request, profile: str | None = None):
     from hermes_platform.resolver import locate_command
 
     _require_token(request)
-    home = get_hermes_home() if _is_current_profile(profile) else _resolve_profile_dir(profile.strip())
+    if _is_current_profile(profile):
+        home = get_hermes_home()
+    else:
+        assert profile is not None
+        home = _resolve_profile_dir(profile.strip())
     return JSONResponse(
         {"hermes_home": str(home), "shells": {name: bool(locate_command(name).command) for name in ("bash", "zsh")}},
         headers={"Cache-Control": "no-store"},
