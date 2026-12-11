@@ -1700,6 +1700,7 @@ const buildSession = () => ({
 })
 
 const buildTranscript = () => ({
+  appendMessage: vi.fn(),
   page: vi.fn(),
   panel: vi.fn(),
   send: vi.fn(),
