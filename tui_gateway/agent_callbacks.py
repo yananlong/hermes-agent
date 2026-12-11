@@ -61,8 +61,8 @@ def _child_tool_start(st: dict, payload: dict, child_key: str, csid: str) -> Non
         for stale_id, stale in list(st["open_tools"].items()):
             if stale_id.startswith(f"submirror:{child_key}:"):
                 st["open_tools"].pop(stale_id, None)
-                if _tool_progress_enabled(csid) or _tool_lifecycle_required_for_ui(str(stale.get("name") or "")):
-                    _emit("tool.complete", csid, stale)
+                if _tool_progress_enabled(csid) or _tool_lifecycle_required_for_ui(str(stale.get("name") or "")):  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
+                    _emit("tool.complete", csid, stale)  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
     tool = {"name": tool_name, "tool_id": tool_id,
             "args": payload.get("tool_args") if isinstance(payload.get("tool_args"), dict) else {}}
     if preview := str(payload.get("tool_preview") or payload.get("text") or ""):
@@ -70,7 +70,7 @@ def _child_tool_start(st: dict, payload: dict, child_key: str, csid: str) -> Non
     if not _tool_progress_enabled(csid) and not _tool_lifecycle_required_for_ui(tool_name):
         return
     st.setdefault("open_tools", {})[tool_id] = tool
-    _emit("tool.start", csid, dict(tool))
+    _emit("tool.start", csid, dict(tool))  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
 
 
 def _child_tool_completed(st: dict, payload: dict, csid: str) -> None:
@@ -81,15 +81,15 @@ def _child_tool_completed(st: dict, payload: dict, csid: str) -> None:
         return
     if payload.get("duration_seconds") is not None:
         tool["duration_s"] = payload["duration_seconds"]
-    if _tool_progress_enabled(csid) or _tool_lifecycle_required_for_ui(str(tool.get("name") or "")):
-        _emit("tool.complete", csid, tool)
+    if _tool_progress_enabled(csid) or _tool_lifecycle_required_for_ui(str(tool.get("name") or "")):  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
+        _emit("tool.complete", csid, tool)  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
 
 
 def _close_child_tools(st: dict, csid: str) -> None:
     """A completing child closes every tool frame a lost completion left open."""
     for tool in st.get("open_tools", {}).values():
-        if _tool_progress_enabled(csid) or _tool_lifecycle_required_for_ui(str(tool.get("name") or "")):
-            _emit("tool.complete", csid, tool)
+        if _tool_progress_enabled(csid) or _tool_lifecycle_required_for_ui(str(tool.get("name") or "")):  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
+            _emit("tool.complete", csid, tool)  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
 
 
 def _mirror_subagent_to_child(event_type: str, payload: dict, profile_home) -> None:
