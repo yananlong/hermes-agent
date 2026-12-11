@@ -1,12 +1,12 @@
 ---
-sidebar_position: 4
+sidebar_position: 2
 title: "Mistral Vibe (structured ACP)"
 description: "Use a local Mistral Vibe 3.2.1 install as a Hermes inference backend while Hermes keeps the tool loop"
 ---
 
 # Mistral Vibe (structured ACP)
 
-The `mistral-vibe-acp` model-provider plugin turns a local [Mistral Vibe](https://mistral.ai/news/vibe) 3.2.1 install into an inference backend for Hermes. Hermes sends structured messages and function schemas through a private ACP extension, receives structured assistant text and tool calls, and then executes those calls itself through the normal Hermes executor and approval flow. Vibe's own agent loop, tools, MCP servers, connectors and telemetry stay disabled; its `/session/prompt` path is rejected for this transport.
+The `mistral-vibe-acp` model-provider plugin turns a local Mistral Vibe 3.2.1 install into an inference backend for Hermes. Hermes sends structured messages and function schemas through a private ACP extension, receives structured assistant text and tool calls, and then executes those calls itself through the normal Hermes executor and approval flow. Vibe's own agent loop, tools, MCP servers, connectors and telemetry stay disabled; its `/session/prompt` path is rejected for this transport.
 
 This is not the same provider as the catalog's [`mistral-acp`](https://github.com/Thorballer/hermes-mistral-acp) plugin. That one runs Vibe 2.24.5 as an ACP agent; this one calls Vibe 3.2.1's structured `execute_completion` API as pure inference.
 
@@ -22,7 +22,7 @@ The plugin is not bundled with Hermes and is not affiliated with Mistral. It dep
 
 ## Install
 
-Model providers are plugin kinds with their own discovery path. The provider lives in its own repository, not in the Hermes tree, so installing it never edits the Hermes checkout:
+Model providers are plugin kinds with their own discovery path. The provider is distributed as its own plugin repository, outside the Hermes tree, so installing it never edits the Hermes checkout:
 
 ```bash
 hermes plugins install <owner>/hermes-mistral-vibe-acp
@@ -55,7 +55,7 @@ Do not copy it into the Hermes source tree's `plugins/model-providers/`: bundled
 hermes chat --provider mistral-vibe-acp --model mistral-large-4-0
 ```
 
-`hermes model` also lists it as **Mistral Vibe (structured ACP)**, and the model picker reads the aliases Vibe itself offers over ACP. The provider accepts text messages, JSON Schema function definitions, `tool_choice`, temperature, output-token limits, reasoning effort and streaming; images, audio, redacted reasoning and malformed tool calls are rejected before inference instead of being silently dropped.
+`hermes model` also lists it as **Mistral Vibe (structured ACP)**, and the model picker reads the model list Vibe itself offers over ACP. The provider accepts text messages, JSON Schema function definitions, `tool_choice`, temperature, output-token limits, reasoning effort and streaming; images, audio, redacted reasoning and malformed tool calls are rejected before inference instead of being silently dropped.
 
 Context windows for the route's model ids resolve from Hermes's built-in catalog when no endpoint metadata is available: `mistral-large-4-0` and `mistral-large-4` at 1,048,576, `mistral-medium-latest` at 262,144, and the capped `zai-glm-5-3-flash-vibe-free` tier at 262,144 (the `zai-glm-5-3` family stays at 1,048,576). That keeps compaction inside the window Vibe's own catalog declares.
 
@@ -83,7 +83,7 @@ Plugin version `1.0.0`. The reviewed provider was ported in five commits on the 
 - `61da98244e0611ba72b9b85adc30b67eac81668c` — Require ACP capability hook for Vibe provider
 - `3f9612bddae97d9a82bfc0b514fbe6c95d946fa3` — Correct Vibe provider attribution
 
-The patch in the plugin repository (`patches/hermes-core-acp-hook.patch`) adds the generic ACP hook to pre-v1 Hermes checkouts; v1 already has it. The provider's no-inference test suite runs against a Hermes v1 checkout:
+The patch in the plugin package (`patches/hermes-core-acp-hook.patch`) adds the generic ACP hook to pre-v1 Hermes checkouts; v1 already has it. The provider's no-inference test suite runs against a Hermes v1 checkout:
 
 ```bash
 scripts/run_tests.sh /path/to/hermes-mistral-vibe-acp/tests/test_mistral_vibe_structured_acp.py
