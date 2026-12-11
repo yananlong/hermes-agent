@@ -101,12 +101,14 @@ class _LoopThread:
 
     def start(self) -> asyncio.AbstractEventLoop:
         if self._thread is not None:
+            assert self._loop is not None
             return self._loop  # type: ignore[return-value]
         self._thread = threading.Thread(target=self._run, name="codex-daemon-peer", daemon=True)
         self._thread.start()
         if not self._ready.wait(timeout=_CONNECT_TIMEOUT):
             raise CodexAppServerTransportError(
                 code=_TRANSPORT_LOST_CODE, message="codex daemon peer loop did not start")
+        assert self._loop is not None
         return self._loop  # type: ignore[return-value]
 
     def _run(self) -> None:
@@ -242,6 +244,7 @@ class CodexDaemonPeerClient:
             raise _try_error(exc, "codex daemon peer write failed") from exc
 
     async def _ws_send(self, obj: dict) -> None:
+        assert self._ws is not None
         await self._ws.send(json.dumps(obj))
 
     def request(self, method: str, params: Optional[dict] = None, timeout: float = 30.0) -> dict:
@@ -337,8 +340,11 @@ async def _spawn_reader(peer: CodexDaemonPeerClient) -> asyncio.Task:
 
 async def _read_peer_frames(peer: CodexDaemonPeerClient) -> None:
     """Pump every WebSocket frame into the dispatch queues; EOF fails pending requests."""
+    ws = peer._ws
+    if ws is None:
+        return
     try:
-        async for raw in peer._ws:
+        async for raw in ws:
             try:
                 msg = json.loads(raw)
             except (TypeError, ValueError) as exc:

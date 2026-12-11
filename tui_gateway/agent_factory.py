@@ -710,8 +710,8 @@ def _make_agent(
     from agent.shell_hooks import register_from_config
     register_from_config(cfg)
     system_prompt = _startup_system_prompt(cfg, session_id or key)
-    store_db = session_db if session_db is not None else _get_db()
-    store_persistence = persistence if session_db is not None else _launch_persistence()
+    store_db = session_db if session_db is not None else _get_db()  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
+    store_persistence = persistence if session_db is not None else _launch_persistence()  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
     model, runtime = (_linked_codex_agent_runtime(store_db, store_persistence, session_id)
                       or _resolve_agent_model_runtime(model_override, provider_override))
     fallback_notice = runtime.pop("_fallback_notice", None)

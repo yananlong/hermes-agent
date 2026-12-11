@@ -734,7 +734,7 @@ class CLISessionMixin:
             _cprint("  " + t("cli.commands.link_thread.pick_hint"))
             return True
         row = pending[index - 1]
-        self._handle_link_thread_command(f"/link-thread {row['agent']} {row['id']}")
+        self._handle_link_thread_command(f"/link-thread {row['agent']} {row['id']}")  # ty: ignore[missing-attribute]  # method on the composed CLI class
         return True
 
     def save_conversation(self, cmd: str = "/save"):
