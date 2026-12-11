@@ -204,8 +204,7 @@ import {
   takeWarmSessionCache
 } from './resume-owner'
 import { preferredResumeMessages } from './resume-preferred-messages'
-import { prefetchAgainstAttach } from './resume-prefetch'
-import { coldTranscriptPrefetch, startHoistedTranscriptPrefetch } from './resume-prefetch'
+import { coldTranscriptPrefetch, prefetchAgainstAttach, resumeScopeProfile, startHoistedTranscriptPrefetch } from './resume-prefetch'
 import { projectResumedPrompts } from './resume-prompt-projection'
 import {
   livePromptStreamId,
@@ -2055,7 +2054,7 @@ export function useSessionActions({
           prefetch: prefetchPromise,
           readAgain: () => getLatestSessionMessages(storedSessionId, sessionRestScope),
           replayBarrier: () => (viewRuntimeId ? pendingSessionReplay(viewRuntimeId) : undefined),
-          resume: resumePromise
+          resume: resumePromise, refreshAfterAttach: options?.authoritativeSnapshot, expectedProfile: resumeScopeProfile(sessionRestScope)
         })
 
         const attached = settled.attached

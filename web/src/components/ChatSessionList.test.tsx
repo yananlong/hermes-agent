@@ -2,7 +2,7 @@
 
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
-import { MemoryRouter } from 'react-router'
+import { MemoryRouter, useSearchParams } from 'react-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { ChatSessionList } from './ChatSessionList'
@@ -53,7 +53,9 @@ vi.mock('@/i18n', () => ({
         newChat: 'New chat',
         noSessions: 'No sessions',
         title: 'Sessions',
-        untitledSession: 'Untitled session'
+        untitledSession: 'Untitled session',
+        linkedReadonlyWarning: 'Opens linked history read-only',
+        linkedReadonlyBadge: 'linked · read-only'
       }
     }
   })
@@ -86,6 +88,11 @@ function session(id: string, title: string) {
 
 function response(id: string, title: string) {
   return { sessions: [session(id, title)], total: 1, limit: 30, offset: 0 }
+}
+
+function ResumeTarget() {
+  const [searchParams] = useSearchParams()
+  return <output data-testid="resume-target">{searchParams.get('resume') ?? ''}</output>
 }
 
 describe('ChatSessionList', () => {
@@ -194,5 +201,34 @@ describe('ChatSessionList', () => {
 
     expect(getSessions).toHaveBeenCalledTimes(2)
     expect(container.textContent).toContain('Newly created session')
+  })
+
+  it('opens a linked row so ChatPage can verify and render its native history', async () => {
+    getSessions.mockResolvedValueOnce({
+      ...response('codex-thread', 'Codex thread'),
+      sessions: [{ ...session('codex-thread', 'Codex thread'), codex_linked: true }]
+    })
+
+    await act(async () => {
+      root.render(
+        <MemoryRouter>
+          <ChatSessionList activeSessionId={null} />
+          <ResumeTarget />
+        </MemoryRouter>
+      )
+    })
+
+    const row = Array.from(container.querySelectorAll('button')).find(button =>
+      button.textContent?.includes('Codex thread')
+    )
+    expect(row).toBeDefined()
+    expect(row?.getAttribute('aria-disabled')).toBeNull()
+    expect(row?.getAttribute('title')).toBe('Opens linked history read-only')
+
+    await act(async () => {
+      row?.click()
+    })
+
+    expect(container.querySelector('[data-testid="resume-target"]')?.textContent).toBe('codex-thread')
   })
 })

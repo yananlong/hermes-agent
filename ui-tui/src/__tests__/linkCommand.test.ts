@@ -5,8 +5,8 @@ import { getOverlayState, resetOverlayState } from '../app/overlayStore.js'
 import { patchUiState, resetUiState } from '../app/uiStore.js'
 
 // `/link-thread`: bare opens the linked-thread picker, `/<agent> <thread-id>` links + resumes, and the
-// host's own capability answer decides which agents are offered — never an optimistic guess that
-// would fail on the next send.
+// host's profile-scoped read capability decides which native stores are offered. Append capability
+// stays separate because a readable linked transcript may not be writable here.
 
 const flush = async () => {
   await new Promise(resolve => setTimeout(resolve, 5))
@@ -15,12 +15,12 @@ const flush = async () => {
 
 const LABELS: Record<string, string> = { claude: 'Claude Code', codex: 'Codex', mistral: 'Mistral Vibe' }
 
-const agentRow = (agent: string, writable = true, reason: null | string = null) => ({
+const agentRow = (agent: string, writable = true, reason: null | string = null, readable = writable, cliAvailable = true) => ({
   agent,
-  cli: { available: true, command: agent, path: null, reason: null, reason_code: null, source: 'path', version: null },
+  cli: { available: cliAvailable, command: agent, path: null, reason: null, reason_code: null, source: 'path', version: null },
   continue_status: { reason, reason_code: writable ? null : 'store_missing', supported: true, writable },
   label: LABELS[agent],
-  store: { available: true, readable: writable, reason, reason_code: writable ? null : 'store_missing' }
+  store: { available: true, readable, reason, reason_code: readable ? null : 'store_missing' }
 })
 
 const status = (rows: ReturnType<typeof agentRow>[]) => ({ agents: rows, host: 'build-host' })
@@ -137,7 +137,7 @@ describe('/link-thread', () => {
     expect(vibe.resumeById).toHaveBeenCalledWith('linked-sid')
   })
 
-  it('reports the host reason and links nothing when the agent cannot be continued here', async () => {
+  it('reports the host reason and links nothing when the native store cannot be read here', async () => {
     const h = harness({
       foreignStatus: async () =>
         status([
@@ -150,22 +150,22 @@ describe('/link-thread', () => {
     h.slash('/link-thread codex 0a1b')
     await flush()
 
-    expect(h.said()).toContainEqual('error: Codex is unavailable here: Codex is not installed on build-host.')
+    expect(h.said()).toContainEqual('error: Codex history is unavailable here: Codex is not installed on build-host.')
     expect(h.calls('session.codex.link')).toHaveLength(0)
     expect(h.resumeById).not.toHaveBeenCalled()
   })
 
-  it('treats an unknown capability as unavailable rather than writable', async () => {
+  it('treats an unknown capability as unavailable rather than readable', async () => {
     const h = harness({ foreignStatus: async () => ({ agents: [], host: 'older-build' }) })
 
     h.slash('/link-thread codex 0a1b')
     await flush()
 
-    expect(h.said()).toContainEqual('error: Codex is unavailable here: This gateway did not report Codex capability.')
+    expect(h.said()).toContainEqual('error: Codex history is unavailable here: This gateway did not report Codex capability.')
     expect(h.calls('session.codex.link')).toHaveLength(0)
   })
 
-  it('resolves a lone thread id when exactly one agent on this host is linkable', async () => {
+  it('resolves a lone thread id when exactly one native store on this host is readable', async () => {
     const h = harness({
       foreignStatus: async () =>
         status([
@@ -189,13 +189,13 @@ describe('/link-thread', () => {
     await flush()
 
     expect(h.said()).toContainEqual(
-      'error: name the agent — /link-thread <agent> 0d4e (this host can serve codex, claude, mistral)'
+      'error: name the agent — /link-thread <agent> 0d4e (this host can read codex, claude, mistral)'
     )
     expect(h.request.mock.calls.filter(([method]) => method.endsWith('.link'))).toHaveLength(0)
     expect(h.resumeById).not.toHaveBeenCalled()
   })
 
-  it('says no agent can serve a lone thread id when none can', async () => {
+  it('says no agent can open a lone thread id when none has a readable store', async () => {
     const h = harness({
       foreignStatus: async () =>
         status([
@@ -209,11 +209,28 @@ describe('/link-thread', () => {
     await flush()
 
     expect(h.said()).toContainEqual(
-      'error: no agent on this host can open a linked thread (Codex: Codex has no session store on ' +
+      'error: no readable native store on this host can open a linked thread (Codex: Codex has no session store on ' +
         'build-host.; Claude Code: Claude Code is not installed on build-host.; ' +
         'Mistral Vibe: Mistral is not installed on build-host.)'
     )
     expect(h.resumeById).not.toHaveBeenCalled()
+  })
+
+  it('links a readable Claude transcript when this host cannot append to it', async () => {
+    const h = harness({
+      foreignStatus: async () =>
+        status([
+          agentRow('codex', false, 'Codex has no readable app-server on build-host.', false, false),
+          agentRow('claude', false, 'Claude Code is not installed on build-host.', true, false),
+          agentRow('mistral', false, 'Mistral has no session store on build-host.', false, false)
+        ])
+    })
+
+    h.slash('/link-thread claude 0b2c')
+    await flush()
+
+    expect(h.calls('session.claude.link')).toEqual([['session.claude.link', { session_id: '0b2c' }]])
+    expect(h.resumeById).toHaveBeenCalledWith('linked-sid')
   })
 
   it('surfaces a failed capability probe as an error line instead of linking', async () => {

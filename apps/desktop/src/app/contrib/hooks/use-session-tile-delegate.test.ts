@@ -89,7 +89,9 @@ describe('useSessionTileDelegate resumeTile', () => {
   beforeEach(() => {
     clearSingleFlightSessionResumeState()
     setSessions([])
-    vi.mocked(getLatestSessionMessages).mockClear()
+    vi.mocked(getLatestSessionMessages).mockReset().mockResolvedValue({ messages: [], session_id: '' } as never)
+    vi.mocked(requestGatewayForAgent).mockReset()
+    vi.mocked(requestGatewayForProfile).mockReset()
   })
 
   afterEach(() => {
@@ -156,6 +158,123 @@ describe('useSessionTileDelegate resumeTile', () => {
       undefined
     )
     expect(requestGateway).not.toHaveBeenCalled()
+  })
+
+  it('reads linked Codex history after an authoritative tile attach', async () => {
+    setSessions([row({ codex_linked: true, id: 'stored-linked' })])
+    const events: string[] = []
+
+    const page = {
+      messages: [
+        { codex_native_row_id: 'native-row-1', content: 'latest linked reply', role: 'assistant', timestamp: 2 }
+      ],
+      native_history: { identity: 'thread-a', next_cursor: null, reset: false },
+      pagination: { limit: 100, offset: 0, order: 'latest' as const, returned: 1 },
+      profile: 'default',
+      session_id: 'stored-linked'
+    }
+
+    vi.mocked(getLatestSessionMessages).mockImplementation(async () => {
+      events.push('native-read')
+
+      return page as never
+    })
+    vi.mocked(requestGatewayForProfile).mockImplementation(async () => {
+      events.push('attach')
+
+      return { linked_history_identity: 'thread-a', messages: [], session_id: 'runtime-linked' } as never
+    })
+
+    const baseline: ClientSessionState = {
+      ...createClientSessionState('stored-linked', []),
+      messages: [
+        { id: 'old-answer', parts: [textPart('older linked reply')], role: 'assistant' }
+      ]
+    }
+
+    const runtimeIdByStoredSessionIdRef = { current: new Map([['stored-linked', 'runtime-old']]) }
+
+    const states = { current: new Map<string, ClientSessionState>([['runtime-old', baseline]]) }
+
+    const update = vi.fn((id: string, updater: (state: ClientSessionState) => ClientSessionState) => {
+      const next = updater(states.current.get(id) ?? createClientSessionState('stored-linked', []))
+      states.current.set(id, next)
+
+      return next
+    })
+
+    $sessionTiles.set([{ runtimeId: 'runtime-old', storedSessionId: 'stored-linked' }] as never)
+    renderTile(vi.fn(), {
+      runtimeIdByStoredSessionIdRef,
+      sessionStateByRuntimeIdRef: states as never,
+      updateSessionState: update
+    })
+
+    const runtimeId = await sessionTileDelegate()!.resumeTile('stored-linked', { authoritativeSnapshot: true })
+
+    expect(runtimeId).toBe('runtime-linked')
+    expect(events).toEqual(['attach', 'native-read'])
+    expect(requestGatewayForProfile).toHaveBeenCalledWith(
+      'default',
+      'session.resume',
+      {
+        session_id: 'stored-linked',
+        cols: 96,
+        profile: 'default',
+        omit_messages: true,
+        defer_history: true
+      },
+      undefined,
+      undefined
+    )
+    expect(JSON.stringify(states.current.get('runtime-linked')?.messages)).toContain('latest linked reply')
+  })
+
+  it('surfaces a failed linked native read on the tile and preserves an explicit retry target', async () => {
+    setSessions([row({ codex_linked: true, id: 'stored-linked-failure' })])
+
+    vi.mocked(getLatestSessionMessages).mockRejectedValueOnce(new Error('native history offline'))
+    vi.mocked(requestGatewayForProfile).mockResolvedValueOnce({
+      linked_history_identity: 'thread-a',
+      messages: [],
+      session_id: 'runtime-linked-recovered'
+    } as never)
+
+    const runtimeIdByStoredSessionIdRef = { current: new Map([['stored-linked-failure', 'runtime-old']]) }
+
+    const states: { current: Map<string, ClientSessionState> } = {
+      current: new Map<string, ClientSessionState>([
+        ['runtime-old', { ...createClientSessionState('stored-linked-failure', []), messages: [] }]
+      ])
+    }
+
+    const update = vi.fn((id: string, updater: (state: ClientSessionState) => ClientSessionState) => {
+      const next = updater(states.current.get(id) ?? createClientSessionState('stored-linked-failure', []))
+      states.current.set(id, next)
+
+      return next
+    })
+
+    $sessionTiles.set([{ runtimeId: 'runtime-old', storedSessionId: 'stored-linked-failure' }] as never)
+    renderTile(vi.fn(), {
+      runtimeIdByStoredSessionIdRef,
+      sessionStateByRuntimeIdRef: states as never,
+      updateSessionState: update
+    })
+
+    await expect(
+      sessionTileDelegate()!.resumeTile('stored-linked-failure', { authoritativeSnapshot: true })
+    ).rejects.toThrow('native history offline')
+
+    expect(runtimeIdByStoredSessionIdRef.current.get('stored-linked-failure')).toBe('runtime-linked-recovered')
+    expect($sessionTiles.get()).toContainEqual(
+      expect.objectContaining({
+        error: 'native history offline',
+        runtimeId: 'runtime-linked-recovered',
+        storedSessionId: 'stored-linked-failure'
+      })
+    )
+    expect(states.current.get('runtime-linked-recovered')?.messages).toEqual([])
   })
 
   it('carries a session row connection owner into a same-named tile resume', async () => {
