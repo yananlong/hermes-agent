@@ -136,26 +136,47 @@ def _reasoning_preview(agent: Any, content: str, assistant_message: Any = None) 
     )
 
 
+def _safe_child_progress(agent: Any, *args: Any) -> None:
+    """Invoke a child's progress callback; a display failure never reaches the run (and is
+    logged with its traceback, the deliberate catch-all boundary)."""
+    try:
+        agent.tool_progress_callback(*args)
+    except Exception:
+        logger.debug("Child progress callback %s failed", args[:1], exc_info=True)
+
+
 def _relay_thinking(agent: Any, content: str, assistant_message: Any = None) -> None:
     """Relay the model's output to the progress callback: a subagent sends its first line to the
-    parent display; a top-level agent with a structured callback gets ``reasoning.available``
-    carrying extracted reasoning only — never the visible reply (#132477)."""
-    _think_text = _REASONING_TAG_RE.sub('', (content or "").strip()).strip()
+    parent display as an activity preview plus any un-streamed reasoning on the explicit
+    ``subagent.reasoning`` lane; a top-level agent with a structured callback gets
+    ``reasoning.available`` carrying extracted reasoning only — never the visible reply (#132477)."""
+    # Activity preview = the first line of the visible REPLY: full inline think blocks are
+    # removed (not just their tags — the old form left the think text as the "reply" line,
+    # showing reasoning where the answer belongs and duplicating the reasoning lane), while
+    # stray/unclosed tags are still scrubbed by the tag-only pass.
+    _think_text = _REASONING_TAG_RE.sub('', _INLINE_REASONING_RE.sub('', (content or "").strip())).strip()
     first_line = _think_text.split('\n')[0][:80] if _think_text else ""
 
     if getattr(agent, '_delegate_depth', 0) > 0:
         # Subagent lane: an activity preview for the parent, never a reasoning block.
         if first_line:
-            try:
-                agent.tool_progress_callback("_thinking", first_line)
-            except Exception:
-                pass
+            _safe_child_progress(agent, "_thinking", first_line)
+        # Reasoning the child did NOT already stream: a non-streaming provider (or a stream with no
+        # reasoning chunks) delivers it once, here, on the explicit reasoning lane. A response that
+        # DID stream native reasoning deltas is skipped — they already left through the child's
+        # reasoning_callback and re-sending the whole block would duplicate it.
+        if not (getattr(agent, "_native_reasoning_streamed", False)
+                or getattr(agent, "_reasoning_streamed", False)):
+            reasoning_text = _reasoning_preview(agent, content, assistant_message)
+            if reasoning_text:
+                _safe_child_progress(agent, "subagent.reasoning", None, reasoning_text, None)
         return
 
-    # Native reasoning already went out as ``reasoning.delta`` for this model response (the flag
-    # resets per response in _reset_stream_delivery_tracking); re-emitting it as
-    # ``reasoning.available`` renders the same thinking twice (#132477).
-    if getattr(agent, "_native_reasoning_streamed", False):
+    # Native or inline reasoning already reached the reasoning callback for this model response
+    # (the flags reset per response in _reset_stream_delivery_tracking); re-emitting the extracted
+    # block as ``reasoning.available`` renders the same thinking twice (#132477).
+    if (getattr(agent, "_native_reasoning_streamed", False)
+            or getattr(agent, "_reasoning_streamed", False)):
         return
 
     reasoning_text = _reasoning_preview(agent, content, assistant_message)

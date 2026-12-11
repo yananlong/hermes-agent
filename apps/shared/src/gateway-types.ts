@@ -655,6 +655,22 @@ export interface SubagentListResponse {
     tool_count?: number | null
     last_tool?: string | null
   }[]
+  /** Finished delegate children this session already ran, enumerated from the
+   * profile's store (the live registry forgets ended children and dies with a
+   * renderer reload). A child still in `subagents` is never repeated here;
+   * optional because older gateways omit the field. */
+  stored?: {
+    subagent_id: string
+    child_session_id?: string | null
+    parent_id?: string | null
+    delegation_id?: string | null
+    depth?: number | null
+    goal?: string | null
+    model?: string | null
+    started_at?: number | null
+    ended_at?: number | null
+    status?: string | null
+  }[]
   delegations: AsyncDelegationRecord[]
 }
 

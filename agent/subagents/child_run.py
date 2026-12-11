@@ -923,6 +923,14 @@ class _ChildRun:
         if delta:
             _safe_progress(self.child_progress_cb, "subagent.text", preview=delta)
 
+    def relay_reasoning(self, delta: str) -> None:
+        """Stream callback forwarding the child's provider reasoning deltas up the progress relay
+        (subagent.reasoning), verbatim and in arrival order — the child-watch mirror renders them live
+        and the live transcript buffers bounded ``think`` lines. Never the reply text (that is
+        relay_text). Inert without a relay; failures never reach the run."""
+        if delta:
+            _safe_progress(self.child_progress_cb, "subagent.reasoning", preview=delta)
+
     def attach_worktree(self, entry_dict: dict[str, Any]) -> dict[str, Any]:
         """Inspect + prune the child worktree, reporting into the entry (no-op without isolation)."""
         info = self.worktree_info

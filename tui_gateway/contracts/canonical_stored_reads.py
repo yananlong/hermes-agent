@@ -25,6 +25,8 @@ class StoredTranscriptParams(CanonicalSessionParams):
     order: Literal['oldest', 'latest'] = 'oldest'
     # Image parts as stored (data URLs); by default they read ``[image]``, as a byte-bounded resume shows them.
     inline_images: bool = False
+    # Full tool results are exposed only for a parent-authorized delegated child chat.
+    include_tool_results: bool = False
 
 
 class StoredTranscriptRow(TranscriptMessage):
@@ -87,7 +89,8 @@ canonical_method('session.transcript', params=StoredTranscriptParams, result=Sto
                      "reaches this authorized session and its immediate parent history references the child; "
                      "the request never resumes or mutates Codex threads. The two child selectors are mutually exclusive. "
                      "With `subagent_id`, running children come from the parent's roster and finished children "
-                     "from their stored rows when their ancestry reaches this conversation. A foreign or "
+                     "from their stored rows when their ancestry reaches this conversation. "
+                     "`include_tool_results: true` preserves tool output bodies for that child-only read. A foreign or "
                      "unknown child selector is `available: false`. Refusals: invalid_params (a cursor issued for "
                      "another session, child or order, or not by this read), not_found, permission_denied, "
                      "profile_mismatch.")

@@ -701,19 +701,25 @@ class SubagentEventPayload(Payload):
     files_written: list[str] | None = None
     output_tail: list[SubagentOutputTailEntry] | None = None
     tool_name: str | None = None
+    tool_call_id: str | None = None
+    tool_args: dict[str, JsonValue] | None = None
     text: str | None = None
     status: SubagentStatus | None = None
     summary: str | None = None
     duration_seconds: float | None = None
     tool_preview: str | None = None
+    is_error: bool | None = None
 
 
 for _name, _doc in (
     ("subagent.spawn_requested", "delegate_task accepted a child goal (before the child starts)."),
     ("subagent.start", "A delegated child started running."),
     ("subagent.progress", "Batched tool-name progress from a child."),
-    ("subagent.thinking", "A child's reasoning chunk."),
-    ("subagent.tool", "A child called a tool."),
+    ("subagent.thinking", "A child's activity preview (first line of its current reply, or a wait notice) — never its reasoning."),
+    ("subagent.reasoning", "One verbatim provider reasoning delta from a child, in stream order; emitted to the parent session when its reasoning display is enabled and mirrored to the child watch when that session enables reasoning."),
+    ("subagent.text", "One verbatim child assistant-reply delta in stream order, identity-stamped for the parent child-chat view and mirrored to the child watch."),
+    ("subagent.tool", "A child started a tool call; tool_call_id and redacted tool_args identify the live call."),
+    ("subagent.tool.completed", "A child tool call settled; its result body remains in the authorized child transcript."),
     ("subagent.complete", "A child finished (status + observability rollup)."),
 ):
     event(_name, SubagentEventPayload, doc=_doc)

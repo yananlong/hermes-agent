@@ -321,6 +321,7 @@ export const SUBAGENT_EVENT_TYPES = new Set([
   'subagent.spawn_requested',
   'subagent.start',
   'subagent.thinking',
+  'subagent.reasoning',
   'subagent.tool',
   'subagent.progress',
   'subagent.complete'

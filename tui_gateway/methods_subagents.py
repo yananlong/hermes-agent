@@ -57,11 +57,33 @@ def _(rid, params):
     if transport is None or owner is None:
         return _err(rid, 4001, "session not found or not owned by this transport")
     live = _visible_subagent_records(session_id, transport, owner)
+    live_ids = {r.get("subagent_id") for r in live}
     return _ok(rid, {
         "subagents": [{**{key: r.get(key) for key in _SUBAGENT_SNAPSHOT_FIELDS},
                        "child_session_id": _child_session_id(r)} for r in live],
+        "stored": [row for row in _stored_children(session_id, owner) if row["subagent_id"] not in live_ids],
         "delegations": _failed_delegations(session_id, owner),
     })
+
+
+def _stored_children(session_id, owner):
+    """The session's stored delegate children from its own profile store: the live roster forgets
+    ended children and dies with a renderer reload, so a reopened parent could no longer name the
+    children it had already run. Read under the session's profile home scope; a store error
+    degrades to no rows."""
+    from gateway.subagent_stored_roster import stored_child_rows
+
+    agent_session_id = str(getattr(owner.get("agent"), "session_id", "") or "")
+    if not agent_session_id:
+        return []
+    try:
+        with _session_home_scope(owner):
+            from persistence_assembly import open_persistence, profile_scope
+            with open_persistence(profile_scope()) as store:
+                return stored_child_rows(store, agent_session_id)
+    except Exception:
+        logger.debug("subagent.list: stored-children read failed for %s", session_id, exc_info=True)
+        return []
 
 
 def _child_session_id(record):
@@ -239,7 +261,11 @@ def _(rid, params):
     except OSError:
         # Creation/cleanup races are normal while a child starts or ends.
         return _ok(rid, result)
-    return _ok(rid, {**result, "available": True, "text": text, "truncated": size > _SUBAGENT_TAIL_BYTES})
+    truncated = size > _SUBAGENT_TAIL_BYTES
+    if not _session_show_reasoning(session_id):
+        from tui_gateway.subagent_tail import hide_reasoning_rows
+        text = hide_reasoning_rows(text, truncated=truncated)
+    return _ok(rid, {**result, "available": True, "text": text, "truncated": truncated})
 
 
 def register(server):

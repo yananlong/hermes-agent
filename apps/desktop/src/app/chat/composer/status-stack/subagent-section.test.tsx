@@ -84,6 +84,32 @@ it('collapses a single worker and its selected detail using the caret, preservin
   expect((screen.getByRole('textbox') as HTMLInputElement).value).toBe('Keep this draft')
 })
 
+it('shows the selected child’s exact reasoning progressively in its parent detail view', () => {
+  upsertSubagent('owner', { subagent_id: 'child', goal: 'Inspect source', status: 'running' })
+  upsertSubagent(
+    'owner',
+    { subagent_id: 'child', text: '  first thought\n\nsecond thought ' },
+    false,
+    'subagent.reasoning'
+  )
+
+  const view = render(
+    <MemoryRouter initialEntries={['/settings']}>
+      <ComposerStatusStack queue={null} sessionId="owner" />
+    </MemoryRouter>
+  )
+
+  fireEvent.click(screen.getByRole('button', { name: /1 Subagent/ }))
+  fireEvent.click(screen.getByRole('button', { name: /Inspect source/ }))
+  const reasoning = view.container.querySelector('[data-slot="subagent-reasoning"] pre')
+  expect(reasoning?.textContent).toBe('  first thought\n\nsecond thought ')
+
+  act(() =>
+    upsertSubagent('owner', { subagent_id: 'child', text: 'final delta' }, false, 'subagent.reasoning')
+  )
+  expect(reasoning?.textContent).toBe('  first thought\n\nsecond thought final delta')
+})
+
 it('retires the live frame only after every child settles, without depending on the parent busy state', () => {
   upsertSubagent('owner', { subagent_id: 'child', goal: 'Live task' })
   render(

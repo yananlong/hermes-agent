@@ -32,6 +32,9 @@ export interface SubagentProgress {
   inputTokens?: number
   outputTokens?: number
   toolCount?: number
+  /** Verbatim child reasoning deltas, bounded to the most recent 8 Ki UTF-16 code units. */
+  reasoning?: string
+  reasoningTruncated?: boolean
   filesRead: string[]
   filesWritten: string[]
   stream: SubagentStreamEntry[]
@@ -50,6 +53,7 @@ const TERMINAL: ReadonlySet<SubagentStatus> = new Set(['completed', 'failed', 'i
 const MAX_STREAM = 24
 const PREVIEW_MAX = 220
 const TOOL_PREVIEW_MAX = 96
+const MAX_REASONING_CHARS = 8 * 1024
 
 export const $subagentsBySession = atom<Record<string, SubagentProgress[]>>({})
 
@@ -208,6 +212,19 @@ function streamFromPayload(
   return out
 }
 
+/** The child's verbatim reasoning after one frame, bounded to its most recent window.
+ *  Reasoning keeps its own lane: the activity preview and the reply never enter it. */
+const withReasoning = (prev: SubagentProgress | undefined, eventType: string, text: string) => {
+  const delta = eventType === 'subagent.reasoning' ? text : ''
+  const combined = `${prev?.reasoning ?? ''}${delta}`
+  const truncated = prev?.reasoningTruncated === true || combined.length > MAX_REASONING_CHARS
+
+  return {
+    reasoning: truncated ? combined.slice(-MAX_REASONING_CHARS) : combined,
+    reasoningTruncated: truncated
+  }
+}
+
 function toProgress(payload: SubagentPayload, prev: SubagentProgress | undefined, eventType = ''): SubagentProgress {
   const at = Date.now()
   const status = asStatus(payload.status, eventType === 'subagent.complete')
@@ -233,6 +250,7 @@ function toProgress(payload: SubagentPayload, prev: SubagentProgress | undefined
     inputTokens: num(payload.input_tokens) ?? prev?.inputTokens,
     outputTokens: num(payload.output_tokens) ?? prev?.outputTokens,
     toolCount: num(payload.tool_count) ?? prev?.toolCount,
+    ...withReasoning(prev, eventType, str(payload.text)),
     filesRead: filesRead.length ? filesRead : (prev?.filesRead ?? []),
     filesWritten: filesWritten.length ? filesWritten : (prev?.filesWritten ?? []),
     stream,
