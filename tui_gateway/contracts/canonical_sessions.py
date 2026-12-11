@@ -339,6 +339,12 @@ class CanonicalCorrectionAck(Result):
     # Only on a 'rejected' no agent ever saw (none was live): safe to admit as the next prompt. A plain
     # 'rejected' may follow delivery (a Codex steer whose ACK timed out), so clients never re-send it.
     delivered: Literal[False] | None = None
+    # The durable correction journal's ticket (``gateway/session_corrections``): on an accepted
+    # steer/redirect it names the journal entry whose accepted live ``correction`` event re-delivers
+    # the words to every attached viewer, so the submitting client dedupes the copy it already
+    # painted (the ack and the event carry the same id). Absent on 'rejected' and from owners
+    # that predate the journal.
+    correction_id: str | None = None
 
 
 class CanonicalCorrectionResult(RootModel):

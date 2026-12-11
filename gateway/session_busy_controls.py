@@ -204,18 +204,33 @@ async def correct(connection, ref, params, *, verb):
         return {'voice_stopped': True}
     authority = connection.authority
     generation = params['execution_generation']
+    live = authority.sessions[ref.session_id]
+    # The durable journal write happens BEFORE any acceptance leaves this owner: an accepted
+    # correction that only lived in the agent's buffer was lost to a Stop/restart before the
+    # loop's next iteration and invisible to a reconnect. A store failure refuses the RPC
+    # (storage_unavailable) — the client re-admits the text as its own next prompt — so no ack
+    # ever goes out without durability (gateway.session_corrections).
+    from gateway import session_corrections
+    entry = await session_corrections.accept(
+        authority, ref, live, verb=verb, text=params['text'], generation=generation,
+        actor=connection.actor)
+
     def apply():
         # Managed workers have a separate control channel, not a cached owner
         # agent. Refuse explicitly instead of acknowledging undeliverable text.
         if ref.session_id in getattr(authority, '_managed_workers', {}):
             raise AuthorityRefusal('unsupported_control')
         # Accepted for this exact claim before its turn built an agent: steer_agent latches it for
-        # the agent this generation adopts, never a later one.
-        agent, latched = authority.steer_agent(ref, generation, params['text'] if verb == 'steer' else None)
+        # the agent this generation adopts, never a later one. The latch carries the journal's
+        # ticket, so the claim's settlement settles exactly this entry.
+        agent, latched = authority.steer_agent(
+            ref, generation, (entry.id, entry.text) if verb == 'steer' else None)
         if latched:
+            from gateway.session_corrections import LATCHED, mark_state
+            mark_state(live, entry.id, LATCHED)
             person_input_joined(authority, ref)
-            return {'status': 'queued', 'text': params['text'], 'execution_generation': generation,
-                    'authority_epoch': authority.epoch}
+            session_corrections.publish_accepted(authority, ref, live, entry)
+            return 'accepted'
         # A claim can outlive the agent that carried it (a reaped turn the client still believes is
         # running), and a redirect in the build window has no agent to queue behind. Nothing live can
         # take the text, so answer 'rejected' — the wire contract's "not corrected, queue it as the
@@ -223,16 +238,34 @@ async def correct(connection, ref, params, *, verb):
         # made clients discard the message (#141644). ``delivered: False`` is the confirmation a
         # client may re-admit on: the live-agent 'rejected' below can follow delivery.
         if agent is None:
-            return {'status': 'rejected', 'text': params['text'], 'execution_generation': generation,
-                    'authority_epoch': authority.epoch, 'delivered': False}
+            return 'no_agent'
         method = getattr(agent, verb, None)
         if not callable(method):
             raise AuthorityRefusal('execution_not_ready')
-        accepted = method(params['text'])
+        accepted = method(entry.text, ticket=entry.id)
         if accepted:
             person_input_joined(authority, ref)
-        return {'status': ({'steer': 'queued', 'redirect': 'redirected'}[verb] if accepted else 'rejected'),
-                'text': params['text'], 'execution_generation': generation,
-                'authority_epoch': authority.epoch}
+            # The cross-client live frame: every attached viewer learns the words now, not
+            # only on the next resume (the submitting client dedupes by correction_id).
+            session_corrections.publish_accepted(authority, ref, live, entry)
+            return 'accepted'
+        # A live agent answering False may already hold the text (a Codex steer whose ACK
+        # timed out): settle as refused, never as a prompt the client re-sends.
+        return 'refused'
 
-    return await authority.with_running_generation_async(ref.session_id, generation, apply)
+    try:
+        outcome = await authority.with_running_generation_async(ref.session_id, generation, apply)
+    except BaseException:
+        # Never delivered, never acknowledged: the journal entry goes again.
+        await session_corrections.forget(authority, ref, live, entry)
+        raise
+    if outcome != 'accepted':
+        await session_corrections.forget(authority, ref, live, entry)
+        reply = {'status': 'rejected', 'text': params['text'], 'execution_generation': generation,
+                 'authority_epoch': authority.epoch}
+        if outcome == 'no_agent':
+            reply['delivered'] = False
+        return reply
+    return {'status': ({'steer': 'queued', 'redirect': 'redirected'}[verb]),
+            'text': params['text'], 'execution_generation': generation,
+            'authority_epoch': authority.epoch, 'correction_id': entry.id}

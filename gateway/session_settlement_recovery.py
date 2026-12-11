@@ -320,6 +320,9 @@ async def settle_and_deliver(authority, live, ref, row, response, outcome):
     Terminal media collection can scan a multi-GB transcript. Start it only after
     delivery (or a failed attempt), tracked separately so it cannot delay the FIFO.
     """
+    from gateway.session_corrections import (
+        ensure_loaded as ensure_corrections_loaded, plan_settlement as plan_correction_settlement,
+        settle as settle_corrections)
     admission_id = row['admission_id']
     settled, discarded = None, False
     try:
@@ -390,13 +393,28 @@ async def settle_and_deliver(authority, live, ref, row, response, outcome):
             # The stamp names a claimed, unsettled execution. Left in place, idle
             # mutations (session.updated) would carry a terminal generation and
             # a versioned viewer fence would discard them as late frames.
-            with live.event_stream.lock:
-                live.event_stream.execution = {}
-                live.event_stream.turn_segments = None
+            try:
+                await ensure_corrections_loaded(authority, ref, live)
+                with live.event_stream.lock:
+                    live.event_stream.execution = {}
+                    live.event_stream.turn_segments = None
+                    # Journaled corrections settle while this claim's adopted agent is
+                    # still known: consumed ones leave the journal, undelivered ones go
+                    # back to the FIFO (in-memory decision; durable writes run off-lock).
+                    corrections_plan = plan_correction_settlement(authority, ref, live, row['generation'])
+            except Exception:
+                corrections_plan = []
+                logger.exception('Correction settlement planning failed for admission %s',
+                                 row['admission_id'])
             authority.pending_stops.pop(ref.session_id, None)
             authority.pending_stop_causes.pop(ref.session_id, None)
             authority.pending_steers.pop(ref.session_id, None)
             authority.adopted.pop(ref.session_id, None)
+            try:
+                await settle_corrections(authority, ref, live, corrections_plan)
+            except Exception:
+                logger.exception('Correction settlement failed for admission %s; the '
+                                 'journal keeps every entry', row['admission_id'])
             from gateway.session_queued_controls import publish_transfers
             publish_transfers(authority, ref, row['generation'])
             if settled is None or discarded:
