@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- Vibe 3.2.1 model-catalog windows for the structured ACP route: three entries in DEFAULT_CONTEXT_LENGTHS (8 lines); splitting this metadata module is a separate refactor
 """Model metadata, context lengths, and token estimation utilities.
 
 Pure utility functions with no AIAgent dependency. Used by ContextCompressor
