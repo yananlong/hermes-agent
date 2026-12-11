@@ -8,6 +8,7 @@ and prompt-cache integrity.
 from __future__ import annotations
 
 import threading
+from types import SimpleNamespace
 
 import pytest
 
@@ -178,6 +179,45 @@ class TestActiveTurnRedirect:
         # Displayed to the surface, but never checkpointed anywhere.
         assert seen == ["visible provider thinking"]
         assert not getattr(agent, "_current_streamed_reasoning_text", "")
+
+    def test_a_drained_redirect_ticket_is_consumed(self):
+        agent = _bare_agent()
+        agent._model_request_active.set()
+
+        assert agent.redirect("use Postgres", ticket="r1") is True
+        assert agent.correction_consumed("r1") is None, "buffered: no drain saw it yet"
+        assert agent._drain_pending_redirect() == "use Postgres"
+        assert agent.correction_consumed("r1") is True
+        assert agent.withdraw_redirect("r1") is False, "a drain delivered it"
+
+    def test_a_stop_drops_a_pending_redirect_ticket_unread(self):
+        agent = _bare_agent()
+        agent._model_request_active.set()
+
+        assert agent.redirect("use Postgres", ticket="r1") is True
+        agent.clear_interrupt()  # the Stop path (not the redirect rebuild)
+
+        assert agent._pending_redirect is None
+        assert agent.correction_consumed("r1") is False
+        assert agent.withdraw_redirect("r1") is True, "dropped unread: the journal requeues it"
+
+    def test_the_redirect_cap_hand_back_does_not_consume_its_ticket(self):
+        agent = _bare_agent()
+        agent._model_request_active.set()
+
+        assert agent.redirect("use Postgres", ticket="r1") is True
+        # apply_retry_restarts hands the text to a later seam that may never deliver it.
+        assert agent._drain_pending_redirect(mark_consumed=False) == "use Postgres"
+
+        assert agent.correction_consumed("r1") is None
+
+    def test_a_codex_native_steer_redirect_consumes_its_ticket(self):
+        agent = _bare_agent()
+        agent.api_mode = "codex_app_server"
+        agent._codex_session = SimpleNamespace(request_steer=lambda text: True)
+
+        assert agent.redirect("use Postgres", ticket="r1") is True
+        assert agent.correction_consumed("r1") is True, "handed to the provider natively"
 
     def test_response_completion_before_redirect_lock_rejects_correction(self):
         agent = _bare_agent()
