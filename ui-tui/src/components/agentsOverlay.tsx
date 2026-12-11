@@ -5,7 +5,7 @@ import type {
   SubagentInterruptResponse
 } from '@hermes/shared/gateway-types'
 import { useStore } from '@nanostores/react'
-import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react'
+import { type ReactNode, type RefObject, useEffect, useMemo, useRef, useState } from 'react'
 
 import { useAgentRoster } from '../app/agentRoster.js'
 import {
@@ -355,6 +355,29 @@ function Field({ name, t, value }: { name: string; t: Theme; value: ReactNode })
   )
 }
 
+/** A child's live provider reasoning (verbatim, bounded by the roster copy). */
+function ReasoningSection({ item, t }: { item: SubagentProgress; t: Theme }) {
+  const title = useT().hubs.agents.detail.reasoningSuffix('').replace(/^\s*·\s*/, '').trim()
+
+  if (!item.reasoning) {
+    return null
+  }
+
+  return (
+    <OverlaySection
+      defaultOpen
+      id="reasoning"
+      t={t}
+      title={`${title}${item.reasoningTruncated ? ' …' : ''}`}
+    >
+      {item.reasoningTruncated ? <Text color={t.color.muted}>… earlier reasoning omitted</Text> : null}
+      <Text color={t.color.text} wrap="wrap">
+        {item.reasoning}
+      </Text>
+    </OverlaySection>
+  )
+}
+
 function Detail({ id, node, t }: { id?: string; node: SubagentNode; t: Theme }) {
   const T = useT().hubs.agents
   const D = T.detail
@@ -472,21 +495,7 @@ function Detail({ id, node, t }: { id?: string; node: SubagentNode; t: Theme }) 
         </OverlaySection>
       ) : null}
 
-      {item.reasoning ? (
-        <OverlaySection
-          defaultOpen
-          id="reasoning"
-          t={t}
-          title={`${D.reasoningSuffix('')
-            .replace(/^\s*·\s*/, '')
-            .trim()}${item.reasoningTruncated ? ' …' : ''}`}
-        >
-          {item.reasoningTruncated ? <Text color={t.color.muted}>… earlier reasoning omitted</Text> : null}
-          <Text color={t.color.text} wrap="wrap">
-            {item.reasoning}
-          </Text>
-        </OverlaySection>
-      ) : null}
+      <ReasoningSection item={item} t={t} />
 
       {item.summary ? (
         <OverlaySection defaultOpen id="summary" t={t} title={T.section.summary}>
@@ -658,6 +667,70 @@ function DiffView({
 }
 
 // ── Main overlay ─────────────────────────────────────────────────────
+
+/** Where the steer form returns on close: the chat it was opened from, else the detail pane. */
+const steerReturnMode = (mode: 'chat' | 'detail' | 'list' | 'steer' | 'tail'): 'chat' | 'detail' =>
+  mode === 'chat' ? 'chat' : 'detail'
+
+/** The right-hand pane: the selected child's own chat (Enter), the compact operational
+ *  tail ('t'), or the snapshot detail ('d'); the chat and the tail follow live output. */
+function DetailPane({
+  gw,
+  mode,
+  now,
+  replayMode,
+  scrollRef,
+  selected,
+  showReasoning,
+  sid,
+  t
+}: {
+  gw: GatewayClient
+  mode: 'chat' | 'detail' | 'list' | 'steer' | 'tail'
+  now: number
+  replayMode: boolean
+  scrollRef: RefObject<null | ScrollBoxHandle>
+  selected: SubagentNode | null
+  showReasoning: boolean
+  sid: null | string
+  t: Theme
+}) {
+  const body = selected && sid && mode === 'tail' && !replayMode ? (
+    <AgentLiveTail gw={gw} id={selected.item.id} key={selected.item.id} sid={sid} t={t} />
+  ) : selected && sid && mode === 'chat' ? (
+    <ChildChatView
+      gw={gw}
+      id={selected.item.id}
+      item={selected.item}
+      key={selected.item.id}
+      showReasoning={showReasoning}
+      sid={sid}
+      t={t}
+    />
+  ) : selected ? (
+    <Detail id={selected.item.id} node={selected} t={t} />
+  ) : null
+
+  return (
+    <Box flexDirection="row" flexGrow={1} flexShrink={1} minHeight={0}>
+      <ScrollBox
+        flexDirection="column"
+        flexGrow={1}
+        flexShrink={1}
+        ref={scrollRef}
+        stickyScroll={mode === 'chat' || mode === 'tail'}
+      >
+        <Box flexDirection="column" paddingBottom={4} paddingRight={1}>
+          {body}
+        </Box>
+      </ScrollBox>
+
+      <NoSelect flexShrink={0} marginLeft={1}>
+        <OverlayScrollbar scrollRef={scrollRef} t={t} tick={now} />
+      </NoSelect>
+    </Box>
+  )
+}
 
 export function AgentsOverlay({ gw, initialHistoryIndex = 0, onClose, t }: AgentsOverlayProps) {
   const T = useT().hubs.agents
@@ -852,7 +925,7 @@ export function AgentsOverlay({ gw, initialHistoryIndex = 0, onClose, t }: Agent
     }
 
     if (ch === 'e' && selected && sid && !replayMode) {
-      steerReturnRef.current = mode === 'chat' ? 'chat' : 'detail'
+      steerReturnRef.current = steerReturnMode(mode)
 
       return setMode('steer')
     }
@@ -1061,37 +1134,17 @@ export function AgentsOverlay({ gw, initialHistoryIndex = 0, onClose, t }: Agent
           <ProcessesSection cols={cols - 2} rows={processRows} t={t} />
         </Box>
       ) : (
-        <Box flexDirection="row" flexGrow={1} flexShrink={1} minHeight={0}>
-          <ScrollBox
-            flexDirection="column"
-            flexGrow={1}
-            flexShrink={1}
-            ref={detailScrollRef}
-            stickyScroll={mode === 'chat' || mode === 'tail'}
-          >
-            <Box flexDirection="column" paddingBottom={4} paddingRight={1}>
-              {selected && mode === 'tail' && sid && !replayMode ? (
-                <AgentLiveTail gw={gw} id={selected.item.id} key={selected.item.id} sid={sid} t={t} />
-              ) : selected && mode === 'chat' && sid ? (
-                <ChildChatView
-                  gw={gw}
-                  id={selected.item.id}
-                  item={selected.item}
-                  key={selected.item.id}
-                  showReasoning={showReasoning}
-                  sid={sid}
-                  t={t}
-                />
-              ) : selected ? (
-                <Detail id={selected.item.id} node={selected} t={t} />
-              ) : null}
-            </Box>
-          </ScrollBox>
-
-          <NoSelect flexShrink={0} marginLeft={1}>
-            <OverlayScrollbar scrollRef={detailScrollRef} t={t} tick={now} />
-          </NoSelect>
-        </Box>
+        <DetailPane
+          gw={gw}
+          mode={mode}
+          now={now}
+          replayMode={replayMode}
+          scrollRef={detailScrollRef}
+          selected={selected}
+          showReasoning={showReasoning}
+          sid={sid}
+          t={t}
+        />
       )}
 
       <Box flexDirection="column" flexShrink={0} marginTop={1}>

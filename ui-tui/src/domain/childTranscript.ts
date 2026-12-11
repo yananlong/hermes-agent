@@ -68,6 +68,57 @@ export const toolResultText = (content: unknown): string | undefined => {
   }
 }
 
+const toToolEntry = (r: ChildTranscriptRow, id: string, createdAt?: number): ChildChatEntry => ({
+  createdAt,
+  id,
+  isError: false,
+  role: 'tool',
+  toolArgs: r.args ?? undefined,
+  toolCallId: r.tool_call_id ?? undefined,
+  toolName: r.name ?? 'tool',
+  toolResult: toolResultText(r.content),
+  truncated: Boolean(r.truncated)
+})
+
+/** An assistant/user/system row, null when it has nothing to show (an empty or hidden row). */
+const toMessageEntry = (r: ChildTranscriptRow, id: string, createdAt?: number): ChildChatEntry | null => {
+  const text = typeof r.text === 'string' ? r.text : ''
+
+  if (r.role === 'assistant') {
+    const reasoning = assistantReasoning(r)
+
+    // Keep reasoning-only responses: the child thought without replying.
+    return text || reasoning ? { createdAt, id, reasoning, role: 'assistant', text, truncated: Boolean(r.truncated) } : null
+  }
+
+  // Hidden scaffolding rows (display_kind 'hidden', [System: markers) are already filtered
+  // by the gateway projection; a residual hidden kind is skipped here so the chat never
+  // shows model-facing wrapper text.
+  if ((r.role !== 'user' && r.role !== 'system') || !text || r.display_kind === 'hidden') {
+    return null
+  }
+
+  return { createdAt, id, role: r.role, text, truncated: Boolean(r.truncated) }
+}
+
+/** One `session.transcript` row → its chat entry, or null for a row with nothing to show. */
+const toEntry = (row: unknown, index: number): ChildChatEntry | null => {
+  if (!row || typeof row !== 'object') {
+    return null
+  }
+
+  const r = row as ChildTranscriptRow
+  const id = rowIdentity(r, index)
+  const createdAt =
+    typeof r.timestamp === 'number' && Number.isFinite(r.timestamp) && r.timestamp > 0 ? r.timestamp : undefined
+
+  if (r.row_kind === 'compaction') {
+    return { createdAt, id, role: 'system', text: r.text ?? '', truncated: Boolean(r.truncated) }
+  }
+
+  return r.role === 'tool' ? toToolEntry(r, id, createdAt) : toMessageEntry(r, id, createdAt)
+}
+
 /** `session.transcript` rows (oldest first) → chronological chat entries.
  * Unlike `toTranscriptMessages` this is a CHILD projection: assistant rows
  * keep their reasoning sidecar even when their text is empty (a reasoning-only
@@ -82,65 +133,10 @@ export const toChildChatEntries = (rows: unknown): ChildChatEntry[] => {
   const entries: ChildChatEntry[] = []
 
   for (let i = 0; i < rows.length; i++) {
-    const row = rows[i]
+    const entry = toEntry(rows[i], i)
 
-    if (!row || typeof row !== 'object') {
-      continue
-    }
-
-    const r = row as ChildTranscriptRow
-    const id = rowIdentity(r, i)
-    const createdAt =
-      typeof r.timestamp === 'number' && Number.isFinite(r.timestamp) && r.timestamp > 0 ? r.timestamp : undefined
-
-    if (r.row_kind === 'compaction') {
-      entries.push({ createdAt, id, role: 'system', text: r.text ?? '', truncated: Boolean(r.truncated) })
-      continue
-    }
-
-    if (r.role === 'tool') {
-      entries.push({
-        createdAt,
-        id,
-        isError: false,
-        role: 'tool',
-        toolArgs: r.args ?? undefined,
-        toolCallId: r.tool_call_id ?? undefined,
-        toolName: r.name ?? 'tool',
-        toolResult: toolResultText(r.content),
-        truncated: Boolean(r.truncated)
-      })
-      continue
-    }
-
-    if (r.role === 'assistant') {
-      const reasoning = assistantReasoning(r)
-      const text = typeof r.text === 'string' ? r.text : ''
-
-      // Keep reasoning-only responses: the child thought without replying.
-      if (!text && !reasoning) {
-        continue
-      }
-
-      entries.push({ createdAt, id, reasoning, role: 'assistant', text, truncated: Boolean(r.truncated) })
-      continue
-    }
-
-    if (r.role === 'user' || r.role === 'system') {
-      const text = typeof r.text === 'string' ? r.text : ''
-
-      if (!text) {
-        continue
-      }
-
-      // Hidden scaffolding rows (display_kind 'hidden', [System: markers) are
-      // already filtered by the gateway projection; a residual hidden kind is
-      // skipped here so the chat never shows model-facing wrapper text.
-      if (r.display_kind === 'hidden') {
-        continue
-      }
-
-      entries.push({ createdAt, id, role: r.role, text, truncated: Boolean(r.truncated) })
+    if (entry) {
+      entries.push(entry)
     }
   }
 

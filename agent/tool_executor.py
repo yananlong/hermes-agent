@@ -1051,8 +1051,7 @@ def _begin_tool_execution(agent, ref: _ToolCallRef, display_index: int | None) -
         except Exception as callback_error:
             logging.debug("Tool progress callback error: %s", callback_error)
         else:
-            # The call id lets downstream relays (delegated child chat) pair start/completion
-            # frames per call instead of by tool name; args are already display-redacted.
+            # tool_call_id pairs start/completion per call downstream; args are display-redacted.
             _safe_callback(agent.tool_progress_callback, "Tool progress", "tool.started", function_name, preview,
                            display_args, tool_call_id=tool_call_id)
     _safe_callback(agent.tool_start_callback, "Tool start", tool_call_id, function_name, display_args)
@@ -1195,8 +1194,7 @@ def _commit_tool_result(
     if not blocked:
         # ``tool.completed`` projects AFTER the canonical append + flush so resume can
         # reconstruct the result even if the UI bridge dies mid-projection. The call id
-        # pairs this frame with its ``tool.started``; ``result`` stays on this local feed
-        # (relays drop it; full outputs are read from the transcript).
+        # pairs it with its start; ``result`` stays local (relays drop it, reads use the transcript).
         _safe_callback(
             agent.tool_progress_callback, "Tool progress",
             "tool.completed", function_name, None, None, tool_call_id=tool_call_id,

@@ -159,6 +159,32 @@ describe('child chat live event routing', () => {
     expect(getChildChat('sa-d')!.running).toBe(null)
   })
 
+  it('keeps reasoning separate from the activity preview in the roster row', () => {
+    onEvent({ payload: { goal: 'child one', subagent_id: 'child-one', task_index: 0 }, type: 'subagent.start' })
+    onEvent({ payload: { goal: 'child two', subagent_id: 'child-two', task_index: 1 }, type: 'subagent.start' })
+    onEvent({ payload: { subagent_id: 'child-one', task_index: 0, text: '  first line\n' }, type: 'subagent.reasoning' })
+    onEvent({ payload: { subagent_id: 'child-one', task_index: 0, text: '  reply preview  ' }, type: 'subagent.thinking' })
+    onEvent({ payload: { subagent_id: 'child-two', task_index: 1, text: 'other child' }, type: 'subagent.reasoning' })
+    onEvent({ payload: { subagent_id: 'child-one', task_index: 0, text: '\tsecond line  ' }, type: 'subagent.reasoning' })
+
+    const first = getTurnState().subagents.find(s => s.id === 'child-one')
+    const second = getTurnState().subagents.find(s => s.id === 'child-two')
+    expect(first?.reasoning).toBe('  first line\n\tsecond line  ')
+    expect(first?.thinking).toEqual(['reply preview'])
+    expect(second?.reasoning).toBe('other child')
+  })
+
+  it('bounds child reasoning and marks the omitted prefix', () => {
+    onEvent({ payload: { goal: 'long child', subagent_id: 'long-child', task_index: 0 }, type: 'subagent.start' })
+    onEvent({ payload: { subagent_id: 'long-child', task_index: 0, text: 'a'.repeat(8190) }, type: 'subagent.reasoning' })
+    onEvent({ payload: { subagent_id: 'long-child', task_index: 0, text: '\n tail' }, type: 'subagent.reasoning' })
+
+    const child = getTurnState().subagents.find(s => s.id === 'long-child')
+    expect(child?.reasoning).toHaveLength(8 * 1024)
+    expect(child?.reasoning?.endsWith('\n tail')).toBe(true)
+    expect(child?.reasoningTruncated).toBe(true)
+  })
+
   it('keeps every nesting level its own id, parent and title — and its own live chat', () => {
     registerChildChat('sa-child')
     registerChildChat('sa-grand')

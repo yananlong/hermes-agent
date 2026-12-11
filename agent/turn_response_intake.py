@@ -136,6 +136,15 @@ def _reasoning_preview(agent: Any, content: str, assistant_message: Any = None) 
     )
 
 
+def _safe_child_progress(agent: Any, *args: Any) -> None:
+    """Invoke a child's progress callback; a display failure never reaches the run (and is
+    logged with its traceback, the deliberate catch-all boundary)."""
+    try:
+        agent.tool_progress_callback(*args)
+    except Exception:
+        logger.debug("Child progress callback %s failed", args[:1], exc_info=True)
+
+
 def _relay_thinking(agent: Any, content: str, assistant_message: Any = None) -> None:
     """Relay the model's output to the progress callback: a subagent sends its first line to the
     parent display as an activity preview plus any un-streamed reasoning on the explicit
@@ -151,10 +160,7 @@ def _relay_thinking(agent: Any, content: str, assistant_message: Any = None) -> 
     if getattr(agent, '_delegate_depth', 0) > 0:
         # Subagent lane: an activity preview for the parent, never a reasoning block.
         if first_line:
-            try:
-                agent.tool_progress_callback("_thinking", first_line)
-            except Exception:
-                pass
+            _safe_child_progress(agent, "_thinking", first_line)
         # Reasoning the child did NOT already stream: a non-streaming provider (or a stream with no
         # reasoning chunks) delivers it once, here, on the explicit reasoning lane. A response that
         # DID stream native reasoning deltas is skipped — they already left through the child's
@@ -163,10 +169,7 @@ def _relay_thinking(agent: Any, content: str, assistant_message: Any = None) -> 
                 or getattr(agent, "_reasoning_streamed", False)):
             reasoning_text = _reasoning_preview(agent, content, assistant_message)
             if reasoning_text:
-                try:
-                    agent.tool_progress_callback("subagent.reasoning", None, reasoning_text, None)
-                except Exception:
-                    pass
+                _safe_child_progress(agent, "subagent.reasoning", None, reasoning_text, None)
         return
 
     # Native or inline reasoning already reached the reasoning callback for this model response

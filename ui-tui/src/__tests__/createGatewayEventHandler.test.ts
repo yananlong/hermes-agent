@@ -1539,39 +1539,6 @@ describe('createGatewayEventHandler', () => {
     expect(getTurnState().subagents.find(s => s.id === 'sa-weird')?.status).toBe('completed')
   })
 
-  it('streams each child’s verbatim reasoning separately from its activity preview', () => {
-    const appended: Msg[] = []
-    const onEvent = createGatewayEventHandler(buildCtx(appended))
-    const emit = (type: string, payload: Record<string, unknown>) => onEvent({ payload, type } as any)
-
-    emit('subagent.start', { goal: 'child one', subagent_id: 'child-one', task_index: 0 })
-    emit('subagent.start', { goal: 'child two', subagent_id: 'child-two', task_index: 1 })
-    emit('subagent.reasoning', { subagent_id: 'child-one', task_index: 0, text: '  first line\n' })
-    emit('subagent.thinking', { subagent_id: 'child-one', task_index: 0, text: '  reply preview  ' })
-    emit('subagent.reasoning', { subagent_id: 'child-two', task_index: 1, text: 'other child' })
-    emit('subagent.reasoning', { subagent_id: 'child-one', task_index: 0, text: '\tsecond line  ' })
-
-    const first = getTurnState().subagents.find(s => s.id === 'child-one')
-    const second = getTurnState().subagents.find(s => s.id === 'child-two')
-    expect(first?.reasoning).toBe('  first line\n\tsecond line  ')
-    expect(first?.thinking).toEqual(['reply preview'])
-    expect(second?.reasoning).toBe('other child')
-  })
-
-  it('bounds child reasoning and marks the omitted prefix', () => {
-    const appended: Msg[] = []
-    const onEvent = createGatewayEventHandler(buildCtx(appended))
-
-    onEvent({ payload: { goal: 'long child', subagent_id: 'long-child', task_index: 0 }, type: 'subagent.start' } as any)
-    onEvent({ payload: { subagent_id: 'long-child', task_index: 0, text: 'a'.repeat(8190) }, type: 'subagent.reasoning' } as any)
-    onEvent({ payload: { subagent_id: 'long-child', task_index: 0, text: '\n tail' }, type: 'subagent.reasoning' } as any)
-
-    const child = getTurnState().subagents.find(s => s.id === 'long-child')
-    expect(child?.reasoning).toHaveLength(8 * 1024)
-    expect(child?.reasoning?.endsWith('\n tail')).toBe(true)
-    expect(child?.reasoningTruncated).toBe(true)
-  })
-
   it('nudges toward /agents on the first spawn_requested of a turn', () => {
     const appended: Msg[] = []
     const onEvent = createGatewayEventHandler(buildCtx(appended))

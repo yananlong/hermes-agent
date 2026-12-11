@@ -40,6 +40,58 @@ def _child_run_active(child_key: str, profile_home) -> bool:
     return ts is not None and (time.time() - ts) < _CHILD_RUN_STALE_S
 
 
+def _mirror_child_delta(event_type: str, text: str, csid: str) -> None:
+    """One plain delta on the child's own window: activity status, the reply stream, the goal
+    header, or real reasoning (only while that window shows reasoning)."""
+    if not text:
+        return
+    mapped = _CHILD_DELTA_EVENTS[event_type]
+    if mapped == "reasoning.delta" and not _session_show_reasoning(csid):
+        return
+    _emit(mapped, csid, {"text": f"{text}\n" if event_type == "subagent.start" else text})
+
+
+def _child_tool_start(st: dict, payload: dict, child_key: str, csid: str) -> None:
+    """Open one live tool frame by its call id; an older relay without ids keeps the historical
+    one-open-tool projection, and a re-emitted start for the same id never duplicates."""
+    st["seq"] += 1
+    tool_name = str(payload.get("tool_name") or "tool")
+    tool_id = str(payload.get("tool_call_id") or f"submirror:{child_key}:{st['seq']}")
+    if not payload.get("tool_call_id"):
+        for stale_id, stale in list(st["open_tools"].items()):
+            if stale_id.startswith(f"submirror:{child_key}:"):
+                st["open_tools"].pop(stale_id, None)
+                if _tool_progress_enabled(csid) or _tool_lifecycle_required_for_ui(str(stale.get("name") or "")):
+                    _emit("tool.complete", csid, stale)
+    tool = {"name": tool_name, "tool_id": tool_id,
+            "args": payload.get("tool_args") if isinstance(payload.get("tool_args"), dict) else {}}
+    if preview := str(payload.get("tool_preview") or payload.get("text") or ""):
+        tool["preview"] = preview
+    if not _tool_progress_enabled(csid) and not _tool_lifecycle_required_for_ui(tool_name):
+        return
+    st.setdefault("open_tools", {})[tool_id] = tool
+    _emit("tool.start", csid, dict(tool))
+
+
+def _child_tool_completed(st: dict, payload: dict, csid: str) -> None:
+    """Settle the frame this call id opened, carrying its duration into the completion."""
+    tool_id = str(payload.get("tool_call_id") or "")
+    tool = st["open_tools"].pop(tool_id, None) if tool_id else None
+    if tool is None:
+        return
+    if payload.get("duration_seconds") is not None:
+        tool["duration_s"] = payload["duration_seconds"]
+    if _tool_progress_enabled(csid) or _tool_lifecycle_required_for_ui(str(tool.get("name") or "")):
+        _emit("tool.complete", csid, tool)
+
+
+def _close_child_tools(st: dict, csid: str) -> None:
+    """A completing child closes every tool frame a lost completion left open."""
+    for tool in st.get("open_tools", {}).values():
+        if _tool_progress_enabled(csid) or _tool_lifecycle_required_for_ui(str(tool.get("name") or "")):
+            _emit("tool.complete", csid, tool)
+
+
 def _mirror_subagent_to_child(event_type: str, payload: dict, profile_home) -> None:
     child_key = str(payload.get("child_session_id") or "")
     if not child_key:
@@ -65,59 +117,26 @@ def _mirror_subagent_to_child(event_type: str, payload: dict, profile_home) -> N
         if not st["started"]:
             st["started"] = True
             _emit("message.start", csid)
-        # thinking/text/start (plain deltas: activity status, reply stream, the goal header) and
-        # reasoning (the child's provider reasoning — only when that window shows reasoning).
         if event_type in _CHILD_DELTA_EVENTS:
-            if text:
-                mapped = _CHILD_DELTA_EVENTS[event_type]
-                if mapped == "reasoning.delta" and not _session_show_reasoning(csid):
-                    return
-                _emit(mapped, csid, {"text": f"{text}\n" if event_type == "subagent.start" else text})
-            return
-        if event_type not in ("subagent.tool", "subagent.tool.completed", "subagent.complete"):
+            _mirror_child_delta(event_type, text, csid)
             return
         if event_type == "subagent.tool.completed":
-            tool_id = str(payload.get("tool_call_id") or "")
-            tool = st["open_tools"].pop(tool_id, None) if tool_id else None
-            if tool is not None:
-                if payload.get("duration_seconds") is not None:
-                    tool["duration_s"] = payload["duration_seconds"]
-                if _tool_progress_enabled(csid) or _tool_lifecycle_required_for_ui(str(tool.get("name") or "")):
-                    _emit("tool.complete", csid, tool)
+            _child_tool_completed(st, payload, csid)
             return
         if event_type == "subagent.tool":
-            st["seq"] += 1
-            tool_name = str(payload.get("tool_name") or "tool")
-            tool_id = str(payload.get("tool_call_id") or f"submirror:{child_key}:{st['seq']}")
-            if not payload.get("tool_call_id"):
-                # Older relays have no stable id or completion frame. Keep their historical
-                # one-open-tool projection; current relays may run calls concurrently and
-                # close them by their exact id below.
-                for stale_id, stale in list(st["open_tools"].items()):
-                    if stale_id.startswith(f"submirror:{child_key}:"):
-                        st["open_tools"].pop(stale_id, None)
-                        if _tool_progress_enabled(csid) or _tool_lifecycle_required_for_ui(str(stale.get("name") or "")):
-                            _emit("tool.complete", csid, stale)
-            tool = {"name": tool_name, "tool_id": tool_id,
-                    "args": payload.get("tool_args") if isinstance(payload.get("tool_args"), dict) else {}}
-            if preview := str(payload.get("tool_preview") or payload.get("text") or ""):
-                tool["preview"] = preview
-            if not _tool_progress_enabled(csid) and not _tool_lifecycle_required_for_ui(tool_name):
-                return
-            st.setdefault("open_tools", {})[tool_id] = tool
-            _emit("tool.start", csid, dict(tool))
-        else:
-            for tool in st.get("open_tools", {}).values():
-                if _tool_progress_enabled(csid) or _tool_lifecycle_required_for_ui(str(tool.get("name") or "")):
-                    _emit("tool.complete", csid, tool)
-            summary = str(payload.get("summary") or payload.get("text") or "")
-            # A completed child may summarize an HTTP response. Preserve its success
-            # verdict so Desktop does not mistake "HTTP 200 OK" for a provider failure.
-            terminal = {"text": summary}
-            if payload.get("status") == "completed":
-                terminal["status"] = "complete"
-            _emit("message.complete", csid, terminal)
-            _child_mirrors.pop(key, None)
+            _child_tool_start(st, payload, child_key, csid)
+            return
+        if event_type != "subagent.complete":
+            return
+        _close_child_tools(st, csid)
+        summary = str(payload.get("summary") or payload.get("text") or "")
+        # A completed child may summarize an HTTP response. Preserve its success
+        # verdict so Desktop does not mistake "HTTP 200 OK" for a provider failure.
+        terminal = {"text": summary}
+        if payload.get("status") == "completed":
+            terminal["status"] = "complete"
+        _emit("message.complete", csid, terminal)
+        _child_mirrors.pop(key, None)
 
 
 def _agent_presentation_enabled(sid: str, *, diagnostic: bool) -> bool:
