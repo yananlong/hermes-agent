@@ -1252,10 +1252,7 @@ export function useSessionActions({
 
       const provisional = provisionalTranscriptPaint(
         storedSessionId,
-        // An explicitly captured owner proves the cache scope, so a linked-ish guess
-        // (no list row yet) must not suppress the exact provisional paint; the resolved
-        // row still clears the view if the thread really is native.
-        () => isCurrentResume() && !resumedSameSelectedSession && !(linkedForResume && !capturedOwner) && !takeWarmCache()
+        () => isCurrentResume() && !resumedSameSelectedSession && !(linkedForResume && !capturedOwner) && !takeWarmCache()  // a captured owner proves the cache scope
       )
 
       const listedStored = ownerLookupSessionRows().find(session => sessionMatchesStoredId(session, storedSessionId))
