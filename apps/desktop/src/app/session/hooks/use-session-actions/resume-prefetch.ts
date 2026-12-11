@@ -30,6 +30,11 @@ export interface PrefetchAgainstAttach {
   readError: unknown
 }
 
+/** The profile a captured resume scope names, for the post-attach page guard. */
+export function resumeScopeProfile(scope: ProfileScope | undefined): string | undefined {
+  return typeof scope === 'string' ? scope : scope?.profile || undefined
+}
+
 function assertAttachedPageIdentity(
   page: null | SessionMessagesResponse,
   linkedIdentity: string | undefined,

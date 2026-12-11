@@ -204,7 +204,7 @@ import {
   takeWarmSessionCache
 } from './resume-owner'
 import { preferredResumeMessages } from './resume-preferred-messages'
-import { coldTranscriptPrefetch, prefetchAgainstAttach, startHoistedTranscriptPrefetch } from './resume-prefetch'
+import { coldTranscriptPrefetch, prefetchAgainstAttach, resumeScopeProfile, startHoistedTranscriptPrefetch } from './resume-prefetch'
 import { projectResumedPrompts } from './resume-prompt-projection'
 import {
   livePromptStreamId,
@@ -255,35 +255,6 @@ import {
 // How long we keep creatingSessionRef after create/fork navigate before giving up
 // if the router never lands on the pending stored id (stuck navigate / lost race).
 const CREATE_GUARD_RELEASE_MS = 3_000
-
-interface ColdResumePrefetch {
-  authoritativeSnapshot: boolean | undefined
-  hoisted: ReturnType<typeof startHoistedTranscriptPrefetch>
-  linkedCodex: boolean
-  scope: Parameters<typeof coldTranscriptPrefetch>[2]
-  storedSessionId: string
-  watchWindow: boolean
-}
-
-/**
- * The REST read a resume starts beside its attach. A linked Codex thread's
- * transcript lives in Codex, not in this session's rows, so it gets no ordinary
- * read here (the attach establishes the native identity instead).
- */
-function coldResumePrefetch(params: ColdResumePrefetch): null | Promise<SessionMessagesResponse> {
-  if (params.linkedCodex) {
-    return null
-  }
-
-  const cold = coldTranscriptPrefetch(params.storedSessionId, params.hoisted, params.scope, {
-    authoritativeSnapshot: params.authoritativeSnapshot,
-    watchWindow: params.watchWindow
-  })
-
-  // The settlement needs a page, not a maybe: a hoisted read that came back
-  // empty (no owner yet) is retried on the resolved scope.
-  return cold ? cold.then(page => page ?? getLatestSessionMessages(params.storedSessionId, params.scope)) : null
-}
 
 export function useSessionActions({
   activeSessionId,
@@ -1982,14 +1953,22 @@ export function useSessionActions({
         // max(prefetch, resume) instead of their sum. The prefetch paints the
         // transcript as soon as it lands; the RPC binds the runtime id.
         // Watch windows skip the prefetch — lazy resume attaches the live mirror.
-        const prefetchPromise = coldResumePrefetch({
-          authoritativeSnapshot: options?.authoritativeSnapshot,
-          hoisted: hoistedColdPrefetch,
-          linkedCodex,
-          scope: sessionRestScope,
-          storedSessionId,
-          watchWindow
-        })
+        const coldPrefetchFor = () => {
+          // A linked Codex thread's transcript lives in Codex, not in this session's rows: it
+          // gets no ordinary REST read here (the attach below establishes the native identity).
+          const cold = linkedCodex
+            ? null
+            : coldTranscriptPrefetch(storedSessionId, hoistedColdPrefetch, sessionRestScope, {
+                authoritativeSnapshot: options?.authoritativeSnapshot, watchWindow
+              })
+          // The settlement below needs a page, not a maybe: a hoisted read that came back empty
+          // (no owner yet) is retried on the resolved scope, as upstream's own resume path does.
+          return cold
+            ? cold.then(page => page ?? getLatestSessionMessages(storedSessionId, sessionRestScope))
+            : null
+        }
+
+        const prefetchPromise = coldPrefetchFor()
 
         let resumeRuntimeBaselineMessages: ChatMessage[] = []
         const resumeStartedAt = Date.now() / 1000
@@ -2075,10 +2054,7 @@ export function useSessionActions({
           prefetch: prefetchPromise,
           readAgain: () => getLatestSessionMessages(storedSessionId, sessionRestScope),
           replayBarrier: () => (viewRuntimeId ? pendingSessionReplay(viewRuntimeId) : undefined),
-          resume: resumePromise,
-          refreshAfterAttach: options?.authoritativeSnapshot,
-          expectedProfile:
-            typeof sessionRestScope === 'string' ? sessionRestScope : sessionRestScope?.profile || undefined
+          resume: resumePromise, refreshAfterAttach: options?.authoritativeSnapshot, expectedProfile: resumeScopeProfile(sessionRestScope)
         })
 
         const attached = settled.attached
