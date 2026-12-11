@@ -9,6 +9,7 @@ import { dedupeGeneratedImageEchoesInParts } from '@/lib/generated-images'
 import { isTodoToolName } from '@/lib/todos'
 import type { MessageReaction, SessionMessage } from '@/types/hermes'
 
+import { nativeRowKey, nativeRowMessageId } from './native-row-id'
 import {
   assistantTextPart,
   chatMessageText,
@@ -42,13 +43,20 @@ const CONTEXT_REF_RE = /@(file|folder|url|image|tool|terminal):(?:"[^"\n]+"|'[^'
 function persistedImageRefs(text: string) {
   const suffix = /\n\n((?:\[Image attached(?: at)?: [^\n]+\]\n)+)((?:\[screenshot\](?:\n|$))+)$/.exec(text)
 
-  if (!suffix) { return extractImageRefs(text) }
+  if (!suffix) {
+    return extractImageRefs(text)
+  }
   const paths = [...suffix[1].matchAll(/^\[Image attached(?: at)?: (.+)\]$/gm)].map(match => match[1])
 
-  if (paths.length !== suffix[2].split('[screenshot]').length - 1) { return extractImageRefs(text) }
+  if (paths.length !== suffix[2].split('[screenshot]').length - 1) {
+    return extractImageRefs(text)
+  }
   const extracted = extractImageRefs(text.slice(0, suffix.index))
 
-  return { cleanedText: extracted.cleanedText, refs: [...extracted.refs, ...paths.map(path => `@image:${formatRefValue(path)}`)] }
+  return {
+    cleanedText: extracted.cleanedText,
+    refs: [...extracted.refs, ...paths.map(path => `@image:${formatRefValue(path)}`)]
+  }
 }
 
 // Gateway routing note for Discord turns (gateway/run_inbound.py::discord_triggering_note).
@@ -338,9 +346,7 @@ function contentRefusedNotice(metadata: SessionMessage['display_metadata']): str
 // The spreadable contentRefused field for a hydrated row: present only on a
 // retained safety-refused turn, carrying its notice when the backend supplied
 // one. Extracted so toChatMessages keeps its complexity within the ratchet.
-function contentRefusedField(
-  message: SessionMessage
-): { contentRefused: { notice?: string } } | Record<string, never> {
+function contentRefusedField(message: SessionMessage): { contentRefused: { notice?: string } } | Record<string, never> {
   if (message.display_kind !== CONTENT_REFUSED_DISPLAY_KIND) {
     return {}
   }
@@ -392,9 +398,53 @@ function foldIntoToolBubble(
 ): void {
   bubble.parts = [...bubble.parts, ...parts]
   bubble.durableComplete = durableComplete
+  appendNativeSourceRows(bubble, message.codex_native_row_id ? [message.codex_native_row_id] : [])
 
   if (messageInterrupted(message.display_metadata)) {
     bubble.interrupted = true
+  }
+}
+
+/** Keep the native rows a folded bubble represents in their source order. */
+function appendNativeSourceRows(message: ChatMessage, rowIds: string[]): void {
+  if (!rowIds.length) {
+    return
+  }
+
+  const nativeRowIds = [...new Set([...(message.nativeRowIds ?? []), ...rowIds.map(nativeRowKey)])]
+
+  message.nativeRowIds = nativeRowIds
+
+  if (message.rowId === undefined) {
+    message.id = nativeRowMessageId(nativeRowIds[0])
+  }
+}
+
+function storedToolPartWithNativeSource(message: SessionMessage, index: number): ChatMessagePart {
+  const part = storedToolMessagePart(message, index)
+
+  return message.codex_native_row_id ? { ...part, sourceNativeRowId: nativeRowKey(message.codex_native_row_id) } : part
+}
+
+function attachStoredSourceIdentity(
+  parts: ChatMessagePart[],
+  message: SessionMessage,
+  rowId: number | undefined
+): void {
+  if (message.codex_native_row_id) {
+    const nativeRowId = nativeRowKey(message.codex_native_row_id)
+
+    for (let partIndex = 0; partIndex < parts.length; partIndex += 1) {
+      parts[partIndex] = { ...parts[partIndex], sourceNativeRowId: nativeRowId }
+    }
+  }
+
+  if (rowId !== undefined) {
+    for (const part of parts) {
+      if (part.type === 'text') {
+        part.sourceRowId = rowId
+      }
+    }
   }
 }
 
@@ -480,7 +530,6 @@ function timelineDisplayContent(message: SessionMessage, content: string): strin
   return content
 }
 
-
 // Legacy linked-Codex rows persisted the subagent-activity marker inline in the reply
 // text (pre-dating the event projector). Split it into text and activity tool parts so
 // those threads still render their nested agent activity (see codex-subagent-activity.ts).
@@ -515,6 +564,7 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
   // tool parts id as codex:<row> so a native transcript page anchors on the same
   // row the backend stored (linked threads read pages by native row id).
   let pendingNativeRowId: string | undefined
+  let pendingNativeRowIds: string[] = []
   // Backend rows the pending batch stands for. The fold merges a turn's tool
   // rows into one message, and the store's older-page offset is counted in
   // backend rows, so the folded message has to report how many it covers
@@ -557,7 +607,22 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
     pendingToolParts = []
     pendingToolTimestamp = undefined
     pendingNativeRowId = undefined
+    pendingNativeRowIds = []
     pendingToolRows = 0
+  }
+
+  const notePendingNativeRow = (message: SessionMessage) => {
+    const rowId = message.codex_native_row_id ? nativeRowKey(message.codex_native_row_id) : undefined
+
+    if (!rowId) {
+      return
+    }
+
+    pendingNativeRowId ??= rowId
+
+    if (!pendingNativeRowIds.includes(rowId)) {
+      pendingNativeRowIds.push(rowId)
+    }
   }
 
   /** Attribute `rows` backend rows to a folded message (absent field means one). */
@@ -634,6 +699,7 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
 
     wentOn(active)
     active.parts = [...active.parts, ...parts]
+    appendNativeSourceRows(active, pendingNativeRowIds)
     active.durableComplete = false
     active.timestamp = earliestTimestamp(active.timestamp, timestamp, ...parts.map(part => part.timestamp))
     absorbRows(active, pendingToolRows)
@@ -652,6 +718,7 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
         role: 'assistant',
         parts: pendingToolParts,
         durableComplete: false,
+        ...(pendingNativeRowIds.length ? { nativeRowIds: [...pendingNativeRowIds] } : {}),
         ...(pendingToolRows > 1 ? { serverRowSpan: pendingToolRows } : {}),
         timestamp: pendingToolTimestamp
       })
@@ -691,9 +758,9 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
 
     if (message.role === 'tool') {
       if (isTodoToolName(message.tool_name) && !pairedTodoResult(message)) {
-        pendingToolParts = [...pendingToolParts, storedToolMessagePart(message, index)]
+        pendingToolParts = [...pendingToolParts, storedToolPartWithNativeSource(message, index)]
         pendingToolTimestamp ??= message.timestamp
-        pendingNativeRowId ??= message.codex_native_row_id
+        notePendingNativeRow(message)
         pendingToolRows += 1
 
         return
@@ -703,6 +770,7 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
 
       if (updatedPendingToolParts) {
         pendingToolParts = updatedPendingToolParts
+        notePendingNativeRow(message)
         pendingToolRows += 1
 
         return
@@ -712,9 +780,9 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
         return
       }
 
-      pendingToolParts = [...pendingToolParts, storedToolMessagePart(message, index)]
+      pendingToolParts = [...pendingToolParts, storedToolPartWithNativeSource(message, index)]
       pendingToolTimestamp ??= message.timestamp
-      pendingNativeRowId ??= message.codex_native_row_id
+      notePendingNativeRow(message)
       pendingToolRows += 1
 
       return
@@ -741,7 +809,8 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
     // optimistic composer already uses) and render them via the dedicated
     // attachments row below the bubble instead. The leading `@file:` block
     // (attached files, large pastes) moves there too, for the same parity.
-    const imageRefExtraction = displayRole === 'user' && rawDisplayContent ? persistedImageRefs(rawDisplayContent) : null
+    const imageRefExtraction =
+      displayRole === 'user' && rawDisplayContent ? persistedImageRefs(rawDisplayContent) : null
     const fileRefExtraction = imageRefExtraction ? splitLeadingAttachmentRefs(imageRefExtraction.cleanedText) : null
     const displayContent = fileRefExtraction ? fileRefExtraction.text : rawDisplayContent
     const liftedRefs = [...(fileRefExtraction?.refs ?? []), ...(imageRefExtraction?.refs ?? [])]
@@ -796,13 +865,7 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
       )
     }
 
-    if (rowId !== undefined) {
-      for (const part of parts) {
-        if (part.type === 'text') {
-          part.sourceRowId = rowId
-        }
-      }
-    }
+    attachStoredSourceIdentity(parts, message, rowId)
 
     if (!parts.length && !extractedAttachmentRefs?.length) {
       if (message.role === 'assistant') {
@@ -822,12 +885,14 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
     if (isToolOnlyAssistant) {
       pendingToolParts = [...pendingToolParts, ...parts]
       pendingToolTimestamp ??= message.timestamp
+      notePendingNativeRow(message)
       pendingToolRows += 1
 
       return
     }
 
     let pendingAbsorbedRows = 0
+    let pendingAbsorbedNativeRowIds: string[] = []
 
     // A machine notice stored as an assistant row (the failed-turn boundary) is
     // Hermes speaking: it must not join the tool-call reply it follows.
@@ -836,6 +901,7 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
         if (!appendPartsToActiveAssistant(pendingToolParts, message.timestamp ?? pendingToolTimestamp)) {
           parts.unshift(...pendingToolParts)
           pendingAbsorbedRows = pendingToolRows
+          pendingAbsorbedNativeRowIds = [...pendingNativeRowIds]
         }
 
         clearPendingTools()
@@ -874,14 +940,24 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
     const reactions = messageReactions(message.display_metadata)
 
     const contentRefused = contentRefusedField(message)
+    const nativeRowIds = [
+      ...new Set([
+        ...pendingAbsorbedNativeRowIds,
+        ...(message.codex_native_row_id ? [nativeRowKey(message.codex_native_row_id)] : [])
+      ])
+    ]
+    const messageId = nativeRowIds.length
+      ? nativeRowMessageId(nativeRowIds[0])
+      : `${message.timestamp || Date.now()}-${index}-${displayRole}`
 
     // Gateway resume names the durable row id `row_id`; the REST transcript
     // prefetch ships the same messages.id as a numeric `id`. Either one lets
     // reactions address this exact row later.
     result.push({
-      id: `${message.timestamp || Date.now()}-${index}-${displayRole}`,
+      id: messageId,
       role: displayRole,
       parts,
+      ...(nativeRowIds.length ? { nativeRowIds } : {}),
       ...(message.role === 'assistant' && durableComplete !== undefined ? { durableComplete } : {}),
       ...(message.display_kind === 'async_delegation_complete' || message.display_kind === 'process_complete'
         ? { asyncResult: asyncResultBody(displayContentForMessage(message.role, message.content || content)) }

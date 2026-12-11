@@ -350,7 +350,7 @@ class CLIChatTurnMixin:
             _img_provider = (_split_model_config_default(self.provider)[1]
                              if isinstance(self.provider, dict) else str(self.provider or ""))
             _img_mode = decide_image_input_mode_for_agent(
-                self.agent, _img_provider.strip(), _img_model.strip(), load_config(),
+                self.agent, _img_provider.strip(), _img_model.strip(), load_config(),  # ty: ignore[missing-attribute]  # attribute on the composed CLI class
                 requested_provider=(self.requested_provider or "").strip(),
             )
         except Exception as _img_exc:

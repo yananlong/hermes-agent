@@ -223,7 +223,7 @@ export function tailStateFromPage(
       native: {
         identity: page.native_history.identity,
         cursor: page.native_history.next_cursor,
-        latestIds: page.messages.flatMap(row => row.codex_native_row_id ? [row.codex_native_row_id] : [])
+        latestIds: page.messages.flatMap(row => (row.codex_native_row_id ? [row.codex_native_row_id] : []))
       }
     }
   }
@@ -330,18 +330,17 @@ export function recordTranscriptTail(
   const existing = $transcriptTailBySessionId.get()[key]
 
   // Refreshing the newest page must not move the cursor past older pages
-  // already loaded. Native cursors remain anchored when new turns append.
+  // already loaded. Native latest cursors remain valid as turns append, even
+  // when the newest page no longer overlaps the page that issued the cursor.
   if (existing?.native && page.native_history) {
-    const latestIds = page.messages.flatMap(row => row.codex_native_row_id ? [row.codex_native_row_id] : [])
-    const oldIds = new Set(existing.native.latestIds)
-    const noOverlap = existing.native.identity !== page.native_history.identity ||
-      (latestIds.length > 0 && oldIds.size > 0 && !latestIds.some(id => oldIds.has(id)))
+    const latestIds = page.messages.flatMap(row => (row.codex_native_row_id ? [row.codex_native_row_id] : []))
+    const identityChanged = existing.native.identity !== page.native_history.identity
     setTranscriptTailEntry(key, {
       ...existing,
       native: {
         ...existing.native,
-        latestIds: noOverlap ? existing.native.latestIds : latestIds,
-        ...(noOverlap ? { error: 'changed' as const } : {})
+        latestIds: latestIds.length && !identityChanged ? latestIds : existing.native.latestIds,
+        ...(identityChanged ? { error: 'changed' as const } : {})
       }
     })
     return

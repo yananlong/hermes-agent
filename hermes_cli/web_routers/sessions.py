@@ -7,6 +7,8 @@ helpers are reached via the late-binding seam so monkeypatching keeps working.
 """
 
 import asyncio
+import base64
+import binascii
 import contextlib
 import contextvars
 import functools
@@ -1055,6 +1057,116 @@ def _history_session_id(store, sid: str, owner: str) -> tuple[str, str]:
     return sid, sid
 
 
+def _codex_linked_thread_id(store, session_id: str) -> Optional[str]:
+    """Return the native thread ID, failing closed if linked state lacks its reader."""
+    try:
+        from hermes_cli.codex_linked_history import linked_thread_id
+    except ModuleNotFoundError as exc:
+        if exc.name == "hermes_cli.codex_linked_history":
+            row = store.sessions.get(session_id)
+            config = getattr(row, "model_config", None)
+            if (getattr(row, "model_config_corrupt", False)
+                    or (isinstance(config, dict)
+                        and {"codex_linked_thread", "codex_thread_id"} & config.keys())):
+                raise RuntimeError("Linked Codex history reader is unavailable") from exc
+            return None
+        raise
+    return linked_thread_id(store, session_id)
+
+
+_LINKED_CURSOR_PREFIX = "lc1."
+_LINKED_CURSOR_MAX_CHARS = 512
+
+
+def _linked_history_tag(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _linked_codex_next_cursor(*, read_sid: str, thread_id: str, view: TranscriptView,
+                              next_offset: int, has_more: bool) -> Optional[str]:
+    if not has_more:
+        return None
+    if type(next_offset) is not int or not 1 <= next_offset < (1 << 63):
+        raise ValueError("Invalid linked Codex cursor offset")
+    payload = ["lc1", next_offset, _linked_history_tag(read_sid),
+               _linked_history_tag(thread_id), view.value]
+    encoded = base64.urlsafe_b64encode(
+        json.dumps(payload, separators=(",", ":")).encode("utf-8")).decode("ascii").rstrip("=")
+    token = _LINKED_CURSOR_PREFIX + encoded
+    if len(token) > _LINKED_CURSOR_MAX_CHARS:
+        raise ValueError("Linked Codex cursor exceeds the safe size limit")
+    return token
+
+
+def _linked_cursor_offset(token: Optional[str], *, read_sid: str, thread_id: str,
+                          view: TranscriptView) -> Optional[int]:
+    """Decode a linked-only cursor and return its tail-relative visible-row offset.
+
+    For a linked transcript, the encoded offset is the number of newer visible rows to skip. The
+    opaque token binds it to the owner-authorized physical session, native thread, and view.
+    """
+    if token is None:
+        return None
+    if (not isinstance(token, str) or not token.startswith(_LINKED_CURSOR_PREFIX)
+            or len(token) > _LINKED_CURSOR_MAX_CHARS):
+        raise HTTPException(status_code=400, detail="invalid linked before_cursor")
+    encoded = token[len(_LINKED_CURSOR_PREFIX):]
+    try:
+        padded = encoded + "=" * (-len(encoded) % 4)
+        raw = base64.b64decode(padded.encode("ascii"), altchars=b"-_", validate=True)
+        payload = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeError, binascii.Error):
+        raise HTTPException(status_code=400, detail="invalid linked before_cursor") from None
+    if (not isinstance(payload, list) or len(payload) != 5 or payload[0] != "lc1"
+            or type(payload[1]) is not int or not 1 <= payload[1] < (1 << 63)
+            or not isinstance(payload[2], str) or not isinstance(payload[3], str)
+            or not isinstance(payload[4], str)):
+        raise HTTPException(status_code=400, detail="invalid linked before_cursor")
+    if payload[4] != view.value:
+        raise HTTPException(status_code=400, detail="before_cursor view does not match include_compacted")
+    if (payload[2] != _linked_history_tag(read_sid)
+            or payload[3] != _linked_history_tag(thread_id)):
+        raise HTTPException(status_code=400, detail="before_cursor does not belong to this linked session")
+    return payload[1]
+
+
+def _read_linked_codex_history_page(read_window, thread_id: str, *, session_id: str,
+                                    model: Optional[str], platform: str, profile_home,
+                                    session_db, limit: int, offset: int,
+                                    latest: bool) -> tuple[list[dict], bool, int]:
+    """Read one native window and determine whether an older visible row remains.
+
+    A one-row probe handles pages cut short by the native byte budget. The extra row on a full
+    request is removed from the oldest edge, so returned rows remain chronological and bounded by
+    ``limit``.
+    """
+    if limit == 0:
+        return [], False, offset
+    kwargs = {
+        "session_id": session_id, "model": model, "profile_home": profile_home,
+        "latest": latest, "session_db": session_db, "platform": platform,
+    }
+    requested = limit + 1 if latest else limit
+    rows = read_window(thread_id, limit=requested, offset=offset, **kwargs)
+    if not isinstance(rows, list):
+        raise ValueError("Codex returned an invalid history window")
+    if not latest:
+        return rows[:limit], False, offset
+
+    if len(rows) > limit:
+        page_rows = rows[-limit:]
+        has_more = True
+    else:
+        page_rows = rows
+        if not page_rows:
+            return [], False, offset
+        probe = read_window(thread_id, limit=1, offset=offset + len(page_rows), **kwargs)
+        if not isinstance(probe, list):
+            raise ValueError("Codex returned an invalid history window")
+        has_more = bool(probe)
+    return page_rows, has_more, offset + len(page_rows)
+
+
 @manage_router.get("/api/sessions/{session_id}/messages")
 async def get_session_messages(
     session_id: str, profile: Optional[str] = None, limit: Optional[int] = Query(None, ge=0),
@@ -1064,8 +1176,11 @@ async def get_session_messages(
     before_cursor: Optional[str] = None):
     if order not in (None, "oldest", "latest"):
         raise HTTPException(status_code=400, detail="order must be one of: oldest, latest")
+    if before_cursor is not None and order == "oldest":
+        raise HTTPException(status_code=400, detail="before_cursor is incompatible with order=oldest")
+    if before_cursor is not None and offset > 0:
+        raise HTTPException(status_code=400, detail="before_cursor is incompatible with offset")
     view = TranscriptView.DISPLAY if include_compacted else TranscriptView.ACTIVE
-    parsed_cursor = _parse_before_cursor(before_cursor, order=order, offset=offset, view=view)
 
     def _read(store):
         sid = _resolve_session_id(store, session_id)
@@ -1075,39 +1190,48 @@ async def get_session_messages(
         sid, read_sid = _history_session_id(store, sid, _serving_profile(profile))
         # Always page (an omitted limit used to load whole transcripts). Explicit
         # pagination anchors at the start; the default view is the latest page.
-        default_page = limit is None and parsed_cursor is None
-        latest_page = order == "latest" or parsed_cursor is not None or (order is None and default_page)
+        default_page = limit is None and before_cursor is None
+        latest_page = order == "latest" or before_cursor is not None or (order is None and default_page)
         _limit = 500 if limit is None else min(limit, 500)
-        # Resolving WHICH linked row this is can itself refuse (a damaged model_config, a flag
-        # without its native id). That refusal belongs inside the endpoint's typed error surface:
-        # outside it, it escaped as a bare 500 and the client had no way to read it as "this
-        # session's history lives in another tool".
+        owner = _serving_profile(profile)
+        read_owner = store.sessions.get(read_sid)
+        if read_owner is None or read_owner.profile_name not in (None, owner):
+            raise HTTPException(status_code=404, detail=_NOT_FOUND)
         try:
-            from hermes_cli.codex_linked_history import linked_thread_id
-            thread_id = linked_thread_id(store, sid)
-            foreign = None if thread_id else _linked_foreign_history_source(store, sid)
+            # Linked metadata belongs to the physical session that owns the transcript.
+            thread_id = _codex_linked_thread_id(store, read_sid)
+            foreign = None if thread_id else _linked_foreign_history_source(store, read_sid)
         except Exception as exc:
             _log.warning("Unable to resolve the linked history of session %s: %s", sid, exc)
             raise HTTPException(
                 status_code=503, detail="Unable to load the linked history of this session") from exc
         if thread_id:
             try:
-                from tui_gateway.server import _session_profile_runtime_scope
+                from tui_gateway.server import _session_profile_runtime_scope  # ty: ignore[missing-module-member]  # published by model_switch.register(bind_module)
                 from gateway.session_linked_codex import read_display_history_window
-                owner_row = store.sessions.get(sid)
+                cursor_offset = _linked_cursor_offset(
+                    before_cursor, read_sid=read_sid, thread_id=thread_id, view=view)
+                native_offset = offset if cursor_offset is None else cursor_offset
                 owning_home = _history_profile_home(profile)
-                with _session_profile_runtime_scope({"profile_home": _history_profile_home(profile)}):
-                    # Page the native trace itself so oversized threads can be loaded
-                    # window by window instead of failing the full-read byte budget.
-                    messages = read_display_history_window(
-                        thread_id, session_id=sid, model=owner_row.model if owner_row is not None else None, profile_home=owning_home,
-                        limit=_limit, offset=offset, latest=latest_page, session_db=store,
-                        platform=owner_row.source if owner_row else "")
+                with _session_profile_runtime_scope({"profile_home": owning_home}):
+                    messages, has_more, next_offset = _read_linked_codex_history_page(
+                        read_display_history_window, thread_id, session_id=read_sid,
+                        model=read_owner.model, platform=read_owner.source or "", profile_home=owning_home,
+                        session_db=store, limit=_limit, offset=native_offset, latest=latest_page)
+            except HTTPException:
+                raise
             except Exception as exc:
                 _log.warning("Unable to load linked Codex history for session %s: %s", sid, exc)
                 raise HTTPException(status_code=503, detail="Unable to load linked Codex history") from exc
-            return sid, _limit, latest_page, messages, False, None
+            next_cursor = _linked_codex_next_cursor(
+                read_sid=read_sid, thread_id=thread_id, view=view,
+                next_offset=next_offset, has_more=has_more) if latest_page else None
+            return sid, _limit, latest_page, messages, has_more, next_cursor
+        if before_cursor is not None and before_cursor.startswith(_LINKED_CURSOR_PREFIX):
+            raise HTTPException(status_code=400, detail="linked before_cursor requires a linked Codex session")
         if foreign:
+            if before_cursor is not None:
+                raise HTTPException(status_code=400, detail="before_cursor is unavailable for linked foreign history")
             label, native_id, reader, pages_newest_first = foreign
             try:
                 messages = _read_linked_foreign_history(
@@ -1117,6 +1241,7 @@ async def get_session_messages(
                 _log.warning("Unable to load linked %s history for session %s: %s", label, sid, exc)
                 raise HTTPException(status_code=503, detail=f"Unable to load linked {label} history") from exc
             return sid, _limit, latest_page, messages, False, None
+        parsed_cursor = _parse_before_cursor(before_cursor, order=order, offset=offset, view=view)
         # Include compression-ancestor messages so the REST transcript
         # matches the gateway's session.resume (which uses
         # include_ancestors=True). Without this, the desktop's REST
@@ -1263,6 +1388,19 @@ async def get_session_message(
         if not sid:
             return None
         sid, read_sid = _history_session_id(store, sid, _serving_profile(profile))
+        owner = _serving_profile(profile)
+        read_owner = store.sessions.get(read_sid)
+        if read_owner is None or read_owner.profile_name not in (None, owner):
+            raise HTTPException(status_code=404, detail=_NOT_FOUND)
+        try:
+            thread_id = _codex_linked_thread_id(store, read_sid)
+        except Exception as exc:
+            _log.warning("Unable to resolve linked Codex history for session %s: %s", sid, exc)
+            raise HTTPException(status_code=503, detail="Unable to load linked Codex history") from exc
+        if thread_id:
+            raise HTTPException(
+                status_code=409,
+                detail="Single-message reads are unavailable for linked Codex history")
         row = store.messages.read_display_message(read_sid, message_id, include_lineage=True)
         if row is None:
             return None

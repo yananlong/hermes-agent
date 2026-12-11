@@ -603,6 +603,23 @@ export function SessionTilePane({ storedSessionId }: { storedSessionId: string }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [gatewayOpen, storedSessionId])
 
+  const onRetryTileError = useCallback(() => {
+    const delegate = sessionTileDelegate()
+
+    if (!delegate) {
+      return
+    }
+
+    void delegate
+      .resumeTile(storedSessionId, { authoritativeSnapshot: true })
+      .then(nextRuntimeId => patchSessionTile(storedSessionId, { error: undefined, runtimeId: nextRuntimeId }))
+      .catch(error =>
+        patchSessionTile(storedSessionId, {
+          error: error instanceof Error ? error.message : String(error)
+        })
+      )
+  }, [storedSessionId])
+
   if (tile?.error) {
     return (
       <div className="grid h-full place-items-center p-4">
@@ -612,7 +629,7 @@ export function SessionTilePane({ storedSessionId }: { storedSessionId: string }
             {portal ? t.desktop.sessionOpenFailed : "Couldn't open this session"}
           </div>
           <div className="break-words text-(--ui-text-quaternary)">{tile.error}</div>
-          <Button onClick={() => patchSessionTile(storedSessionId, { error: undefined })} size="sm" variant="outline">
+          <Button onClick={onRetryTileError} size="sm" variant="outline">
             {portal ? t.common.retry : 'Retry'}
           </Button>
         </div>

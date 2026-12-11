@@ -190,7 +190,7 @@ def test_a_linked_row_is_never_the_canonical_bot_chat(plain_authority, kind, fla
     from gateway.platforms.api_server_bot_chat import bot_chat_tip
     from gateway.session_bot import displaceable_bot_chat
     from gateway.session_local_migration import bot_chat_row
-    from tools.bot_live_delivery import _bot_chat_tip
+    from bots.live_delivery import _bot_chat_tip
     from tui_gateway.agent_factory import _row_follows_profile
     from tui_gateway.methods_profiles import _canonical_session_row
 

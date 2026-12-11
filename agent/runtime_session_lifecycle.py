@@ -64,8 +64,8 @@ class RuntimeSessionLifecycleMixin:
 
     def update_linked_codex_model(self, session_id, model, thread_id):
         """Publish the resumed native model through the session owner's fenced receipt."""
-        self._session(session_id)
-        result = self._apply('session.linked_codex_model', {'model': model, 'thread_id': thread_id})
+        self._session(session_id)  # ty: ignore[missing-attribute]  # provided by RuntimeSessionStore
+        result = self._apply('session.linked_codex_model', {'model': model, 'thread_id': thread_id})  # ty: ignore[missing-attribute]  # provided by RuntimeSessionStore
         if result['value'] is not True:
             raise RuntimeError('The linked Codex thread changed while it was being resumed')
 

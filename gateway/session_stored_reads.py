@@ -54,6 +54,7 @@ _CURSOR_MAX_CHARS = 1024
 _INT_MAX = 2 ** 63
 # Reads retried while a page's read transaction ends early (each attempt is one bounded page).
 _STABLE_READS = 4
+_CODEX_NATIVE_ROW_ID_MAX_CHARS = 128
 TRANSCRIPT_FIELDS = frozenset({'session_id', 'profile', 'subagent_id', 'codex_subagent_thread_id',
                                'cursor', 'limit', 'order', 'inline_images'})
 
@@ -293,6 +294,12 @@ def _bounded(message, budget):
     marked ``truncated``. Every other field (reasoning, tool arguments, metadata) is dropped."""
     text = next((message[key] for key in ('text', 'content') if isinstance(message.get(key), str)), '')
     kept = {key: message[key] for key in _BOUNDED_KEYS if message.get(key) is not None}
+    native_row_id = message.get('codex_native_row_id')
+    if (isinstance(native_row_id, str) and native_row_id.startswith('codex:')
+            and 6 < len(native_row_id) <= _CODEX_NATIVE_ROW_ID_MAX_CHARS):
+        # Native transcript readers use this opaque key to reconcile page rows. Require its prefix
+        # and a short value so malformed stored data cannot defeat the page byte bound.
+        kept['codex_native_row_id'] = native_row_id
     kept['truncated'] = True
     chars = len(text)
     while True:

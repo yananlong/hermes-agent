@@ -521,7 +521,7 @@ def parse_vibe_output(stdout: str) -> VibeTurnOutput:
     if not entries:
         raise VibeOutputUnreadable("Vibe returned no message entries")
     if all(entry.created_at is not None for entry in entries):
-        entries.sort(key=lambda entry: entry.created_at)
+        entries.sort(key=lambda entry: entry.created_at or 0)
     turn_ids = [entry.turn_id for entry in entries if entry.turn_id]
     return VibeTurnOutput(entries=tuple(entries), session_ids=tuple(dict.fromkeys(session_ids)),
                           turn_id=turn_ids[-1] if turn_ids else None, shape=shape)

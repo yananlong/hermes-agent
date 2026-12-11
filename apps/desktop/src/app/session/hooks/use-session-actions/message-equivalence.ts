@@ -25,6 +25,7 @@ const _chatMessageFieldsExhaustive: {
 
 const COMPARED_FIELDS = [
   'rowId',
+  'nativeRowIds',
   'persistedTurn',
   'durableComplete',
   'recovered',
@@ -103,6 +104,10 @@ export function chatPartsEquivalent(aPart: ChatMessage['parts'][number], bPart: 
     return false
   }
 
+  if (aPart.sourceNativeRowId !== bPart.sourceNativeRowId) {
+    return false
+  }
+
   if (aPart.type === 'text' || aPart.type === 'reasoning') {
     if (aPart.sourceRowId !== bPart.sourceRowId) {
       return false
@@ -165,6 +170,13 @@ export function chatReactionsEquivalent(a: ChatMessage['reactions'], b: ChatMess
   )
 }
 
+function nativeRowIdsEquivalent(a: ChatMessage['nativeRowIds'], b: ChatMessage['nativeRowIds']): boolean {
+  const first = a ?? []
+  const second = b ?? []
+
+  return first.length === second.length && first.every((rowId, index) => rowId === second[index])
+}
+
 // Optional flags, unset meaning false. `interim` gates the action footer, so
 // flipping it must repaint (e.g. a previewed final settling onto a sealed
 // interim bubble restores the bar); `queuedTurnStarted` must reach the view's
@@ -193,6 +205,7 @@ export function chatMessagesEquivalent(a: ChatMessage, b: ChatMessage): boolean 
   if (
     a.id !== b.id ||
     a.rowId !== b.rowId ||
+    !nativeRowIdsEquivalent(a.nativeRowIds, b.nativeRowIds) ||
     !persistedTurnsEquivalent(a.persistedTurn, b.persistedTurn) ||
     a.role !== b.role ||
     a.durableComplete !== b.durableComplete ||
