@@ -71,10 +71,23 @@ describe('subagent events across an interrupted session', () => {
       true
     )
     deliver(subagentEvent('subagent.complete', { status: 'running', subagent_id: 'sa-1', task_index: 0 }), true)
+    deliver(subagentEvent('subagent.reasoning', { subagent_id: 'sa-1', text: 'late reasoning', task_index: 0 }), true)
 
     const row = $subagentsBySession.get()[sid]?.[0]
     expect(row?.status).toBe('running')
     expect(row?.stream).toHaveLength(0)
+    expect(row?.reasoning).toBe('')
+  })
+
+  it('routes parent reasoning events into the child reasoning buffer', () => {
+    deliver(
+      subagentEvent('subagent.reasoning', { subagent_id: 'sa-1', text: '  inspect first\n', task_index: 0 }),
+      false
+    )
+    deliver(subagentEvent('subagent.reasoning', { subagent_id: 'sa-1', text: 'then compare  ', task_index: 0 }), false)
+
+    const row = $subagentsBySession.get()[sid]?.[0]
+    expect(row?.reasoning).toBe('  inspect first\nthen compare  ')
   })
 
   it('a completion carrying no status stays behind the interrupted guard (fail closed, no zombie repaint)', () => {

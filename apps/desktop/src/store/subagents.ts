@@ -32,6 +32,9 @@ export interface SubagentProgress {
   inputTokens?: number
   outputTokens?: number
   toolCount?: number
+  /** Verbatim child reasoning deltas, bounded to the most recent 8 Ki UTF-16 code units. */
+  reasoning?: string
+  reasoningTruncated?: boolean
   filesRead: string[]
   filesWritten: string[]
   stream: SubagentStreamEntry[]
@@ -50,6 +53,7 @@ const TERMINAL: ReadonlySet<SubagentStatus> = new Set(['completed', 'failed', 'i
 const MAX_STREAM = 24
 const PREVIEW_MAX = 220
 const TOOL_PREVIEW_MAX = 96
+const MAX_REASONING_CHARS = 8 * 1024
 
 export const $subagentsBySession = atom<Record<string, SubagentProgress[]>>({})
 
@@ -213,6 +217,9 @@ function toProgress(payload: SubagentPayload, prev: SubagentProgress | undefined
   const status = asStatus(payload.status, eventType === 'subagent.complete')
   const tool = str(payload.tool_name)
   const stream = streamFromPayload(payload, status, eventType, at).reduce(appendStream, prev?.stream ?? [])
+  const reasoningDelta = eventType === 'subagent.reasoning' ? str(payload.text) : ''
+  const combinedReasoning = `${prev?.reasoning ?? ''}${reasoningDelta}`
+  const reasoningTruncated = prev?.reasoningTruncated === true || combinedReasoning.length > MAX_REASONING_CHARS
   const filesRead = strList(payload.files_read)
   const filesWritten = strList(payload.files_written)
 
@@ -233,6 +240,8 @@ function toProgress(payload: SubagentPayload, prev: SubagentProgress | undefined
     inputTokens: num(payload.input_tokens) ?? prev?.inputTokens,
     outputTokens: num(payload.output_tokens) ?? prev?.outputTokens,
     toolCount: num(payload.tool_count) ?? prev?.toolCount,
+    reasoning: reasoningTruncated ? combinedReasoning.slice(-MAX_REASONING_CHARS) : combinedReasoning,
+    reasoningTruncated,
     filesRead: filesRead.length ? filesRead : (prev?.filesRead ?? []),
     filesWritten: filesWritten.length ? filesWritten : (prev?.filesWritten ?? []),
     stream,
