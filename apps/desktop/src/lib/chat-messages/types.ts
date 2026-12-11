@@ -37,6 +37,8 @@ export interface TimelinePartMetadata {
   resultBytes?: number
   /** Full character length of the stored tool result before preview truncation. */
   resultChars?: number
+  /** Opaque native source occurrence, even when several linked-Codex rows share a bubble. */
+  sourceNativeRowId?: string
   /** A clarify row's tie to the session's live request, set by the transcript re-arm
    *  (`restorePendingClarifyToolCall`): the id of the request it bound to this row, or `''` on every
    *  other open clarify row it saw. Only the row carrying the live request's id renders it. */
@@ -110,6 +112,8 @@ export type ChatMessage = {
   attachmentRefs?: string[]
   /** Durable backend `messages.id`. Absent until the row is persisted. */
   rowId?: number
+  /** Opaque linked-Codex rows represented by this bubble, in transcript order. */
+  nativeRowIds?: string[]
   /** The send a stored prompt row holds (`display_metadata.submission_id`); its live copy's id is `user-<it>`. */
   submissionId?: string
   /** Backend transcript rows this message represents — the hydration fold

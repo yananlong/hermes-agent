@@ -5,6 +5,9 @@ const frontMainIfSelected = vi.fn((storedSessionId: string) => false)
 const openSessionTile = vi.fn()
 const reuseBlankDraftTile = vi.fn()
 const setSessionTileWorkspaceScope = vi.fn()
+const sessionTiles = { get: vi.fn(() => [] as Array<{ storedSessionId: string }>) }
+const resumeTile = vi.fn(async () => 'runtime-tile')
+const patchSessionTile = vi.fn()
 
 const focusedSessionWorkspaceScope = vi.fn<() => { workspaceMode: 'bots' | 'sessions'; workspaceOwnerKey?: string }>(
   () => ({ workspaceMode: 'sessions' })
@@ -23,7 +26,10 @@ vi.mock('@/store/session-states', () => ({
   focusOpenSession: (...args: unknown[]) => focusOpenSession(...args),
   frontMainIfSelected: (storedSessionId: string) => frontMainIfSelected(storedSessionId),
   openSessionTile: (...args: unknown[]) => openSessionTile(...args),
+  $sessionTiles: { get: () => sessionTiles.get() },
+  patchSessionTile: (...args: unknown[]) => patchSessionTile(...args),
   reuseBlankDraftTile: (...args: unknown[]) => reuseBlankDraftTile(...args),
+  sessionTileDelegate: () => ({ resumeTile }),
   setSessionTileWorkspaceScope: (...args: unknown[]) => setSessionTileWorkspaceScope(...args)
 }))
 
@@ -81,6 +87,9 @@ describe('openSession', () => {
     canOpenSessionWindow.mockReturnValue(true)
     workspaceIsPageGet.mockReturnValue(false)
     reuseBlankDraftTile.mockReset()
+    sessionTiles.get.mockReturnValue([])
+    resumeTile.mockClear()
+    patchSessionTile.mockClear()
     setSessionTileWorkspaceScope.mockReset()
     focusedSessionWorkspaceScope.mockReset()
     focusedSessionWorkspaceScope.mockReturnValue({ workspaceMode: 'sessions' })
@@ -287,6 +296,31 @@ describe('openSession', () => {
 
     expect($sessionResumeRequest.get()?.sessionId).toBe('s2')
     expect($sessionResumeRequest.get()?.sequence ?? 0).toBeGreaterThan(1)
+  })
+
+  it('opens a stack target as a tile without leaving a main-route resume request behind', () => {
+    $activeSessionId.set('runtime-main')
+    $selectedStoredSessionId.set('main-session')
+    focusOpenSession.mockReturnValue(null)
+
+    openSessionFromPicker('linked-session', navigate, 'stack')
+
+    expect($sessionResumeRequest.get()).toBeNull()
+    expect(openSessionTile).toHaveBeenCalledWith('linked-session', 'center', undefined, undefined, {
+      workspaceMode: 'sessions'
+    })
+  })
+
+  it('reattaches an already-open tile when the picker explicitly reselects it', () => {
+    $activeSessionId.set('runtime-main')
+    $selectedStoredSessionId.set('main-session')
+    sessionTiles.get.mockReturnValue([{ storedSessionId: 'linked-session' }])
+    focusOpenSession.mockReturnValue('tile')
+
+    openSessionFromPicker('linked-session', navigate, 'stack')
+
+    expect($sessionResumeRequest.get()).toBeNull()
+    expect(resumeTile).toHaveBeenCalledWith('linked-session', { refreshTranscript: true })
   })
 
   it('window pops out when the bridge supports it', () => {

@@ -80,8 +80,20 @@ export function sessionMessagesSignature(messages: SessionMessage[]): string {
   for (const m of messages) {
     hash = hashString(hash, m.role)
     hash = hashString(hash, String(m.timestamp ?? ''))
-    hash = hashString(hash, typeof m.content === 'string' ? m.content : (JSON.stringify(m.content) ?? ''))
+    hash = hashString(hash, m.codex_native_row_id ?? '')
+    hash = hashString(hash, signatureValue(m.content))
+    hash = hashString(hash, signatureValue(m.display_content))
+    hash = hashString(hash, signatureValue(m.text))
+    hash = hashString(hash, signatureValue(m.codex_message_items))
   }
 
   return `${messages.length}:${hash}`
+}
+
+function signatureValue(value: unknown): string {
+  if (typeof value === 'string') {
+    return value
+  }
+
+  return JSON.stringify(value) ?? ''
 }
