@@ -212,14 +212,24 @@ function streamFromPayload(
   return out
 }
 
+/** The child's verbatim reasoning after one frame, bounded to its most recent window.
+ *  Reasoning keeps its own lane: the activity preview and the reply never enter it. */
+const withReasoning = (prev: SubagentProgress | undefined, eventType: string, text: string) => {
+  const delta = eventType === 'subagent.reasoning' ? text : ''
+  const combined = `${prev?.reasoning ?? ''}${delta}`
+  const truncated = prev?.reasoningTruncated === true || combined.length > MAX_REASONING_CHARS
+
+  return {
+    reasoning: truncated ? combined.slice(-MAX_REASONING_CHARS) : combined,
+    reasoningTruncated: truncated
+  }
+}
+
 function toProgress(payload: SubagentPayload, prev: SubagentProgress | undefined, eventType = ''): SubagentProgress {
   const at = Date.now()
   const status = asStatus(payload.status, eventType === 'subagent.complete')
   const tool = str(payload.tool_name)
   const stream = streamFromPayload(payload, status, eventType, at).reduce(appendStream, prev?.stream ?? [])
-  const reasoningDelta = eventType === 'subagent.reasoning' ? str(payload.text) : ''
-  const combinedReasoning = `${prev?.reasoning ?? ''}${reasoningDelta}`
-  const reasoningTruncated = prev?.reasoningTruncated === true || combinedReasoning.length > MAX_REASONING_CHARS
   const filesRead = strList(payload.files_read)
   const filesWritten = strList(payload.files_written)
 
@@ -240,8 +250,7 @@ function toProgress(payload: SubagentPayload, prev: SubagentProgress | undefined
     inputTokens: num(payload.input_tokens) ?? prev?.inputTokens,
     outputTokens: num(payload.output_tokens) ?? prev?.outputTokens,
     toolCount: num(payload.tool_count) ?? prev?.toolCount,
-    reasoning: reasoningTruncated ? combinedReasoning.slice(-MAX_REASONING_CHARS) : combinedReasoning,
-    reasoningTruncated,
+    ...withReasoning(prev, eventType, str(payload.text)),
     filesRead: filesRead.length ? filesRead : (prev?.filesRead ?? []),
     filesWritten: filesWritten.length ? filesWritten : (prev?.filesWritten ?? []),
     stream,
