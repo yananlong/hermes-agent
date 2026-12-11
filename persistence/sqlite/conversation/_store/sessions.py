@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- the file sat at 1978 lines before the linked-pointer listing filters; the filter is their smallest correct form and splitting the session store is a separate refactor
 """Session rows: create, end and reopen, metadata and model config, lifecycle flags, listing and counting, delete."""
 
 

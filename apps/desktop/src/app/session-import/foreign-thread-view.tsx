@@ -2,10 +2,6 @@ import { useInfiniteQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useRef, useState } from 'react'
 
 import { Button } from '@/components/ui/button'
-import { Codicon } from '@/components/ui/codicon'
-import { EmptyState } from '@/components/ui/empty-state'
-import { ErrorState } from '@/components/ui/error-state'
-import { Loader } from '@/components/ui/loader'
 import { SearchField } from '@/components/ui/search-field'
 import { useI18n } from '@/i18n'
 import { cn } from '@/lib/utils'
@@ -19,6 +15,7 @@ import { type LinkedAgent, type LinkedLinkResult, type LinkedThreadPage, linkedT
 import { agentDisplayName, continueReason, linkBlockedReason } from './capability'
 import { capabilityHost, capabilityReasonText } from './capability-copy'
 import { HostCapabilityStrip } from './host-capability-strip'
+import { ThreadLinkFooter, ThreadListStatus } from './thread-view-parts'
 import { useHostCapability } from './use-host-capability'
 
 interface ForeignThreadViewProps {
@@ -140,19 +137,21 @@ export function ForeignThreadView({ agent, owner, onBack, onClose, onOpenSession
               />
             </div>
             <div className="min-h-0 flex-1 overflow-y-auto px-3 pb-5">
-              {sessions.isPending && <Loader className="mx-auto my-12" label={copy.scanning} />}
-              {sessions.isError && (
-                <ErrorState className="p-5" description={copy.scanHelp} title={copy.scanError}>
-                  <Button onClick={() => void sessions.refetch()} variant="secondary">
-                    {t.common.retry}
-                  </Button>
-                </ErrorState>
-              )}
-              {!sessions.isPending && !sessions.isError && visible.length === 0 && (
-                <div className="p-5">
-                  <EmptyState title={search ? copy.noMatches : copy.linkedNoThreads} />
-                </div>
-              )}
+              <ThreadListStatus
+                emptyTitle={copy.linkedNoThreads}
+                failed={sessions.isError}
+                hasRows={visible.length > 0}
+                labels={{
+                  retry: t.common.retry,
+                  scanError: copy.scanError,
+                  scanHelp: copy.scanHelp,
+                  scanning: copy.scanning
+                }}
+                noMatchTitle={copy.noMatches}
+                onRetry={() => void sessions.refetch()}
+                pending={sessions.isPending}
+                searching={search.length > 0}
+              />
               {visible.map(row => (
                 <button
                   aria-pressed={selected === row.id}
@@ -211,22 +210,17 @@ export function ForeignThreadView({ agent, owner, onBack, onClose, onOpenSession
                     </p>
                   )}
                 </div>
-                <footer className="flex flex-wrap items-center justify-between gap-4 border-t border-(--ui-stroke-tertiary) px-8 py-5">
-                  <p className="max-w-xs text-xs leading-5 text-(--ui-text-secondary)">{copy.linkedHandoff}</p>
-                  <Button
-                    disabled={pending || Boolean(linkBlocked)}
-                    onClick={() => void openThread()}
-                    title={blockedText || undefined}
-                  >
-                    {pending ? copy.linkedLinking : copy.linkedLink}
-                    <Codicon name="arrow-right" />
-                  </Button>
-                  {error && (
-                    <div className="w-full text-sm text-destructive" role="alert">
-                      {copy.linkedLinkError} {error}
-                    </div>
-                  )}
-                </footer>
+                <ThreadLinkFooter
+                  blockedText={blockedText}
+                  error={error}
+                  handoff={copy.linkedHandoff}
+                  linkBlocked={Boolean(linkBlocked)}
+                  linkError={copy.linkedLinkError}
+                  linkingLabel={copy.linkedLinking}
+                  linkLabel={copy.linkedLink}
+                  onLink={() => void openThread()}
+                  pending={pending}
+                />
               </>
             )}
           </main>

@@ -142,6 +142,12 @@ export function sidecarSessionCreateParams(profile?: string): Record<string, unk
   }
 }
 
+/** The model-picker button's tooltip: a linked row's model is owned by the native tool. */
+function modelButtonTitle(readOnly: boolean, modelName: string, linkedLabel: string): string {
+  if (readOnly) return linkedLabel
+  return modelName === '—' ? 'switch model' : modelName
+}
+
 export function ChatSidebar({
   channel,
   profile,
@@ -607,7 +613,7 @@ export function ChatSidebar({
               'self-start normal-case tracking-normal text-sm font-medium',
               'hover:underline disabled:no-underline'
             )}
-            title={readOnly ? t.sessions.linkedResumeDisabled : modelName === '—' ? 'switch model' : modelName}
+            title={modelButtonTitle(readOnly, modelName, t.sessions.linkedResumeDisabled)}
           >
             <span className="flex min-w-0 max-w-full items-center gap-1">
               <span className="truncate">{modelLabel}</span>

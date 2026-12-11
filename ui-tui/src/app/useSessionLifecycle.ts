@@ -91,6 +91,10 @@ const attachedTranscript = (
   ...liveSessionInflightMessages(r.inflight)
 ]
 
+/** True when a linked attach awaited long enough for another attach to supersede it. */
+const staleLinkedAttach = (isLinked: boolean, flight: number, current: number) =>
+  isLinked && flight !== current
+
 const statusFromLiveSession = (status?: string, running = false) => {
   if (status === 'waiting') {
     return t('session.status.waitingForInput')
@@ -264,6 +268,11 @@ export function useSessionLifecycle(opts: UseSessionLifecycleOptions) {
   // of splicing into a different session's transcript (out-of-order responses never win).
   const linkedHistoryGeneration = useRef(0)
   const anchorTimers = useRef(new Set<ReturnType<typeof setTimeout>>())
+  const keepLinkedHistory = (opened: null | { window: LinkedHistoryWindow }, sessionId: string) => {
+    if (opened) {
+      linkedHistory.current = { sessionId, window: opened.window, loading: false }
+    }
+  }
   const pendingAttachments = useRef(new Set<number>())
   const canonicalSubscriptions = useRef(new Map<string, string>())
   const canonicalDetachFlights = useRef(new Map<string, Promise<void>>())
@@ -905,7 +914,7 @@ export function useSessionLifecycle(opts: UseSessionLifecycleOptions) {
               const isLinked = (r as { linked_codex?: boolean }).linked_codex === true
               const opened = isLinked ? await openLinkedWindow(requestHistory, id) : null
 
-              if (isLinked && flight !== attachmentFlight.current) {
+              if (staleLinkedAttach(isLinked, flight, attachmentFlight.current)) {
                 discardStaleAttachment(r)
                 return
               }
@@ -915,9 +924,7 @@ export function useSessionLifecycle(opts: UseSessionLifecycleOptions) {
               migratePendingInputs(destination, r.session_id, info?.stored_session_id)
               resetSession()
               setLinkedHistoryMode?.(isLinked)
-              if (opened) {
-                linkedHistory.current = { sessionId: r.session_id, window: opened.window, loading: false }
-              }
+              keepLinkedHistory(opened, r.session_id)
               setSessionStartedAt(r.started_at ? r.started_at * 1000 : Date.now())
 
               const resumed = attachedTranscript(r, opened, isLinked)

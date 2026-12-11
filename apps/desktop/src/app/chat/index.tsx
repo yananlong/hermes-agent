@@ -48,6 +48,7 @@ import { $sessionStates, sessionTileDelegate } from '@/store/session-states'
 import { usePortalShell } from '@/store/shell-variant'
 import { $transcriptTailBySessionId, transcriptTailState } from '@/store/transcript-tail'
 import { isAuxiliaryWindow } from '@/store/windows'
+import type { SessionInfo } from '@/types/hermes'
 
 import { ChatDiscovery } from '../discovery/chat-discovery'
 import { useIntroUnlessHeld } from '../discovery/held-exchange'
@@ -541,6 +542,71 @@ function applyOlderTranscriptPage(
   return grew
 }
 
+/**
+ * The chat pane's linked-pointer state: which native tool owns the row, whether a send can
+ * append to its thread on this host, and the one reason the composer stays hidden.
+ */
+function useLinkedChatRow(
+  selectedSessionId: string | null,
+  activeSessionId: string | null,
+  composerScope: { connectionId?: string | null; profile?: string | null },
+  activeGatewayProfile: string
+) {
+  const linkedAgent = useStoreSelector($sessions, rows => {
+    const id = selectedSessionId || activeSessionId
+
+    return linkedForeignAgent(id ? rows.find(session => sessionMatchesStoredId(session, id)) : undefined)
+  })
+  const linkedCapabilityOwner = useMemo<SessionOwnerRoute | undefined>(() => {
+    const connectionId = composerScope.connectionId
+    const profile = composerScope.profile ?? activeGatewayProfile
+
+    return connectionId && profile ? { connectionId, profile } : undefined
+  }, [composerScope.connectionId, composerScope.profile, activeGatewayProfile])
+  const linkedCapability = useHostCapability(linkedAgent ? linkedCapabilityOwner : undefined)
+  const linkedAppendable = Boolean(linkedAgent && isLinkedThreadWritable(linkedCapability, linkedAgent))
+
+  return {
+    linkedAgent,
+    linkedAppendable,
+    linkedReadOnly: Boolean(linkedAgent) && !linkedAppendable,
+    linkedReadOnlyReason: linkedAgent ? continueReason(linkedCapability, linkedAgent) : 'capability_unknown'
+  }
+}
+
+/** Read-only note under a linked thread: hidden for ordinary rows, and while no agent is set. */
+function LinkedReadOnlyNote({ state }: { state: ReturnType<typeof useLinkedChatRow> }) {
+  const { t } = useI18n()
+
+  if (!state.linkedAgent) {
+    return null
+  }
+  return (
+    <div
+      className="border-t border-(--ui-stroke-tertiary) bg-(--ui-bg-quaternary) px-6 py-3 text-xs leading-5 text-(--ui-text-secondary)"
+      data-linked-appendable={state.linkedAppendable ? 'true' : 'false'}
+      data-linked-reason={state.linkedReadOnlyReason ?? undefined}
+      role="note"
+    >
+      {state.linkedAppendable
+        ? t.sessionImport.hostCapabilityWritable(agentDisplayName(state.linkedAgent))
+        : state.linkedReadOnlyReason && state.linkedReadOnlyReason !== 'capability_unknown'
+          ? t.sessionImport.hostCapabilityReadOnly(agentDisplayName(state.linkedAgent))
+          : t.sessionImport.linkedReadonlyWarning}
+    </div>
+  )
+}
+
+/** True when the routed session is a listed row the backend says has history. */
+function routedSessionHasHistory(sessions: SessionInfo[], routedSessionId: string | null): boolean {
+  return Boolean(
+    routedSessionId &&
+      sessions.some(
+        session => sessionMatchesStoredId(session, routedSessionId) && sessionShouldHaveTranscript(session)
+      )
+  )
+}
+
 const ChatViewContent = memo(function ChatViewContent({
   className,
   gateway,
@@ -632,33 +698,7 @@ const ChatViewContent = memo(function ChatViewContent({
   const selectedSessionId = useStore(view.$storedId)
   const sessions = useStore($sessions)
   const resumeExhaustedSessionId = useStore($resumeExhaustedSessionId)
-
-  // A linked foreign session (Codex / Claude / Mistral pointer row) renders its
-  // transcript read-only: the native tool owns the history, so this surface
-  // hides the composer and shows the linked read-only note instead. Derived
-  // from the loaded rows so a flag that arrives on a later refresh flips the
-  // surface without waiting for a resume.
-  const linkedAgent = useStoreSelector($sessions, rows => {
-    const id = selectedSessionId || activeSessionId
-
-    return linkedForeignAgent(id ? rows.find(session => sessionMatchesStoredId(session, id)) : undefined)
-  })
-
-  // Can a send APPEND to that native thread? Only the CONNECTED gateway knows: it owns the
-  // store and spawns the CLI. `undefined` (no owner yet) and an old gateway's -32601 both read
-  // as unknown, which keeps the read-only note and the hidden composer exactly as before.
-  const linkedCapabilityOwner = useMemo<SessionOwnerRoute | undefined>(() => {
-    const connectionId = composerScope.connectionId
-    const profile = composerScope.profile ?? activeGatewayProfile
-
-    return connectionId && profile ? { connectionId, profile } : undefined
-  }, [composerScope.connectionId, composerScope.profile, activeGatewayProfile])
-  const linkedCapability = useHostCapability(linkedAgent ? linkedCapabilityOwner : undefined)
-  const linkedAppendable = Boolean(
-    linkedAgent && isLinkedThreadWritable(linkedCapability, linkedAgent)
-  )
-  const linkedReadOnlyReason = linkedAgent ? continueReason(linkedCapability, linkedAgent) : 'capability_unknown'
-
+  const linked = useLinkedChatRow(selectedSessionId, activeSessionId, composerScope, activeGatewayProfile)
   // Durable composer/queue scope (lineage root) so auto-compression tip rotation
   // does not wipe an in-progress draft or orphan /queue entries. For the
   // primary view, the route is authoritative over the store selection — the
@@ -738,10 +778,7 @@ const ChatViewContent = memo(function ChatViewContent({
   // session can't blank the current one.
   const resumeExhausted = isPrimary && isRoutedSessionView && resumeExhaustedSessionId === routedSessionId
 
-  const routedHasHistory = Boolean(
-    routedSessionId &&
-    sessions.some(session => sessionMatchesStoredId(session, routedSessionId) && sessionShouldHaveTranscript(session))
-  )
+  const routedHasHistory = routedSessionHasHistory(sessions, routedSessionId)
 
   const loadingSession = routedSessionIsLoading({
     activeSessionId,
@@ -755,9 +792,7 @@ const ChatViewContent = memo(function ChatViewContent({
   const threadLoading = threadLoadingState(loadingSession, busy, awaitingResponse, lastVisibleIsUser)
 
   const showChatBar = useShowChatBar({
-    // Read-only is the FALLBACK: a linked thread keeps its hidden composer until the host says a
-    // send would append to the native thread there.
-    linkedReadOnly: Boolean(linkedAgent) && !linkedAppendable,
+    linkedReadOnly: linked.linkedReadOnly,
     loadingSession,
     resumeExhausted,
     routedSessionId,
@@ -879,25 +914,7 @@ const ChatViewContent = memo(function ChatViewContent({
           {/* A session drag hovering an EDGE hands the visual to the zone
               target; the link overlay shows only for the center region. */}
           <ChatDropOverlay kind={overlayKind} />
-          {/* Linked foreign sessions (Codex / Claude / Mistral) are pointer rows on the
-              serving host. Without a writable-capability answer they render read-only: no
-              composer, just the same note the import picker shows. When the host DOES confirm
-              an append, the composer is real and the note says the turn lands in the native
-              thread there — visible to that tool. */}
-          {linkedAgent && (
-            <div
-              className="border-t border-(--ui-stroke-tertiary) bg-(--ui-bg-quaternary) px-6 py-3 text-xs leading-5 text-(--ui-text-secondary)"
-              data-linked-appendable={linkedAppendable ? 'true' : 'false'}
-              data-linked-reason={linkedReadOnlyReason ?? undefined}
-              role="note"
-            >
-              {linkedAppendable
-                ? t.sessionImport.hostCapabilityWritable(agentDisplayName(linkedAgent))
-                : linkedReadOnlyReason && linkedReadOnlyReason !== 'capability_unknown'
-                  ? t.sessionImport.hostCapabilityReadOnly(agentDisplayName(linkedAgent))
-                  : t.sessionImport.linkedReadonlyWarning}
-            </div>
-          )}
+          <LinkedReadOnlyNote state={linked} />
         </div>
         {/* Docked composers overlay their pane; the shared float escapes pane
             clipping through a stable portal host without remounting its editor. */}

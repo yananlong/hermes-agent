@@ -1,3 +1,4 @@
+// health: allow FILE_LINES -- the 3265-line actions hook already delegates resume phases to sibling modules; this feature's remaining wiring is closure-bound and extracting it needs a much larger refactor
 import { mergeUsage, randomUuid } from '@hermes/shared'
 import { useStore } from '@nanostores/react'
 import { useCallback, useEffect, useRef } from 'react'
@@ -135,7 +136,7 @@ import { $archivedSessions } from '@/store/sidebar-archive'
 import { restoreSessionTodosFromSnapshot } from '@/store/todos'
 import { dropTranscriptTail, saveTranscriptTail } from '@/store/transcript-tail-cache'
 import { isWatchWindow } from '@/store/windows'
-import type { SessionCreateResponse, SessionResumeResult, UsageStats } from '@/types/hermes'
+import type { SessionCreateResponse, SessionMessagesResponse, SessionResumeResult, UsageStats } from '@/types/hermes'
 
 import { navigateToWorkspacePage, NEW_CHAT_ROUTE, routeSessionOwnerFromHash, sessionRoute, SETTINGS_ROUTE } from '../../../routes'
 import type { ClientSessionState, SidebarNavItem } from '../../../types'
@@ -1216,19 +1217,22 @@ export function useSessionActions({
       })
       let linkedForResume = linkedEntry.mayBeLinked
 
-      // History load is not turn-busy, and a stale transcript must not stand in
-      // for the thread being opened: release the previous session's lock and
-      // clear a chat that is not this session's own warm runtime.
-      if (linkedEntry.detachPrevious) {
-        setActiveSessionId(null)
-        activeSessionIdRef.current = null
-        busyRef.current = false
-        setBusy(false)
+      const applyLinkedEntry = () => {
+        // History load is not turn-busy, and a stale transcript must not stand in for the
+        // thread being opened: release the previous session's lock and clear a chat that is
+        // not this session's own warm runtime.
+        if (linkedEntry.detachPrevious) {
+          setActiveSessionId(null)
+          activeSessionIdRef.current = null
+          busyRef.current = false
+          setBusy(false)
+        }
+        if (linkedEntry.clearMessages) {
+          setMessages([])
+        }
       }
 
-      if (linkedEntry.clearMessages) {
-        setMessages([])
-      }
+      applyLinkedEntry()
 
       // Swap the single live gateway to this session's profile before any
       // gateway call (no-op when it's already on that profile / single-profile).
@@ -1283,18 +1287,24 @@ export function useSessionActions({
         return
       }
 
-      // The resolved row is authoritative: when it exists its own `codex_linked`
-      // decides, and the list snapshot only fills in for an unresolved id.
-      linkedForResume =
-        linkedEntry.cachedNative ||
-        Boolean(storedForProfile?.codex_linked || (!storedForProfile && linkedEntry.listedLinked))
+      const resolveLinkedForResume = () => {
+        // The resolved row is authoritative: when it exists its own `codex_linked`
+        // decides, and the list snapshot only fills in for an unresolved id.
+        const linked =
+          linkedEntry.cachedNative ||
+          Boolean(storedForProfile?.codex_linked || (!storedForProfile && linkedEntry.listedLinked))
 
-      if (linkedForResume) {
-        resumeStartMessages = []
-        setActiveSessionId(null)
-        activeSessionIdRef.current = null
-        setMessages([])
+        if (linked) {
+          resumeStartMessages = []
+          setActiveSessionId(null)
+          activeSessionIdRef.current = null
+          setMessages([])
+        }
+
+        return linked
       }
+
+      linkedForResume = resolveLinkedForResume()
 
       const { resolvedConnectionId, sessionOwner } = resolveResumeOwner(
         ownerRoute,
@@ -1944,18 +1954,22 @@ export function useSessionActions({
         // max(prefetch, resume) instead of their sum. The prefetch paints the
         // transcript as soon as it lands; the RPC binds the runtime id.
         // Watch windows skip the prefetch — lazy resume attaches the live mirror.
-        // A linked Codex thread's transcript lives in Codex, not in this session's rows: it gets
-        // no ordinary REST read here (the attach below establishes the native identity instead).
-        const coldPrefetch = linkedCodex
-          ? null
-          : coldTranscriptPrefetch(storedSessionId, hoistedColdPrefetch, sessionRestScope, {
-              authoritativeSnapshot: options?.authoritativeSnapshot, watchWindow
-            })
-        // The settlement below needs a page, not a maybe: a hoisted read that came back empty
-        // (no owner yet) is retried on the resolved scope, as upstream's own resume path does.
-        const prefetchPromise = coldPrefetch
-          ? coldPrefetch.then(page => page ?? getLatestSessionMessages(storedSessionId, sessionRestScope))
-          : null
+        const coldPrefetchFor = () => {
+          // A linked Codex thread's transcript lives in Codex, not in this session's rows: it
+          // gets no ordinary REST read here (the attach below establishes the native identity).
+          const cold = linkedCodex
+            ? null
+            : coldTranscriptPrefetch(storedSessionId, hoistedColdPrefetch, sessionRestScope, {
+                authoritativeSnapshot: options?.authoritativeSnapshot, watchWindow
+              })
+          // The settlement below needs a page, not a maybe: a hoisted read that came back empty
+          // (no owner yet) is retried on the resolved scope, as upstream's own resume path does.
+          return cold
+            ? cold.then(page => page ?? getLatestSessionMessages(storedSessionId, sessionRestScope))
+            : null
+        }
+
+        const prefetchPromise = coldPrefetchFor()
 
         let resumeRuntimeBaselineMessages: ChatMessage[] = []
         const resumeStartedAt = Date.now() / 1000
@@ -1980,54 +1994,61 @@ export function useSessionActions({
         // keeps it from surfacing as unhandled while the prefetch settles.
         resumePromise.catch(() => undefined)
 
-        // The prefetch and the attach settle together in resume-prefetch.ts:
-        // only the attach establishes a linked pointer's native identity, so the
-        // read stays provisional until then (becoming linked, being retargeted,
-        // and a redialed socket's replay barrier are all decided there).
-        //
-        // An ordinary session's page does not depend on the attach, so it is
-        // painted as soon as the read returns instead of waiting for a cold
-        // profile build to finish connecting (#90130). The paint below is the
-        // same one the settled path performs, so an unchanged page keeps its
-        // reference identity and is not rebuilt a second time; a page the
-        // attach later disowns (the pointer became linked, the socket redialed)
-        // is dropped there.
-        let earlyPage = !linkedCodex && isCurrentResume() ? await prefetchPromise?.catch(() => null) : null
+        const paintEarlyPage = async (): Promise<{
+          page: SessionMessagesResponse | null
+          painted: ChatMessage[] | null
+        }> => {
+          // The prefetch and the attach settle together in resume-prefetch.ts: only the attach
+          // establishes a linked pointer's native identity, so the read stays provisional until
+          // then (becoming linked, being retargeted, and a redialed socket's replay barrier are
+          // all decided there). An ordinary session's page does not depend on the attach, so it is
+          // painted as soon as the read returns instead of waiting for a cold profile build to
+          // finish connecting (#90130); an unchanged page keeps its reference identity and is not
+          // rebuilt a second time, and a page the attach later disowns is dropped there.
+          let earlyPage = !linkedCodex && isCurrentResume()
+            ? ((await prefetchPromise?.catch(() => null)) ?? null)
+            : null
 
-        // The socket can drop and redial while the read is in flight. Painting then would let the
-        // new socket's replay append the same turn again, so a redialed connection (a false
-        // barrier) drops this early paint; the settled path re-reads instead.
-        const earlyReplay = earlyPage && viewRuntimeId ? pendingSessionReplay(viewRuntimeId) : undefined
+          // The socket can drop and redial while the read is in flight. Painting then would let the
+          // new socket's replay append the same turn again, so a redialed connection (a false
+          // barrier) drops this early paint; the settled path re-reads instead.
+          const earlyReplay = earlyPage && viewRuntimeId ? pendingSessionReplay(viewRuntimeId) : undefined
 
-        if (earlyPage && earlyReplay && !(await earlyReplay)) {
-          earlyPage = null
-        }
-
-        let earlyPainted: ChatMessage[] | null = null
-
-        // A completed read still warms its exact durable scope, even when the attach is still
-        // pending. It must not adopt a runtime or touch the foreground on that path.
-        if (earlyPage && stored && displayRead.owns() && (!earlyPage.session_id || earlyPage.session_id === stored.id)) {
-          saveTranscriptTail(storedSessionId, toChatMessages(earlyPage.messages), sessionRestScope)
-        }
-
-        if (earlyPage && isCurrentResume()) {
-          const previousMessages = resumedSameSelectedSession
-            ? preserveLocalPendingTurnMessages(viewMessagesForReconcile(), resumeStartMessages)
-            : viewMessagesForReconcile()
-
-          prefetchedPage = await graftTranscriptPage(earlyPage, previousMessages, storedSessionId, sessionRestScope)
-          prefetchedTranscriptMessages = prefetchedPage.transcript
-          localSnapshot = prefetchedPage.snapshot
-          prefetchApplied = true
-          prefetchedStoredSessionId = earlyPage.session_id || storedSessionId
-
-          // The overlap reads await; skip painting if this resume went stale.
-          if (isCurrentResume() && !chatMessageArraysEquivalent($messages.get(), localSnapshot)) {
-            earlyPainted = localSnapshot
-            setMessages(localSnapshot)
+          if (earlyPage && earlyReplay && !(await earlyReplay)) {
+            earlyPage = null
           }
+
+          let earlyPainted: ChatMessage[] | null = null
+
+          // A completed read still warms its exact durable scope, even when the attach is still
+          // pending. It must not adopt a runtime or touch the foreground on that path.
+          if (earlyPage && stored && displayRead.owns() && (!earlyPage.session_id || earlyPage.session_id === stored.id)) {
+            saveTranscriptTail(storedSessionId, toChatMessages(earlyPage.messages), sessionRestScope)
+          }
+
+          if (earlyPage && isCurrentResume()) {
+            const previousMessages = resumedSameSelectedSession
+              ? preserveLocalPendingTurnMessages(viewMessagesForReconcile(), resumeStartMessages)
+              : viewMessagesForReconcile()
+
+            prefetchedPage = await graftTranscriptPage(earlyPage, previousMessages, storedSessionId, sessionRestScope)
+            prefetchedTranscriptMessages = prefetchedPage.transcript
+            localSnapshot = prefetchedPage.snapshot
+            prefetchApplied = true
+            prefetchedStoredSessionId = earlyPage.session_id || storedSessionId
+
+            // The overlap reads await; skip painting if this resume went stale.
+            if (isCurrentResume() && !chatMessageArraysEquivalent($messages.get(), localSnapshot)) {
+              earlyPainted = localSnapshot
+              setMessages(localSnapshot)
+            }
+          }
+
+          return { page: earlyPage, painted: earlyPainted }
         }
+
+        const early = await paintEarlyPage()
+        const earlyPainted = early.painted
 
         const settled = await prefetchAgainstAttach({
           linkedCodex,
@@ -2071,22 +2092,26 @@ export function useSessionActions({
         // returned; grafting it again here would fold the same page into the view it
         // already changed. This runs for a linked thread, and for a page the attach
         // produced (the pointer became linked, or the early read was dropped).
-        if (prefetchedResult && isCurrentResume() && !(earlyPainted && prefetchedResult === earlyPage)) {
+        const graftSettledPage = async (page: SessionMessagesResponse) => {
           const previousMessages = resumedSameSelectedSession
             ? preserveLocalPendingTurnMessages(viewMessagesForReconcile(), resumeStartMessages)
             : viewMessagesForReconcile()
 
           // Tail page + previously backfilled prefix (same-session re-resume).
-          prefetchedPage = await graftTranscriptPage(prefetchedResult, previousMessages, storedSessionId, sessionRestScope)
+          prefetchedPage = await graftTranscriptPage(page, previousMessages, storedSessionId, sessionRestScope)
           prefetchedTranscriptMessages = prefetchedPage.transcript
           localSnapshot = prefetchedPage.snapshot
           prefetchApplied = true
-          prefetchedStoredSessionId = prefetchedResult.session_id || storedSessionId
+          prefetchedStoredSessionId = page.session_id || storedSessionId
 
           // The overlap reads await; skip painting if this resume went stale.
           if (isCurrentResume() && !chatMessageArraysEquivalent($messages.get(), localSnapshot)) {
             setMessages(localSnapshot)
           }
+        }
+
+        if (prefetchedResult && isCurrentResume() && !(earlyPainted && prefetchedResult === early.page)) {
+          await graftSettledPage(prefetchedResult)
         }
 
         const resumed = await resumePromise
@@ -2199,16 +2224,19 @@ export function useSessionActions({
             stored
           })
         ) {
-          if (cachedTailPaint !== null && $messages.get() === cachedTailPaint) {
-            dropTranscriptTail(storedSessionId, sessionRestScope)
+          const latchLostTranscript = () => {
+            if (cachedTailPaint !== null && $messages.get() === cachedTailPaint) {
+              dropTranscriptTail(storedSessionId, sessionRestScope)
+            }
+
+            setMessages([])
+            setActiveSessionId(null)
+            activeSessionIdRef.current = null
+            setResumeFailedSessionId(storedSessionId)
+            resumedRunning = false
           }
 
-          setMessages([])
-          setActiveSessionId(null)
-          activeSessionIdRef.current = null
-          setResumeFailedSessionId(storedSessionId)
-          resumedRunning = false
-
+          latchLostTranscript()
           return
         }
 

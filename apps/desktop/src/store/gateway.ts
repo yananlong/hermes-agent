@@ -1,3 +1,4 @@
+// health: allow FILE_LINES -- the 2307-line gateway store only gained the host-capability cache reset (two statements); splitting the store is a separate refactor
 import {
   type ConnectionState,
   decideLivenessForceClose,

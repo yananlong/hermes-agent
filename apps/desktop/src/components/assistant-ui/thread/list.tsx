@@ -892,6 +892,55 @@ function isScrollbackReleaseBusy(
   )
 }
 
+/** Copy for the history error notice and the Show earlier affordance. */
+interface HistoryCopy {
+  historyChanged: string
+  historyLoadFailed: string
+  reloadHistory: string
+  showEarlier: string
+}
+
+function historyErrorNoticeText(error: string, copy: HistoryCopy): string {
+  return error === 'changed' ? copy.historyChanged : copy.historyLoadFailed
+}
+
+function historyErrorLabel(error: string | null | undefined, copy: HistoryCopy): string {
+  return error === 'changed' ? copy.reloadHistory : copy.showEarlier
+}
+
+function historyErrorVisible(
+  renderEmpty: boolean,
+  error: string | null | undefined,
+  hiddenCount: number,
+  olderAvailable: boolean
+): boolean {
+  return (!renderEmpty || Boolean(error)) && (hiddenCount > 0 || olderAvailable)
+}
+
+/**
+ * History that failed to load must not page on its own: wheel/PageUp at the top edge stay
+ * inert while an error is showing, so the explicit Show earlier button keeps being the retry
+ * path.
+ */
+function guardedShowEarlier(error: string | null | undefined, showEarlier: () => void): () => void {
+  return () => {
+    if (!error) {
+      showEarlier()
+    }
+  }
+}
+
+function HistoryErrorNotice({ copy, error }: { copy: HistoryCopy; error: string | null | undefined }) {
+  if (!error) {
+    return null
+  }
+  return (
+    <p className="mx-auto mb-2 text-center text-xs text-muted-foreground" role="status">
+      {historyErrorNoticeText(error, copy)}
+    </p>
+  )
+}
+
 const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
   clampToComposer,
   components,
@@ -1734,16 +1783,7 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
       stopScroll()
     }
   })
-
-  // History that failed to load must not page on its own: wheel/PageUp at
-  // the top edge stay inert while an error is showing, so the explicit Show
-  // earlier button keeps being the retry path.
-  const autoShowEarlier = useCallback(() => {
-    if (!historyError) {
-      showEarlier()
-    }
-  }, [historyError, showEarlier])
-
+  const autoShowEarlier = useCallback(guardedShowEarlier(historyError, showEarlier), [historyError, showEarlier])
   const { showNewer } = useTranscriptEdgePaging({
     scrollRef,
     sessionKey,
@@ -1910,16 +1950,12 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
           data-slot="aui_thread-content"
           ref={contentRef as React.RefCallback<HTMLDivElement>}
         >
-          {historyError && (
-            <p className="mx-auto mb-2 text-center text-xs text-muted-foreground" role="status">
-              {historyError === 'changed' ? t.assistant.thread.historyChanged : t.assistant.thread.historyLoadFailed}
-            </p>
-          )}
+          <HistoryErrorNotice copy={t.assistant.thread} error={historyError} />
           <TranscriptEdgeButton
-            label={historyError === 'changed' ? t.assistant.thread.reloadHistory : t.assistant.thread.showEarlier}
+            label={historyErrorLabel(historyError, t.assistant.thread)}
             marginClass="mb-(--conversation-turn-gap)"
             onClick={showEarlier}
-            visible={(!renderEmpty || Boolean(historyError)) && (hiddenCount > 0 || olderAvailable)}
+            visible={historyErrorVisible(renderEmpty, historyError, hiddenCount, olderAvailable)}
           />
           <BranchForkMarker fork={branch.fork} visible={renderEmpty} />
           {renderEmpty ? (

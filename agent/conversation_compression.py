@@ -32,6 +32,7 @@ from agent.context_compressor_summary import accepts_keyword_argument
 from agent.context_engine import CompactionProgressText, automatic_compaction_status_message, sanitize_memory_context
 from agent.conversation_compression_codex import _compress_context_via_codex_app_server
 from agent.conversation_compression_deadline import resolve_context_compression_timeouts
+from agent.conversation_compression_restore import _existing_system_prompt, _restore_messages_snapshot
 from agent.conversation_compression_scaffolding import (
     _SYNTHETIC_USER_FLAGS, _message_text, _strip_stale_todo_snapshot, _strip_stale_todo_snapshot_from_row,
     _todo_snapshot_is_only_content, close_todo_snapshot, is_user_role_scaffolding,
@@ -1332,17 +1333,6 @@ def _refresh_persisted_compression_guards(compressor: Any, *, include_cooldown: 
             method(compressor, **kwargs)
         except Exception as exc:
             logger.debug("compression guard refresh failed (%s): %s", method_name, exc)
-
-
-def _existing_system_prompt(agent: Any, system_message: str) -> str:
-    """Cached system prompt, or a fresh build when nothing is cached (abort paths)."""
-    return getattr(agent, "_cached_system_prompt", None) or agent._build_system_prompt(system_message)
-
-
-def _restore_messages_snapshot(messages: list, snapshot: Optional[list]) -> None:
-    """Put the pre-compression deep snapshot back into the live list if it drifted."""
-    if snapshot is not None and messages != snapshot:
-        messages[:] = copy.deepcopy(snapshot)
 
 
 def _restore_prune_rearm_tokens(compressor: Any, snapshot: dict) -> None:
