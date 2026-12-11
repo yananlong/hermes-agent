@@ -337,12 +337,20 @@ DEFAULT_CONTEXT_LENGTHS = {
     # GLM — 5.3 / -flash / -flashx 1,048,576: Zhipu documents "1M" and the Nous, OpenRouter and NanoGPT
     # (?detailed=true) catalogs all list exactly 1,048,576 (2026-11-18; the old 1,310,720 overstated, #154406);
     # 5.2 1,048,576; 5 / 5.1 / 4.7 / 4.6 204,800; *-turbo / 4.7-flash 202,752 (the catch-all).
-    # The OpenRouter :free variant is capped; the longer key wins.
+    # The OpenRouter :free variant is capped; the longer key wins. So is Vibe's -flash-vibe-free
+    # tier: 262,144 per Vibe 3.2.1's own model catalog — without the longer key it would
+    # over-meter at 1,048,576 via glm-5.3-flash and never compact inside the real window.
     "glm-5.3": 1_048_576, "glm-5.3-flash": 1_048_576, "glm-5.3:batch": 1_048_576, "glm-5.3:us": 1_048_576,
     "glm-5.3-flash:batch": 1_048_576, "glm-5.3-flash:us": 1_048_576, "glm-5.3-flashx": 1_048_576,
+    "glm-5.3-flash-vibe-free": 262_144,
     "glm-5.2": 1_048_576, "glm-5.2:free": 256_000,
     "glm-5.1": 204_800, "glm-5-turbo": 202752, "glm-5v-turbo": 202752, "glm-5": 204_800,
     "glm-4.7-flash": 202752, "glm-4.7": 204_800, "glm-4.6v": 131072, "glm-4.6": 204_800, "glm": 202752,
+    # Mistral — Large 4 is 1,048,576 (Vibe 3.2.1's model catalog lists the mistral-large-4-0 id at
+    # exactly that; models.dev mistral/mistral-large-4 agrees) and Medium 3.5 latest is 262,144
+    # (both sources). These ids also serve the structured Vibe ACP route, whose provider key is
+    # absent from models.dev, so without entries the route meters Large 4 at the 256K fallback.
+    "mistral-large-4": 1_048_576, "mistral-medium-latest": 262_144,
     # xAI — /v1/models returns no context_length, so these prevent probe-down on api.x.ai
     # custom providers (docs.x.ai). grok-composer(-2.5-fast, Grok Build CLI) is OAuth-only:
     # 200k usable (the /v1/responses ~262144 input+output budget is a separate limit).
