@@ -350,6 +350,10 @@ class InterruptControlMixin:
                 accepted = bool(_native_steer(cleaned))
                 if accepted:
                     self._turn_user_intervened = True
+                    if ticket is not None:
+                        # The native steer was handed to the provider: its journal entry settles
+                        # as delivered, never requeued as a second prompt.
+                        _steer_fates(self)[ticket] = True
                 return accepted
             except Exception:
                 logger.debug("Codex app-server turn/steer failed", exc_info=True)
