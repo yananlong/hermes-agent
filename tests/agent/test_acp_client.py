@@ -55,10 +55,46 @@ class _VendorClient(ACPClient):
         return "vendor CLI too old: " + stderr_text if "legacy build" in stderr_text else None
 
 
+class _ReadRestrictedClient(ACPClient):
+    def initialize_params(self):
+        params = super().initialize_params()
+        params["clientCapabilities"]["fs"]["readTextFile"] = False
+        return params
+
+
 def _server(tmp_path: Path, body: str) -> list[str]:
     script = tmp_path / "fake_agent.py"
     script.write_text(body, encoding="utf-8")
     return [sys.executable, str(script)]
+
+
+def test_initialize_params_keeps_generic_acp_capabilities(tmp_path):
+    client = ACPClient(acp_cwd=str(tmp_path))
+
+    assert client.initialize_params() == {
+        "protocolVersion": 1,
+        "clientCapabilities": {"fs": {"readTextFile": True, "writeTextFile": True}},
+        "clientInfo": {"name": "hermes-agent", "title": "Hermes Agent", "version": "0.0.0"},
+    }
+
+
+def test_subclass_can_change_nested_initialize_capabilities_without_leaking(tmp_path):
+    generic = ACPClient(acp_cwd=str(tmp_path))
+    restricted = _ReadRestrictedClient(acp_cwd=str(tmp_path))
+    expected_generic = {
+        "protocolVersion": 1,
+        "clientCapabilities": {"fs": {"readTextFile": True, "writeTextFile": True}},
+        "clientInfo": {"name": "hermes-agent", "title": "Hermes Agent", "version": "0.0.0"},
+    }
+
+    restricted_params = restricted.initialize_params()
+    assert restricted_params["clientCapabilities"]["fs"] == {"readTextFile": False, "writeTextFile": True}
+    restricted_params["clientCapabilities"]["fs"]["writeTextFile"] = False
+
+    assert generic.initialize_params() == expected_generic
+    assert restricted.initialize_params()["clientCapabilities"]["fs"] == {
+        "readTextFile": False, "writeTextFile": True,
+    }
 
 
 def test_subclass_launch_fallback_reads_its_env_vars_in_order(monkeypatch, tmp_path):
