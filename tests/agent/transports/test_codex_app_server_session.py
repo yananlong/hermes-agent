@@ -343,8 +343,12 @@ class TestRunTurn:
         result = session.run_turn("Question", turn_timeout=2.0)
 
         assert result.interrupted is True
-        assert result.projected_messages == [{"role": "assistant", "content": None,
-                                              "reasoning": "I was checking the result."}]
+        assert len(result.projected_messages) == 1
+        projected = result.projected_messages[0]
+        assert projected["role"] == "assistant"
+        assert projected["content"] is None
+        assert projected["reasoning"] == "I was checking the result."
+        assert projected["codex_native_row_id"].startswith("codex:")
         assert finished == [True]
 
 
@@ -439,9 +443,11 @@ class TestRunTurn:
 
         assert client.responses == [("approval-1", {"decision": "accept"})]
         assert result.final_text == "parent after approval"
-        assert result.projected_messages == [
-            {"role": "assistant", "content": "parent after approval"}
-        ]
+        assert len(result.projected_messages) == 1
+        projected = result.projected_messages[0]
+        assert projected["role"] == "assistant"
+        assert projected["content"] == "parent after approval"
+        assert projected["codex_native_row_id"].startswith("codex:")
 
 
 
@@ -727,9 +733,11 @@ class TestCompactThread:
         assert result.error is None
         assert result.turn_id == "compact-turn-1"
         assert result.final_text == "parent compacted"
-        assert result.projected_messages == [
-            {"role": "assistant", "content": "parent compacted"}
-        ]
+        assert len(result.projected_messages) == 1
+        projected = result.projected_messages[0]
+        assert projected["role"] == "assistant"
+        assert projected["content"] == "parent compacted"
+        assert projected["codex_native_row_id"].startswith("codex:")
 
 
 
