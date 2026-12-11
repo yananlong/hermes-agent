@@ -9,6 +9,8 @@
  */
 import type { ForeignAgent, ForeignAgentCapability, SessionForeignStatusResult } from '@hermes/shared/gateway-events'
 
+import { asRpcResult } from '../../lib/rpc.js'
+
 /** Native tools a Hermes row can be linked to, in the order every linked surface lists them. */
 export const LINK_AGENTS = ['codex', 'claude', 'mistral'] as const satisfies readonly ForeignAgent[]
 
@@ -23,9 +25,10 @@ export const LINK_AGENT_LABELS: Record<ForeignAgent, string> = {
 export interface LinkAgentState {
   agent: ForeignAgent
   label: string
-  /** '' when this host can serve a linked thread for the agent, else the one-line reason why not. */
-  reason: string
+  /** The native transcript can be enumerated and opened on this profile's gateway host. */
+  readable: boolean
   /** Only an explicit `continue_status.writable` from the host counts as writable. */
+  reason: string
   writable: boolean
 }
 
@@ -41,6 +44,8 @@ export interface LinkThreadPage {
   next_cursor?: null | string
   threads?: LinkThreadRow[]
 }
+
+export type LinkThreadRequest = (method: string, params: Record<string, unknown>) => Promise<unknown>
 
 /**
  * `session.<agent>.link` result: the Hermes pointer row the backend created (or found).
@@ -91,22 +96,57 @@ const unavailableReason = (row: undefined | ForeignAgentCapability, label: strin
   row?.cli?.reason ||
   (row ? `This host cannot continue ${label} threads.` : `This gateway did not report ${label} capability.`)
 
+const canReadThreads = (agent: ForeignAgent, row: undefined | ForeignAgentCapability) =>
+  row?.store?.readable === true && (agent !== 'codex' || row.cli?.available === true)
+
 /**
- * `session.foreign.status` → one row per agent, and the only place "can this host serve it" is
- * decided. An agent counts as linkable only when the host explicitly says a send would append to
- * its native threads (`continue_status.writable`): linking a thread the gateway then refuses to
- * continue would fail on submit instead of here, which is exactly what the reason line prevents.
- * No answer, a failed probe, or a gateway that names no row for the agent is UNAVAILABLE — never
- * optimistically writable.
+ * `session.foreign.status` → read and append capabilities for each agent. Browsing/linking requires
+ * an explicitly readable store (and Codex's app-server CLI); sending remains gated by the separate
+ * `continue_status.writable` verdict. A missing answer never means readable or writable.
  */
 export const agentLinkStates = (status: null | SessionForeignStatusResult | undefined): LinkAgentState[] =>
   LINK_AGENTS.map(agent => {
     const label = LINK_AGENT_LABELS[agent]
     const row = status?.agents?.find(candidate => candidate.agent === agent)
+    const readable = canReadThreads(agent, row)
+    const writable = row?.continue_status?.writable === true
 
-    if (row?.continue_status?.writable === true) {
-      return { agent, label, reason: '', writable: true }
+    return { agent, label, readable, reason: writable ? '' : unavailableReason(row, label), writable }
+  })
+
+/** Read every discovery page for a readable native store without assuming its first page is complete. */
+export const listLinkedThreads = async (agent: ForeignAgent, request: LinkThreadRequest): Promise<LinkThreadRow[]> => {
+  const method = linkListMethod(agent)
+  const threads: LinkThreadRow[] = []
+  const seen = new Set<string>()
+  let cursor: null | string = null
+
+  for (let pageIndex = 0; pageIndex < 100; pageIndex++) {
+    const pageParams: Record<string, unknown> = { limit: 100 }
+
+    if (cursor !== null) {
+      pageParams.cursor = cursor
     }
 
-    return { agent, label, reason: unavailableReason(row, label), writable: false }
-  })
+    const page = asRpcResult<LinkThreadPage>(await request(method, pageParams))
+
+    if (!page || !Array.isArray(page.threads)) {
+      throw new Error(`Invalid response: ${method}`)
+    }
+
+    threads.push(...page.threads)
+    cursor = page.next_cursor ?? null
+
+    if (cursor === null) {
+      return threads
+    }
+
+    if (typeof cursor !== 'string' || seen.has(cursor)) {
+      throw new Error(`Invalid cursor: ${method}`)
+    }
+
+    seen.add(cursor)
+  }
+
+  throw new Error(`Too many pages: ${method}`)
+}

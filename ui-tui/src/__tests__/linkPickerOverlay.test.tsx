@@ -7,18 +7,18 @@ import { expect, it, vi } from 'vitest'
 import { LinkedThreadPicker } from '../components/linkedThreadPicker.js'
 import { DEFAULT_THEME } from '../theme.js'
 
-// The `/link` picker: one `session.foreign.status` decides what is selectable, each linkable
+// The `/link` picker: one `session.foreign.status` decides which stores are readable, each readable
 // agent's `session.<agent>.list` supplies rows, and Enter links the selected native thread then
 // resumes the Hermes session the backend returned.
 
 const LABELS: Record<string, string> = { claude: 'Claude Code', codex: 'Codex', mistral: 'Mistral Vibe' }
 
-const agentRow = (agent: string, writable = true, reason: null | string = null) => ({
+const agentRow = (agent: string, writable = true, reason: null | string = null, readable = writable) => ({
   agent,
   cli: { available: true, command: agent, path: null, reason: null, reason_code: null, source: 'path', version: null },
   continue_status: { reason, reason_code: writable ? null : 'cli_missing', supported: true, writable },
   label: LABELS[agent],
-  store: { available: true, readable: true, reason: null, reason_code: null }
+  store: { available: true, readable, reason: readable ? null : reason, reason_code: readable ? null : 'store_unreadable' }
 })
 
 function mount(request: (method: string, params: any) => Promise<unknown>) {
@@ -46,7 +46,7 @@ function mount(request: (method: string, params: any) => Promise<unknown>) {
   return { gw, instance, onCancel, onResume, out, stdin, element }
 }
 
-it('lists an agent the host can serve, links the selected thread and resumes it', async () => {
+it('lists a readable agent, links the selected thread and resumes it', async () => {
   const picker = mount(async (method: string) => {
     if (method === 'session.foreign.status') {
       return {
@@ -73,7 +73,7 @@ it('lists an agent the host can serve, links the selected thread and resumes it'
   try {
     // The capability answer is asked ONCE for the whole panel.
     await vi.waitFor(() => expect(picker.gw.request).toHaveBeenCalledWith('session.foreign.status', {}))
-    await vi.waitFor(() => expect(picker.gw.request).toHaveBeenCalledWith('session.codex.list', {}))
+    await vi.waitFor(() => expect(picker.gw.request).toHaveBeenCalledWith('session.codex.list', { limit: 100 }))
     picker.instance.rerender(picker.element)
 
     await vi.waitFor(() => expect(picker.out.text).toContain('Fix the flaky test'))
@@ -81,7 +81,7 @@ it('lists an agent the host can serve, links the selected thread and resumes it'
     expect(picker.out.text).toContain('Claude Code')
     expect(picker.out.text).toContain('Claude Code is not installed on build-host.')
     expect(picker.gw.request.mock.calls.filter(([method]) => method === 'session.foreign.status')).toHaveLength(1)
-    // An agent the host cannot continue never gets its store read: it is shown, not queried.
+    // An agent with no readable store is shown, not queried.
     expect(picker.gw.request.mock.calls.filter(([method]) => method === 'session.claude.list')).toHaveLength(0)
 
     picker.stdin.write('\r')
@@ -110,7 +110,7 @@ it('keeps a failed link on screen as an error line and resumes nothing', async (
   })
 
   try {
-    await vi.waitFor(() => expect(picker.gw.request).toHaveBeenCalledWith('session.codex.list', {}))
+    await vi.waitFor(() => expect(picker.gw.request).toHaveBeenCalledWith('session.codex.list', { limit: 100 }))
     picker.instance.rerender(picker.element)
     await vi.waitFor(() => expect(picker.out.text).toContain('Refactor the parser'))
 
@@ -123,7 +123,57 @@ it('keeps a failed link on screen as an error line and resumes nothing', async (
   }
 })
 
-it('treats an unanswered capability probe as nothing to link, not as writable', async () => {
+it('pages a readable but non-writable Codex store and lets the user link its history', async () => {
+  const picker = mount(async (method: string, params: any) => {
+    if (method === 'session.foreign.status') {
+      return {
+        agents: [
+          agentRow('codex', false, 'Codex CLI cannot continue threads on build-host.', true),
+          agentRow('claude', false, 'Claude Code is not installed on build-host.'),
+          agentRow('mistral', false, 'Mistral is not installed on build-host.')
+        ],
+        host: 'build-host'
+      }
+    }
+
+    if (method === 'session.codex.list') {
+      return params.cursor
+        ? { next_cursor: null, threads: [{ id: 'older-thread', title: 'Older readable thread', updated_at: 1 }] }
+        : { next_cursor: 'next-page', threads: [{ id: 'newer-thread', title: 'Newer readable thread', updated_at: 2 }] }
+    }
+
+    if (method === 'session.codex.link') {
+      return { already_linked: false, session_id: 'read-only-linked' }
+    }
+
+    throw Object.assign(new Error(`unknown method: ${method}`), { code: -32601 })
+  })
+
+  try {
+    await vi.waitFor(() => expect(picker.gw.request).toHaveBeenCalledWith('session.codex.list', { limit: 100 }))
+    await vi.waitFor(() =>
+      expect(picker.gw.request).toHaveBeenCalledWith('session.codex.list', { limit: 100, cursor: 'next-page' })
+    )
+    picker.instance.rerender(picker.element)
+
+    await vi.waitFor(() => expect(picker.out.text).toContain('Older readable thread'))
+    expect(picker.out.text).toContain('read-only here: Codex CLI cannot continue threads on build-host.')
+
+    picker.stdin.write('\u001B[B')
+    await new Promise(resolve => setImmediate(resolve))
+    picker.instance.rerender(picker.element)
+    picker.stdin.write('\r')
+
+    await vi.waitFor(() =>
+      expect(picker.gw.request).toHaveBeenCalledWith('session.codex.link', { thread_id: 'older-thread' })
+    )
+    await vi.waitFor(() => expect(picker.onResume).toHaveBeenCalledWith('read-only-linked'))
+  } finally {
+    picker.instance.unmount()
+  }
+})
+
+it('treats an unanswered capability probe as nothing to link, not as readable', async () => {
   const picker = mount(async (method: string) => {
     if (method === 'session.foreign.status') {
       throw new Error('unknown_method: session.foreign.status')

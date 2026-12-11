@@ -6,11 +6,10 @@ import {
   agentLinkStates,
   type LinkAgentState,
   type LinkCreated,
-  linkListMethod,
   linkMethod,
   linkParams,
-  type LinkThreadPage,
-  type LinkThreadRow
+  type LinkThreadRow,
+  listLinkedThreads
 } from '../app/slash/linkedThreads.js'
 import type { GatewayClient } from '../gatewayClient.js'
 import { asRpcResult, rpcErrorMessage } from '../lib/rpc.js'
@@ -44,13 +43,12 @@ const rowTitle = (thread: LinkThreadRow) => thread.title.trim() || thread.id
 const rowKey = (agent: ForeignAgent, id: string) => `${agent}:${id}`
 
 /**
- * `/link-thread`'s picker: the native threads this host can be continued from, one section per agent.
+ * `/link-thread`'s picker: native threads readable from this profile's host, one section per agent.
  *
- * The capability answer (`session.foreign.status`) is asked ONCE when the panel opens and decides
- * what is selectable: an agent the host cannot serve renders its reason and no rows, so Enter can
- * never fire a link the next send would refuse. Threads come from the same RPCs the linked
- * transcript views read (`session.<agent>.list`), and a row links + resumes through `onResume`, so
- * the user lands in the new Hermes session with the prompt ready.
+ * The capability answer (`session.foreign.status`) is asked ONCE when the panel opens. Readable
+ * stores can be browsed and linked even when this host cannot append to their native threads;
+ * those rows carry a read-only reason. `session.<agent>.list` is paged, and the gateway's active
+ * profile scope applies to every page and the subsequent link.
  */
 export function LinkedThreadPicker({ gw, initialAgent, maxWidth, onCancel, onResume, t }: LinkedThreadPickerProps) {
   const [statusHost, setStatusHost] = useState('')
@@ -69,21 +67,21 @@ export function LinkedThreadPicker({ gw, initialAgent, maxWidth, onCancel, onRes
   useEffect(() => {
     let live = true
 
-    // One page per agent the host can serve; a failing store blocks only that agent.
+    // All pages for each readable agent; a failing store blocks only that agent.
     const loadThreads = async (next: PickerSection[]) => {
       const loaded = await Promise.all(
         next.map(async section => {
-          if (!section.writable) {
+          if (!section.readable) {
             return { ...section, loaded: true }
           }
 
           try {
-            const page = asRpcResult<LinkThreadPage>(await gw.request(linkListMethod(section.agent), {}))
+            const threads = await listLinkedThreads(section.agent, (method, params) => gw.request(method, params))
 
-            return { ...section, loaded: true, threads: page?.threads ?? [] }
+            return { ...section, loaded: true, threads }
           } catch (e: unknown) {
             // The list is the store probe that matters for a link: no page, no rows, host's reason.
-            return { ...section, loaded: true, reason: rpcErrorMessage(e), threads: [], writable: false }
+            return { ...section, loaded: true, reason: rpcErrorMessage(e), threads: [], readable: false, writable: false }
           }
         })
       )
@@ -118,7 +116,7 @@ export function LinkedThreadPicker({ gw, initialAgent, maxWidth, onCancel, onRes
           return
         }
 
-        // No capability answer is NOT writable: every agent stays unavailable with its reason.
+        // No capability answer is not readable: every agent stays unavailable with its reason.
         setErr(`error: ${rpcErrorMessage(e)}`)
         setSections(agentLinkStates(null).map(state => ({ ...state, loaded: true, threads: [] })))
       })
@@ -132,7 +130,7 @@ export function LinkedThreadPicker({ gw, initialAgent, maxWidth, onCancel, onRes
     () =>
       (sections ?? []).reduce<PickerRow[]>(
         (acc, section) =>
-          section.writable
+          section.readable
             ? [...acc, ...section.threads.map(thread => ({ agent: section.agent, index: acc.length, thread }))]
             : acc,
         []
@@ -220,8 +218,8 @@ export function LinkedThreadPicker({ gw, initialAgent, maxWidth, onCancel, onRes
       </Text>
       <Text color={t.color.muted} wrap="truncate-end">
         {statusHost
-          ? `continue a Codex / Claude Code / Mistral Vibe thread · host: ${statusHost}`
-          : 'continue a Codex / Claude Code / Mistral Vibe thread'}
+          ? `browse a Codex / Claude Code / Mistral Vibe thread · host: ${statusHost}`
+          : 'browse a Codex / Claude Code / Mistral Vibe thread'}
       </Text>
       <Text color={t.color.label} wrap="truncate-end">
         {err || linking ? err || 'linking…' : ' '}
@@ -235,7 +233,7 @@ export function LinkedThreadPicker({ gw, initialAgent, maxWidth, onCancel, onRes
             <Text bold color={t.color.muted} wrap="truncate-end">
               {section.label}
             </Text>
-            {section.writable
+            {section.readable
               ? section.threads.map(thread => {
                   const index = rows.find(row => row.agent === section.agent && row.thread.id === thread.id)?.index
 
@@ -255,17 +253,23 @@ export function LinkedThreadPicker({ gw, initialAgent, maxWidth, onCancel, onRes
                   ) : null
                 })
               : null}
-            {section.writable && section.threads.length === 0 ? (
+            {section.readable && section.threads.length === 0 ? (
               <Text color={t.color.muted} wrap="truncate-end">
                 {section.loaded ? '  no threads in its store' : '  loading threads…'}
               </Text>
             ) : null}
-            {section.writable ? null : (
+            {section.readable && !section.writable ? (
+              <Text color={t.color.label} wrap="truncate-end">
+                {'↳ read-only here: '}
+                {section.reason}
+              </Text>
+            ) : null}
+            {!section.readable ? (
               <Text color={t.color.label} wrap="truncate-end">
                 {'✗ '}
                 {section.reason}
               </Text>
-            )}
+            ) : null}
           </Box>
         ))
       )}
