@@ -121,4 +121,26 @@ describe('session.replay_gap recovery', () => {
     expect(sessionTileDelegate()).toBe(delegate)
   })
 
+  it('shows a retryable tile error when an authoritative reconnect snapshot fails', async () => {
+    const ownerRoute = { connectionId: 'remote-c', profile: 'tile-profile', targetProfile: 'backend-tile-profile' }
+
+    const resumeTile = vi.fn(async () => {
+      throw new Error('native history offline')
+    })
+
+    const state = createClientSessionState('stored-tile')
+
+    $sessionTiles.set([{ ownerRoute, runtimeId: 'runtime-tile', storedSessionId: 'stored-tile' }] as never)
+    setSessionTileDelegate({ ...inertDelegate(), resumeTile } as never)
+
+    const stream = renderMessageStream('runtime-other', {
+      states: new Map([['runtime-tile', state]])
+    })
+
+    act(() => stream.handleEvent(replayGap('runtime-tile', ownerRoute)))
+
+    await waitFor(() => expect($sessionTiles.get()[0]?.error).toBe('native history offline'))
+    expect($sessionTiles.get()[0]?.runtimeId).toBe('runtime-tile')
+  })
+
 })

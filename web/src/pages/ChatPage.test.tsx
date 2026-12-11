@@ -967,4 +967,24 @@ describe("ChatPage WebGL renderer gating", () => {
 
     expect(webglInstances[0].disposed).toBe(true);
   });
+
+  // BYOT (bring your own terminal) mirrors an external terminal instead of
+  // spawning the embedded PTY, so a `?resume=<linked id>` target must never be
+  // forwarded: the native tool owns that transcript, and a PTY resume of a
+  // pointer row would try to load Hermes rows that do not exist.
+  it("drops the resume target from a BYOT attach and dials the external terminal", async () => {
+    const { default: ChatPage } = await import("./ChatPage");
+    await render(
+      <MemoryRouter initialEntries={["/chat?byot=ext-terminal&resume=linked-thread"]}>
+        <ChatPage isActive />
+      </MemoryRouter>,
+    );
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+
+    expect(apiMocks.buildWsUrl).toHaveBeenCalledTimes(1);
+    const params = (apiMocks.buildWsUrl.mock.calls[0] as unknown as [string, Record<string, string>])[1];
+    expect(params.byot).toBe("ext-terminal");
+    expect(params.resume).toBeUndefined();
+    expect(params.attach).toBeUndefined();
+  });
 });

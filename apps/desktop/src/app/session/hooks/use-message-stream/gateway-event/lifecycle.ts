@@ -22,7 +22,13 @@ import { clearAllPrompts, clearApprovalRequest } from '@/store/prompts'
 import { markRuntimeGone } from '@/store/runtime-gone'
 import { getSessionOwnerHint, knownSessionOwner, ownerLookupSessionRows, requestSessionResume } from '@/store/session'
 import type { SessionOwnerScope } from '@/store/session-request-router'
-import { $sessionTiles, dropSessionState, sessionTileDelegate, unbindTileRuntime } from '@/store/session-states'
+import {
+  $sessionTiles,
+  dropSessionState,
+  patchSessionTile,
+  sessionTileDelegate,
+  unbindTileRuntime
+} from '@/store/session-states'
 // Leaf import (not the `@/themes` barrel) to avoid pulling the ThemeProvider
 // module graph into the gateway event hot path.
 import { ingestBackendSkin } from '@/themes/backend-sync'
@@ -280,9 +286,22 @@ function handleReplayGapEvent(ctx: GatewayEventContext): boolean {
   })
 
   if (tile) {
-    void sessionTileDelegate()
-      ?.resumeTile(tile.storedSessionId, { authoritativeSnapshot: true })
-      .catch(() => undefined)
+    const delegate = sessionTileDelegate()
+
+    void delegate?.resumeTile(tile.storedSessionId, { authoritativeSnapshot: true }).catch(error => {
+      const current = $sessionTiles.get().find(candidate => candidate.storedSessionId === tile.storedSessionId)
+
+      // A later route or reconnect may have rebound the tile while the
+      // snapshot was in flight. Only surface the failure on the binding that
+      // requested this recovery; stale failures must not mask newer history.
+      if (current?.runtimeId !== tile.runtimeId) {
+        return
+      }
+
+      patchSessionTile(tile.storedSessionId, {
+        error: error instanceof Error ? error.message : String(error)
+      })
+    })
   }
 
   return true

@@ -107,4 +107,18 @@ describe('sessionMessagesSignature', () => {
     const one = [msg('user', 'hi')]
     expect(sessionMessagesSignature(one)).not.toBe(sessionMessagesSignature([...one, msg('assistant', 'hey')]))
   })
+
+  it('uses native row identity when linked messages have identical text and timestamps', () => {
+    const first = { ...msg('user', 'same'), timestamp: 1000, codex_native_row_id: 'row-a' }
+    const second = { ...msg('user', 'same'), timestamp: 1000, codex_native_row_id: 'row-b' }
+
+    expect(sessionMessagesSignature([first])).not.toBe(sessionMessagesSignature([second]))
+  })
+
+  it('notices native text changes even when the native row id stays stable', () => {
+    const before = { ...msg('assistant', ''), codex_native_row_id: 'row-a', text: 'first' }
+    const after = { ...msg('assistant', ''), codex_native_row_id: 'row-a', text: 'updated' }
+
+    expect(sessionMessagesSignature([before])).not.toBe(sessionMessagesSignature([after]))
+  })
 })

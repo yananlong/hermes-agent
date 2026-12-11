@@ -15,9 +15,9 @@ import type { SessionMessagesResponse, SessionResumeResult } from '@/types/herme
  * - A linked pointer can be retargeted between the read and the attach, so the
  *   page is published only when the owner confirms the same native thread. A
  *   mismatch is a changed history, never a graft.
- * - The socket can drop and redial while the read is in flight. Publishing
- *   then would let the new socket's replay append the same turn twice, so a
- *   failed replay barrier drops the page.
+ * - The socket can drop and redial while the read is in flight. A failed
+ *   replay barrier forces a fresh page read, so the new socket's replay and
+ *   the persisted snapshot describe the same tail.
  */
 export interface PrefetchAgainstAttach {
   /** The attach snapshot, already awaited. */
@@ -28,6 +28,30 @@ export interface PrefetchAgainstAttach {
   page: null | SessionMessagesResponse
   /** The read's own failure, for a linked pointer that ends up with no page. */
   readError: unknown
+}
+
+/** The profile a captured resume scope names, for the post-attach page guard. */
+export function resumeScopeProfile(scope: ProfileScope | undefined): string | undefined {
+  return typeof scope === 'string' ? scope : scope?.profile || undefined
+}
+
+function assertAttachedPageIdentity(
+  page: null | SessionMessagesResponse,
+  linkedIdentity: string | undefined,
+  linkedCodex: boolean,
+  expectedProfile?: string
+): void {
+  if (page && (linkedIdentity || page.native_history) && linkedIdentity !== page.native_history?.identity) {
+    throw new LinkedHistoryChangedError()
+  }
+
+  if (linkedCodex && !page?.native_history) {
+    throw new LinkedHistoryChangedError()
+  }
+
+  if (page?.native_history && expectedProfile && page.profile && page.profile !== expectedProfile) {
+    throw new LinkedHistoryChangedError()
+  }
 }
 
 export async function prefetchAgainstAttach(options: {
@@ -41,6 +65,10 @@ export async function prefetchAgainstAttach(options: {
   resume: Promise<SessionResumeResult>
   /** Resolves false when the redialed socket dropped this read. */
   replayBarrier: () => Promise<boolean> | undefined
+  /** Force a post-attach native read for replay-gap snapshots. */
+  refreshAfterAttach?: boolean
+  /** The profile the captured request must have reached. */
+  expectedProfile?: string
 }): Promise<PrefetchAgainstAttach> {
   let page: null | SessionMessagesResponse = null
   let readError: unknown = null
@@ -59,7 +87,11 @@ export async function prefetchAgainstAttach(options: {
   // ordinary session, so whatever it painted is not this thread's transcript.
   const becameLinked = Boolean(linkedIdentity) && !options.linkedCodex
 
-  if (linkedIdentity && !page) {
+  const refreshNativeAfterAttach = Boolean(
+    options.refreshAfterAttach && (options.linkedCodex || linkedIdentity || page?.native_history)
+  )
+
+  if (refreshNativeAfterAttach || (linkedIdentity && !page?.native_history)) {
     page = await options.readAgain()
   }
 
@@ -72,12 +104,10 @@ export async function prefetchAgainstAttach(options: {
   const replay = options.replayBarrier()
 
   if (page && replay && !(await replay)) {
-    page = null
+    page = await options.readAgain()
   }
 
-  if (page && (linkedIdentity || page.native_history) && linkedIdentity !== page.native_history?.identity) {
-    throw new LinkedHistoryChangedError()
-  }
+  assertAttachedPageIdentity(page, linkedIdentity, options.linkedCodex, options.expectedProfile)
 
   return { attached, becameLinked, page, readError }
 }
