@@ -192,7 +192,9 @@ import {
   sessionRouteOwnerForWindow,
   takeWarmSessionCache
 } from './resume-owner'
-import { coldTranscriptPrefetch, startHoistedTranscriptPrefetch } from './resume-prefetch'
+import { preferredResumeMessages } from './resume-preferred-messages'
+import { coldTranscriptPrefetch, prefetchAgainstAttach, startHoistedTranscriptPrefetch } from './resume-prefetch'
+import { projectResumedPrompts } from './resume-prompt-projection'
 import {
   livePromptStreamId,
   liveTurnSettledDuringResume,
@@ -2017,7 +2019,10 @@ export function useSessionActions({
           prefetch: prefetchPromise,
           readAgain: () => getLatestSessionMessages(storedSessionId, sessionRestScope),
           replayBarrier: () => (viewRuntimeId ? pendingSessionReplay(viewRuntimeId) : undefined),
-          resume: resumePromise
+          resume: resumePromise,
+          refreshAfterAttach: options?.authoritativeSnapshot,
+          expectedProfile:
+            typeof sessionRestScope === 'string' ? sessionRestScope : sessionRestScope?.profile || undefined
         })
 
         const attached = settled.attached
