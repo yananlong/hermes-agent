@@ -123,7 +123,15 @@ const {
 const apiMocks = vi.hoisted(() => ({
   buildWsUrl: vi.fn(async () => "ws://localhost/api/pty?channel=chat-1"),
   getConfig: vi.fn(async (): Promise<Record<string, unknown>> => ({})),
+  // `?resume=` verification (useLinkedResume) and the descendant redirect.
+  // Neither is exercised by tests that do not visit a resume URL, so the
+  // defaults are per-test.
+  getSessionDetail: vi.fn(),
+  getSessionLatestDescendant: vi.fn(),
 }));
+// The management profile the dashboard switcher selected. A mutable holder so
+// one test can prove profile-scoped resume without re-mocking the module.
+const profileScope = vi.hoisted(() => ({ profile: "" }));
 const uploadChatImage = vi.hoisted(() =>
   vi.fn(async () => ({ path: "/tmp/pasted.png" })),
 );
@@ -152,7 +160,12 @@ vi.mock("@/contexts/usePageHeader", () => ({
   usePageHeader: () => ({ setEnd: vi.fn(), setTitle: vi.fn() }),
 }));
 vi.mock("@/contexts/useProfileScope", () => ({
-  useProfileScope: () => ({ profile: "" }),
+  useProfileScope: () => ({ profile: profileScope.profile }),
+}));
+// The linked capability note opens a gateway socket of its own; a page test
+// asserts what ChatPage does with the verdict, not what the host advertises.
+vi.mock("@/lib/use-foreign-capability", () => ({
+  useForeignCapability: () => undefined,
 }));
 vi.mock("@/themes", () => ({
   useTheme: () => ({ theme: { terminalBackground: "#000000" } }),
@@ -164,6 +177,11 @@ vi.mock("@/i18n", () => ({
         closeModelTools: "Close model tools",
         modelToolsSheetSubtitle: "Tools",
         modelToolsSheetTitle: "Model",
+      },
+      sessions: {
+        linkedReadonlyWarning: "Opens linked history read-only",
+        linkedResumeUnverified: "Could not verify this session",
+        newChat: "New chat",
       },
     },
   }),
@@ -242,7 +260,14 @@ async function render(ui: ReactNode) {
 beforeEach(() => {
   FakeWebSocket.instances = [];
   FakeTerminal.instances = [];
+  profileScope.profile = "";
   apiMocks.getConfig.mockReset().mockResolvedValue({});
+  apiMocks.getSessionDetail.mockReset();
+  // A descendant lookup that answers for no other id leaves the resume target
+  // untouched, which is what every test below expects unless it says otherwise.
+  apiMocks.getSessionLatestDescendant
+    .mockReset()
+    .mockResolvedValue({ requested_session_id: "", session_id: "", path: [] });
   webglInstances.length = 0;
   maybeReloadForLoopbackWsAuthFailure.mockClear();
   apiMocks.buildWsUrl.mockReset();
@@ -992,5 +1017,83 @@ describe("ChatPage WebGL renderer gating", () => {
     expect(params.byot).toBe("ext-terminal");
     expect(params.resume).toBeUndefined();
     expect(params.attach).toBeUndefined();
+  });
+});
+
+describe("ChatPage linked resume", () => {
+  // A linked Codex row IS opened here: the embedded TUI is a canonical client
+  // that pages the native transcript and appends new turns to that thread. The
+  // dashboard's job is to prove the row before spawning and to scope the child
+  // to the profile the row was listed under.
+  it("opens a verified linked Codex row in the embedded TUI under the scoped profile", async () => {
+    profileScope.profile = "worker_beta";
+    apiMocks.getSessionDetail.mockResolvedValue({
+      id: "codex-thread",
+      title: "Codex thread",
+      codex_linked: true,
+      profile: "worker_beta",
+    });
+    apiMocks.getSessionLatestDescendant.mockResolvedValue({
+      requested_session_id: "codex-thread",
+      session_id: "codex-thread",
+      path: [],
+    });
+
+    const { default: ChatPage } = await import("./ChatPage");
+    await render(
+      <MemoryRouter initialEntries={["/chat?resume=codex-thread"]}>
+        <ChatPage isActive />
+      </MemoryRouter>,
+    );
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+
+    // The single-session lookup is what proves the row is a pointer; it must
+    // ask the profile the row was listed under, not the launch profile.
+    expect(apiMocks.getSessionDetail).toHaveBeenCalledWith("codex-thread", "worker_beta");
+
+    const params = (apiMocks.buildWsUrl.mock.calls[0] as unknown as [string, Record<string, string>])[1];
+    expect(params.resume).toBe("codex-thread");
+    expect(params.profile).toBe("worker_beta");
+    expect(params.attach).toEqual(expect.any(String));
+    expect(params.byot).toBeUndefined();
+  });
+
+  // An unanswered/failed lookup is not "ordinary session": spawning a PTY for a
+  // row we could not vouch for is the bug the gate exists for.
+  it("refuses to spawn the PTY when the resume target cannot be verified", async () => {
+    apiMocks.getSessionDetail.mockRejectedValue(
+      Object.assign(new Error("store busy"), { status: 503 }),
+    );
+
+    const { default: ChatPage } = await import("./ChatPage");
+    await render(
+      <MemoryRouter initialEntries={["/chat?resume=unknown-row"]}>
+        <ChatPage isActive />
+      </MemoryRouter>,
+    );
+    await vi.waitFor(() => expect(container.textContent).toContain("Could not verify this session"));
+
+    expect(apiMocks.buildWsUrl).not.toHaveBeenCalled();
+    expect(FakeWebSocket.instances).toHaveLength(0);
+  });
+
+  // A definitive 404 says the row does not exist, so it cannot be a pointer and
+  // the ordinary resume path stays available.
+  it("keeps the ordinary resume path for a row the gateway says does not exist", async () => {
+    apiMocks.getSessionDetail.mockRejectedValue(
+      Object.assign(new Error("not found"), { status: 404 }),
+    );
+
+    const { default: ChatPage } = await import("./ChatPage");
+    await render(
+      <MemoryRouter initialEntries={["/chat?resume=gone-row"]}>
+        <ChatPage isActive />
+      </MemoryRouter>,
+    );
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+
+    const params = (apiMocks.buildWsUrl.mock.calls[0] as unknown as [string, Record<string, string>])[1];
+    expect(params.resume).toBe("gone-row");
+    expect(container.textContent).not.toContain("Could not verify this session");
   });
 });
