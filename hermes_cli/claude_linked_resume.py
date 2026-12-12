@@ -517,7 +517,7 @@ def run_linked_claude_turn(
     with native_thread_lock(target.native_session_id, timeout=lock_timeout):
         live = _live_peer_target(target, profile_home)
         if live is not None:
-            return _run_live_peer_turn(prompt, target, timeout=timeout,
+            return _run_live_peer_turn(prompt, target, profile_home=profile_home, timeout=timeout,
                                        cancel_event=cancel_event)
         return _run_sequential_resume_turn(
             prompt, target, claude_bin=claude_bin, config=config, timeout=timeout,
@@ -570,8 +570,8 @@ def _live_peer_target(target: LinkedClaudeTarget, profile_home: Any) -> Any:
         return None
 
 
-def _run_live_peer_turn(prompt: str, target: LinkedClaudeTarget, *, timeout: float | None,
-                        cancel_event: Any) -> LinkedClaudeTurn:
+def _run_live_peer_turn(prompt: str, target: LinkedClaudeTarget, *, profile_home: Any,
+                        timeout: float | None, cancel_event: Any) -> LinkedClaudeTurn:
     """Deliver *prompt* through the live session's messaging socket and watch it land.
 
     The live claude is the ONLY writer: we read the transcript before and after and never spawn a
@@ -592,8 +592,8 @@ def _run_live_peer_turn(prompt: str, target: LinkedClaudeTarget, *, timeout: flo
                   else min(peer.DEFAULT_RECEIPT_WAIT_SECONDS, max(0.05, deadline - time.monotonic())))
     try:
         send = peer.send_peer_prompt(
-            target.native_session_id, prompt, cancel_event=cancel_event,
-            reply_wait_s=reply_wait,
+            target.native_session_id, prompt, profile_home=profile_home,
+            cancel_event=cancel_event, reply_wait_s=reply_wait,
             landed=lambda msg_id: _peer_record_landed(target.session_path, before.size, msg_id))
     except peer.ClaudePeerError as exc:
         raise LinkedClaudeError(exc.code, exc.detail, target.native_session_id) from None

@@ -260,7 +260,8 @@ def env(tmp_path, monkeypatch, sock_dir):
 
 
 def write_registry(env, socket_path: str, *, pid: int | None = None, session_id: str = SID,
-                   proc_start: str | None = "live", **extra) -> None:
+                   proc_start: str | None = "live", sessions_dir: Path | None = None,
+                   **extra) -> None:
     """Publish one ``<pid>.json`` row the way Claude Code does for a live session."""
     real_pid = os.getpid() if pid is None else pid
     row = {"pid": real_pid, "sessionId": session_id, "messagingSocketPath": socket_path,
@@ -273,7 +274,9 @@ def write_registry(env, socket_path: str, *, pid: int | None = None, session_id:
     elif proc_start is not None:
         row["procStart"] = proc_start
     row.update(extra)
-    (env.sessions / f"{real_pid}.json").write_text(json.dumps(row), encoding="utf-8")
+    target = sessions_dir or env.sessions
+    target.mkdir(parents=True, exist_ok=True)
+    (target / f"{real_pid}.json").write_text(json.dumps(row), encoding="utf-8")
 
 
 def receiver(env, *, mode: str = "answer") -> FakeReceiver:
@@ -568,6 +571,24 @@ def test_a_started_but_unfinished_turn_reports_its_partial_text(env):
         assert turn.delivery == "streaming"
         assert turn.rows[-1]["content"] == "working on it"
         assert turn.final_text == "working on it"
+    finally:
+        inbox.close()
+
+
+def test_a_routed_profile_send_reads_that_profiles_registry(env, monkeypatch):
+    """The profile that resolved the target must be the profile the peer send reads."""
+    profile = env.tmp_path / "profile"
+    profile.mkdir()
+    routed_sessions = profile / "claude" / "sessions"
+    inbox = receiver(env, mode="answer")
+    try:
+        write_registry(env, inbox.socket_path, sessions_dir=routed_sessions)
+        monkeypatch.setattr(
+            peer, "resolve_claude_sessions_dir",
+            lambda profile_home=None: routed_sessions if profile_home == profile else env.sessions)
+        turn = run_turn(env, "carry on", profile_home=profile)
+        assert turn.transport == "peer" and turn.delivery == "complete"
+        assert spawn_log(env) == []
     finally:
         inbox.close()
 
