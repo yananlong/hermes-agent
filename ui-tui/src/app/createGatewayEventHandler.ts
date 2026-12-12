@@ -1431,15 +1431,15 @@ export function createGatewayEventHandler(ctx: GatewayEventHandlerContext): (ev:
         return
 
       case 'correction': {
-        // An accepted mid-turn correction another attached client submitted: the authority's
-        // journaled fanout. The submitter painted its own reply already (recorded by
-        // settleControlReply), so the ticket dedupes; a stale generation's frame settled into
-        // the FIFO/history already and must never paint into the turn on screen.
+        // The authority's journaled fanout for an accepted steer/redirect (re-delivered to the
+        // submitter too, deduped by ticket). Only an ACCEPTED frame paints, and never one from a
+        // generation that already settled; a `requeued` frame just names the admission now
+        // owning the words.
         const p = ev.payload
         const current = getUiState().info
 
         if (
-          p &&
+          p?.status === 'accepted' &&
           typeof p.execution_generation === 'number' &&
           typeof current?.execution_generation === 'number' &&
           p.execution_generation < current.execution_generation
