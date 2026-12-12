@@ -7,6 +7,7 @@
     "(architecture)",
     "(extending)",
     "(internals)",
-    "(packaging-releases)"
+    "(packaging-releases)",
+    "pinned-source-installs"
   ]
 }
