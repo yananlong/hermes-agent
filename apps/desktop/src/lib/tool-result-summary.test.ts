@@ -64,6 +64,42 @@ describe('formatToolResultSummary', () => {
     expect(summary).toContain('- Title: Build report')
     expect(summary).toContain('- Completed: true')
   })
+
+  // Codex (and any MCP server) returns tool output as typed content blocks. An item/field count
+  // there is not a summary: it hides the only thing the tool said.
+  it('reads an MCP content envelope as its text instead of an item count', () => {
+    expect(formatToolResultSummary({ content: [{ type: 'text', text: 'issue #1 alpha' }] })).toBe('issue #1 alpha')
+    expect(
+      formatToolResultSummary(
+        JSON.stringify({
+          content: [
+            { type: 'text', text: 'line one' },
+            { type: 'text', text: 'line two' }
+          ]
+        })
+      )
+    ).toBe('line one\n\nline two')
+  })
+
+  it('names a non-text MCP block so the reader knows the result carried one', () => {
+    const summary = formatToolResultSummary({
+      content: [{ type: 'text', text: 'chart attached' }, { type: 'image' }]
+    })
+
+    expect(summary).toContain('chart attached')
+    expect(summary).toContain('[image]')
+  })
+
+  it('reads a bare content-block list, the shape a Codex dynamic tool call reports', () => {
+    expect(formatToolResultSummary([{ type: 'text', text: 'sent to bob' }])).toBe('sent to bob')
+  })
+
+  it('keeps the key-value path for a record that is more than an MCP envelope', () => {
+    const summary = formatToolResultSummary({ content: [{ type: 'text', text: 'payload' }], status: 'ok' })
+
+    expect(summary).toContain('- Status: ok')
+    expect(summary).toContain('- Content:')
+  })
 })
 
 describe('extractToolErrorMessage', () => {

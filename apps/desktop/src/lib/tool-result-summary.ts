@@ -120,9 +120,79 @@ function summarizeScalar(v: unknown): string {
   return ''
 }
 
+// MCP tool results (and Codex's native projections of them) are a `content` list of typed
+// blocks: `[{type: 'text', text}, {type: 'image', ...}]`. Summarizing that as "1 item (2 fields)"
+// hides the only thing the tool said, leaving the text behind a raw-JSON payload dump. Read the
+// blocks instead: text verbatim, anything else named so the reader knows it was there.
+const MCP_CONTENT_BLOCK_TYPES = new Set(['audio', 'image', 'resource', 'resource_link', 'text'])
+// The envelope carries nothing else worth a key-value line; anything more (a status, an id) means
+// the record is not just a block list and keeps the generic summary.
+const MCP_ENVELOPE_KEYS = new Set(['content', 'isError', 'structuredContent'])
+
+function mcpBlockText(block: Json): string {
+  const type = typeof block.type === 'string' ? block.type.trim().toLowerCase() : ''
+
+  if (!MCP_CONTENT_BLOCK_TYPES.has(type)) {
+    return ''
+  }
+
+  if (type === 'text') {
+    return typeof block.text === 'string' ? block.text.trim() : ''
+  }
+
+  return `[${type === 'resource_link' ? 'resource link' : type}]`
+}
+
+/** Readable text of a list of MCP content blocks; empty unless EVERY entry is one. */
+function mcpContentBlocksText(value: unknown): string {
+  if (!Array.isArray(value) || !value.length) {
+    return ''
+  }
+
+  const parts: string[] = []
+
+  for (const block of value) {
+    if (!isRecord(block)) {
+      return ''
+    }
+
+    const type = typeof block.type === 'string' ? block.type.trim().toLowerCase() : ''
+
+    if (!MCP_CONTENT_BLOCK_TYPES.has(type)) {
+      return ''
+    }
+
+    const text = mcpBlockText(block)
+
+    if (text) {
+      parts.push(text)
+    }
+  }
+
+  return parts.join('\n\n').trim()
+}
+
+const isMcpEnvelope = (record: Json): boolean =>
+  Object.keys(record).every(k => MCP_ENVELOPE_KEYS.has(k) || isWrapperKey(k))
+
+/** The readable text of an MCP result envelope (or a bare block list); '' for anything else. */
+function mcpEnvelopeText(value: unknown): string {
+  if (Array.isArray(value)) {
+    return mcpContentBlocksText(value)
+  }
+
+  return isRecord(value) && isMcpEnvelope(value) ? mcpContentBlocksText(value.content) : ''
+}
+
 function summarizeRecordInline(record: Json, depth: number): string {
   if (depth > 3) {
     return pluralize(Object.keys(record).length, 'field')
+  }
+
+  const blocks = mcpEnvelopeText(record)
+
+  if (blocks) {
+    return clipInline(blocks, 150)
   }
 
   const title = firstString(record, ['title', 'name', 'path', 'file', 'filepath', 'url', 'href', 'link', 'id'])
@@ -192,6 +262,12 @@ function formatFieldValue(value: unknown, depth: number): string {
     return ''
   }
 
+  const blocks = mcpEnvelopeText(v)
+
+  if (blocks) {
+    return clipBlock(blocks)
+  }
+
   if (Array.isArray(v)) {
     if (!v.length) {
       return ''
@@ -247,6 +323,12 @@ function formatRecordSummary(record: Json, depth: number): string {
 
   if (!keys.length) {
     return ''
+  }
+
+  const blocks = mcpEnvelopeText(record)
+
+  if (blocks) {
+    return clipBlock(blocks)
   }
 
   if (depth <= 2) {
@@ -305,6 +387,12 @@ function formatSummaryValue(value: unknown, depth: number): string {
 
   if (v == null) {
     return ''
+  }
+
+  const blocks = mcpEnvelopeText(v)
+
+  if (blocks) {
+    return clipBlock(blocks)
   }
 
   if (Array.isArray(v)) {
