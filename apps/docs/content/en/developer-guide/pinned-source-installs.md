@@ -172,12 +172,11 @@ A source installation does not build the desktop app. `--stage desktop` /
 
 ## Measured cost
 
-A Linux x64 installation built this way (TUI + dashboard, `all` extra, browser
-and computer-use defaults skipped):
+A Linux x64 installation built this way (TUI + dashboard, `all` extra):
 
 | Piece | Size |
 |---|---|
-| Tool store (Python 3.14, Node, npm, pnpm, uv, ripgrep, ffmpeg) | ~1.1 GB |
+| Tool store (Python 3.14, Node, npm, pnpm, uv, ripgrep, ffmpeg, Chromium, cua-driver) | ~1.5 GB |
 | Python environment (`all` extra, ~240 distributions) | ~470 MB |
 | `node_modules` (root + TUI + web workspaces) | ~450 MB |
 | Checkout with built frontends (no `.git`, no `node_modules`) | ~470 MB |
