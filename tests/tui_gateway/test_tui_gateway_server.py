@@ -27,7 +27,7 @@ from persistence.conversation.messages import (
 from persistence.conversation.sessions import TitleSource, is_corrupt_model_config, parse_model_config
 from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_read import conversation, transcript_rows
-from tests.fixtures.storage_seed import seed_messages, seed_session
+from tests.fixtures.storage_seed import seed_messages, seed_session, seed_usage
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 from agent.subagents import background as ad
 from tui_gateway import server
@@ -3972,6 +3972,136 @@ def test_session_resume_profile_uses_profile_db_cwd(monkeypatch, tmp_path):
         assert "launch_update" not in captured
     finally:
         server._sessions.clear()
+
+
+def test_session_resume_restores_stored_runtime_from_a_real_store(monkeypatch, tmp_path):
+    """The stored runtime a resume restores, read from a row a REAL state.db persisted.
+
+    ``test_session_resume_passes_stored_runtime_to_agent`` asserts the same contract against a record
+    double, which cannot prove the shape the store actually answers with: ``as_session_row()`` hands
+    the resume the model_config CELL (JSON text) while the ``SessionRecord`` beside it carries the
+    parsed mapping. This seeds the row through the normal store path and resumes it, so the override
+    projection is proven against the real record and not only against a double.
+    """
+    db = storage_handle(tmp_path)
+    seed_session(
+        db, "stored-session", "tui",
+        model_config={"reasoning_config": {"enabled": True, "effort": "high"},
+                      "service_tier": "priority", "base_url": "https://custom.example/v1",
+                      "api_mode": "chat_completions"})
+    # The model + billing columns are written the way a real turn writes them (the first accounted call).
+    seed_usage(db, "stored-session", input_tokens=10, model="gpt-5.4", billing_provider="openai-codex")
+    seed_messages(db, "stored-session", {"role": "user", "content": "hello"})
+    captured = {}
+
+    def fake_make_agent(sid, key, session_id=None, session_db=None, **kwargs):
+        captured.update(kwargs, session_db=session_db)
+        return types.SimpleNamespace(model="gpt-5.4", provider="openai-codex")
+
+    def fake_init_session(sid, key, agent, history, cols=80, **_kwargs):
+        server._sessions[sid] = {"agent": agent, "session_key": key, "history": list(history)}
+
+    monkeypatch.setattr(server, "_get_db", lambda: db)
+    monkeypatch.setattr(server, "_enable_gateway_prompts", lambda: None)
+    monkeypatch.setattr(server, "_set_session_context", lambda target, cwd=None: [])
+    monkeypatch.setattr(server, "_clear_session_context", lambda tokens: None)
+    monkeypatch.setattr(server, "_make_agent", fake_make_agent)
+    monkeypatch.setattr(server, "_session_info", lambda agent, *a: {"model": agent.model, "provider": agent.provider})
+    monkeypatch.setattr(server, "_init_session", fake_init_session)
+
+    try:
+        resp = server.handle_request(
+            {"id": "1", "method": "session.resume",
+             "params": {"session_id": "stored-session", "eager_build": True}})
+        sid = resp.get("result", {}).get("session_id")
+        assert "error" not in resp, resp
+        assert captured["model_override"] == {
+            "model": "gpt-5.4", "provider": "openai-codex",
+            "base_url": "https://custom.example/v1", "api_mode": "chat_completions",
+        }
+        assert captured["provider_override"] == "openai-codex"
+        assert captured["reasoning_config_override"] == {"enabled": True, "effort": "high"}
+        assert captured["service_tier_override"] == "priority"
+        # The eager build persists into the store the row was read from, and the stored transcript is served.
+        assert captured["session_db"] is db
+        assert [m.get("text") for m in resp["result"]["messages"]] == ["hello"]
+        assert server._sessions[sid]["model_override"] == captured["model_override"]
+    finally:
+        db.close()
+        server._sessions.clear()
+
+
+def test_session_resume_of_a_real_row_without_model_config(monkeypatch, tmp_path):
+    """A row persisted before runtime identities were stored (NULL model_config) still resumes.
+
+    The store answers such a row with an empty mapping (``SessionRecord.model_config`` is ``{}``) and a
+    NULL cell (``as_session_row()['model_config']``), so the resume must restore NO runtime override
+    rather than fail: this is the real-store form of the double that used to omit ``model_config``.
+    """
+    db = storage_handle(tmp_path)
+    seed_session(db, "bare-session", "tui")
+    seed_messages(db, "bare-session", {"role": "user", "content": "bare hello"})
+    captured = {}
+
+    def fake_make_agent(sid, key, session_id=None, session_db=None, **kwargs):
+        captured.update(kwargs)
+        return types.SimpleNamespace(model="test", provider="test")
+
+    def fake_init_session(sid, key, agent, history, cols=80, **_kwargs):
+        server._sessions[sid] = {"agent": agent, "session_key": key, "history": list(history)}
+
+    monkeypatch.setattr(server, "_get_db", lambda: db)
+    monkeypatch.setattr(server, "_enable_gateway_prompts", lambda: None)
+    monkeypatch.setattr(server, "_set_session_context", lambda target, cwd=None: [])
+    monkeypatch.setattr(server, "_clear_session_context", lambda tokens: None)
+    monkeypatch.setattr(server, "_make_agent", fake_make_agent)
+    monkeypatch.setattr(server, "_session_info", lambda agent, *a: {"model": "test"})
+    monkeypatch.setattr(server, "_init_session", fake_init_session)
+
+    try:
+        resp = server.handle_request(
+            {"id": "1", "method": "session.resume", "params": {"session_id": "bare-session", "eager_build": True}})
+        assert "error" not in resp, resp
+        assert "model_override" not in captured and "provider_override" not in captured
+        assert [m.get("text") for m in resp["result"]["messages"]] == ["bare hello"]
+        assert resp["result"]["session_key"] == "bare-session"
+    finally:
+        db.close()
+        server._sessions.clear()
+
+
+@pytest.mark.parametrize("eager", [False, True])
+def test_session_resume_of_a_row_with_an_unreadable_model_config_is_a_typed_refusal(monkeypatch, tmp_path, eager):
+    """A corrupt ``model_config`` cell resumes as the documented 4095, not "its transcript could not be read".
+
+    ``_linked_foreign_target`` decodes the cell STRICTLY (``row_model_config``): a cell this reader cannot
+    parse proves nothing about the row, and "not linked" would detach a pointer from its native thread.
+    ``session.resume`` maps that ``LinkedConfigUnreadable`` to 4095, but the cold/eager history wraps caught
+    it as a generic read failure first, so the typed refusal ``session.history`` answers never reached a
+    client for the DEFAULT resume shape. The real store is used so the refusal comes from the row itself,
+    not from a monkeypatched raise point.
+    """
+    db = storage_handle(tmp_path)
+    seed_session(db, "damaged-row", "tui", model_config={"service_tier": "priority"})
+    seed_messages(db, "damaged-row", {"role": "user", "content": "hello"})
+    raw_holder(db)._execute_write(lambda conn: conn.execute(
+        "UPDATE sessions SET model_config = 'not json' WHERE id = 'damaged-row'"))
+    assert db.sessions.get("damaged-row").model_config_corrupt is True
+    assert db.sessions.get("damaged-row").model_config == {}
+
+    monkeypatch.setattr(server, "_get_db", lambda: db)
+    monkeypatch.setattr(server, "_enable_gateway_prompts", lambda: None)
+
+    try:
+        params = {"session_id": "damaged-row", **({"eager_build": True} if eager else {})}
+        resp = server.handle_request({"id": "1", "method": "session.resume", "params": params})
+    finally:
+        db.close()
+
+    assert resp["error"]["code"] == 4095, resp
+    assert resp["error"]["data"]["reason"] == "LINKED_CONFIG_UNREADABLE"
+    assert "re-link" in resp["error"]["message"]
+    assert "transcript could not be read" not in resp["error"]["message"]
 
 
 def test_session_cwd_set_profile_session_updates_profile_db(monkeypatch, tmp_path):

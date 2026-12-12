@@ -849,6 +849,18 @@ def _resume_deferred(ctx: _Resume) -> dict:
                             message_count=record["resume_message_count"], status="resuming", hydrating=True)
 
 
+def _is_linked_config_unreadable(exc) -> bool:
+    """Whether ``exc`` is the typed unreadable-pointer refusal (``LinkedConfigUnreadable``, a ``ValueError``).
+
+    Imported lazily like the handler's own import (the seam keeps ``hermes_cli`` out of the gateway's
+    import graph). The cold/eager wraps below must let it through: ``session.resume`` answers the
+    documented 4095 for it, while their generic wrap would misreport a row the USER can repair (re-link
+    it) as "its transcript could not be read" — the read never even happened.
+    """
+    from hermes_cli.foreign_linked_store import LinkedConfigUnreadable
+    return isinstance(exc, LinkedConfigUnreadable)
+
+
 def _resume_cold(ctx: _Resume) -> dict:
     """Default cold resume: transcript now, agent OFF the response path (_make_agent can block for seconds;
     callers await this RPC before painting) — pre-warmed on a timer, _sess() builds on demand if the first
@@ -857,6 +869,8 @@ def _resume_cold(ctx: _Resume) -> dict:
     try:
         history, display_history, raw_history = ctx.restore()
     except Exception as e:
+        if _is_linked_config_unreadable(e):
+            raise  # the handler answers the typed 4095 (never the generic transcript-read 5000)
         return _err(ctx.rid, 5000, resume_failed_message(e))
     with _profile_build_scope(ctx.profile_home):
         overrides = _stored_session_runtime_overrides(ctx.found)
@@ -888,6 +902,8 @@ def _resume_eager(ctx: _Resume) -> dict:
                 context_cwd_is_launch_artifact=(source in _LAUNCH_CWD_NOT_A_WORKSPACE and not ctx.profile_resume_cwd),
                 auth_user_id=_transport_auth_user_id(current_transport()), **stored_runtime_overrides)
         except Exception as e:
+            if _is_linked_config_unreadable(e):
+                raise  # the handler answers the typed 4095 (never the generic transcript-read 5000)
             return _err(ctx.rid, 5000, resume_failed_message(e))
     with _session_resume_lock:
         live = _find_live_session_by_key(ctx.target, ctx.profile_home)
