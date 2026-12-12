@@ -2,9 +2,11 @@ import type { SessionInfo } from '@hermes/shared/gateway-types'
 
 export type PendingRow = NonNullable<SessionInfo['pending_submissions']>[number]
 
-// Ids remembered per lease: a session's correction/requeue traffic is small, and the cap
-// keeps a long-lived renderer's ledger bounded.
-const LEDGER_CAP = 64
+// Ids remembered per lease: a session's correction/requeue traffic is small next to this cap
+// (~20 KiB worst case), and the bound keeps a long-lived renderer's ledger from growing with
+// the process. It must comfortably exceed a replay ring's window, or an evicted ticket could
+// let a replayed frame paint its words again.
+const LEDGER_CAP = 512
 
 /** A bounded insertion-ordered id set: the oldest entry leaves once the cap is reached. */
 const remember = <T extends Set<string>>(ledger: T, id: string) => {
