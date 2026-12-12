@@ -151,6 +151,19 @@ describe('ownershipErrorSurface', () => {
     expect(errorSurface).toEqual({ layer: 'gateway', code: 'session_read_only', retryable: false })
     expect(errorCardActions(errorSurface)).toEqual({ primary: 'start_new_session' })
   })
+
+  it('marks a refused linked-thread append with no action, because the native tool owns the turn', () => {
+    // The capability probe said writable (or the gateway changed under us), the send landed on the
+    // owner, and the owner refused: the words must come back with the reason, not a Retry.
+    const err = new JsonRpcGatewayError('linked_session_read_only', {
+      code: 4001,
+      data: { reason: 'linked_session_read_only' }
+    })
+    const { errorSurface } = ownershipErrorSurface(err)
+
+    expect(errorSurface).toEqual({ layer: 'gateway', code: 'linked_session_read_only', retryable: false })
+    expect(errorCardActions(errorSurface)).toEqual({ primary: null })
+  })
 })
 
 describe('withSessionNotFoundResume', () => {

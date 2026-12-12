@@ -1300,7 +1300,26 @@ function toolDetailText(
     return cronjobDetail(argsRecord, resultRecord)
   }
 
-  return fallbackDetailText(argsRecord, resultRecord)
+  return genericDetail(part, argsRecord, resultRecord)
+}
+
+/**
+ * The last rung for a tool without a specific renderer. A top-level list result has no key-value
+ * lines to summarize (a Codex dynamic tool call reports its MCP content blocks this way), so read
+ * its blocks instead of leaving the expanded row empty.
+ */
+function genericDetail(
+  part: ToolPart,
+  argsRecord: Record<string, unknown>,
+  resultRecord: Record<string, unknown>
+): string {
+  const detail = fallbackDetailText(argsRecord, resultRecord)
+
+  if (detail || !Array.isArray(part.result)) {
+    return detail
+  }
+
+  return formatToolResultSummary(part.result)
 }
 
 export function toolCopyPayload(part: ToolPart, view: ToolView): { label: string; text: string } {
