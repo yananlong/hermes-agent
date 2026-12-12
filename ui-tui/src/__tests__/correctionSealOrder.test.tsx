@@ -355,6 +355,33 @@ it('ignores a correction frame from an older generation (it already settled into
   }
 })
 
+it('paints once when the accepted fanout frame arrives before this client’s own reply', async () => {
+  const h = mount('interrupt', () =>
+    Promise.resolve({ correction_id: 'c-race', execution_generation: 1, status: 'redirected' })
+  )
+
+  try {
+    streamedLiveTurn(h)
+    // The authority publishes the journaled frame before it answers the RPC, and both travel
+    // this one socket: the fanout lands first and the reply must not paint the words again.
+    h.event('correction', {
+      correction_id: 'c-race',
+      execution_generation: 1,
+      status: 'accepted',
+      text: 'redirect correction',
+      verb: 'redirect'
+    })
+    h.submission.dispatchSubmission('redirect correction')
+    await expect.poll(() => h.calls.filter(c => c.method === 'session.redirect').length).toBe(1)
+    await new Promise(resolve => setImmediate(resolve))
+
+    expect(h.userRows('redirect correction')).toHaveLength(1)
+    expect(h.lines()).toEqual(['assistant:Running the slow probe first.', 'user:redirect correction'])
+  } finally {
+    h.cleanup()
+  }
+})
+
 it('does not seal or paint when the correction is refused', async () => {
   const h = mount('interrupt', () => Promise.resolve({ status: 'rejected', execution_generation: 1 }))
 
