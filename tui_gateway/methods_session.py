@@ -856,7 +856,7 @@ def _resume_cold(ctx: _Resume) -> dict:
     sid, source, cwd = ctx.mint()
     try:
         history, display_history, raw_history = ctx.restore()
-    except Exception as e:
+    except Exception as e:  # health: allow BLE001 -- _resume_read_failure re-raises the typed refusal, else reports e
         return _resume_read_failure(ctx, e)  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
     with _profile_build_scope(ctx.profile_home):
         overrides = _stored_session_runtime_overrides(ctx.found)
@@ -887,7 +887,7 @@ def _resume_eager(ctx: _Resume) -> dict:
                 cwd_override=ctx.profile_resume_cwd or None,
                 context_cwd_is_launch_artifact=(source in _LAUNCH_CWD_NOT_A_WORKSPACE and not ctx.profile_resume_cwd),
                 auth_user_id=_transport_auth_user_id(current_transport()), **stored_runtime_overrides)
-        except Exception as e:
+        except Exception as e:  # health: allow BLE001 -- _resume_read_failure re-raises the typed refusal, else reports e
             return _resume_read_failure(ctx, e)  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
     with _session_resume_lock:
         live = _find_live_session_by_key(ctx.target, ctx.profile_home)
@@ -919,7 +919,7 @@ def _resume_eager(ctx: _Resume) -> dict:
                 if ctx.profile_home is not None:
                     session["profile_home"] = str(ctx.profile_home)
                 session.update(display_history_prefix=display_history_prefix, active_session_lease=None)
-        except Exception as e:
+        except Exception as e:  # health: allow BLE001 -- drops the half-built session, then reports e to the client
             # _init_session registers _sessions[sid] BEFORE its first db read; left in place the fast path
             # would serve that dead session forever.
             if ctx.owns_db:
