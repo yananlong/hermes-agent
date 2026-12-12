@@ -45,10 +45,15 @@ Discard remains visible and reports the error.
 Model, branch and compression use `session.mutate` with revision/generation
 preconditions and a stable request ID. The session picker reads `session.list`.
 Busy preference reads/writes are session scoped. Steer/redirect target the active
-generation; these controls are not durable prompt admissions. An ambiguous control
-reply is retained for inspection but never automatically or manually replayed;
-check the transcript before submitting a new correction. Unsupported controls do
-not silently become queued turns.
+generation. An accepted correction is journaled in the profile's store before the
+acknowledgement and delivered as the turn's own durable user row, so a Stop, restart
+or reconnect neither loses nor repeats the words (`inflight.corrections`); every
+attached viewer paints it live from the authority's `correction` frame, and the
+submitting client dedupes its optimistic bubble by the journal ticket. A correction
+the turn never delivered is requeued as the next prompt. An ambiguous control reply
+is retained for inspection but never automatically or manually replayed; check the
+transcript before submitting a new correction. Unsupported controls do not silently
+become queued turns.
 
 Image paths, startup images and clipboard images are staged on the Ink host.
 Local-owner files go into the captured profile's private `cache/images`; explicit
