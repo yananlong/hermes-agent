@@ -6,7 +6,7 @@ import stripAnsi from 'strip-ansi'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { applyAgentSnapshot } from '../app/agentRoster.js'
-import { releaseAllChildChats } from '../app/childChatStore.js'
+import { applyChildLiveDelta, releaseAllChildChats } from '../app/childChatStore.js'
 import { resetDelegationState } from '../app/delegationStore.js'
 import { patchTurnState } from '../app/turnStore.js'
 import { getUiState, patchUiState, resetUiState } from '../app/uiStore.js'
@@ -147,6 +147,31 @@ describe('agents overlay child chat', () => {
       harness.stdin.write('\x1b')
       await vi.waitFor(() => expect(harness.output()).toContain('↑↓/jk move'))
       expect(harness.output()).toContain('Audit the sa-live wire contract')
+    } finally {
+      harness.view.unmount()
+      harness.view.cleanup()
+      releaseAllChildChats()
+    }
+  })
+
+  it('renders the live reply and reasoning lanes before the child’s rows flush', async () => {
+    patchTurnState({ subagents: [liveChild('sa-live')] })
+    patchUiState({ showReasoning: true })
+    const gw = buildGateway()
+    const harness = await mount(gw, 30)
+
+    try {
+      await vi.waitFor(() => expect(harness.output()).toContain('Audit the sa-live wire contract'))
+      harness.stdin.write('\r')
+      await vi.waitFor(() => expect(harness.output()).toContain('search_files'))
+
+      // Deltas the parent stream relays while the child runs; the rows that will cover them
+      // are not in the page yet, so the chat owns the in-flight text.
+      applyChildLiveDelta('sa-live', 'reasoning', 'weighing the identity fields')
+      applyChildLiveDelta('sa-live', 'text', 'and the reply is still streaming')
+
+      await vi.waitFor(() => expect(harness.output()).toContain('weighing the identity fields'))
+      expect(harness.output()).toContain('and the reply is still streaming')
     } finally {
       harness.view.unmount()
       harness.view.cleanup()

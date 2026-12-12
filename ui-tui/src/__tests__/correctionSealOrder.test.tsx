@@ -322,7 +322,9 @@ it('never paints a requeued correction again — the queued admission owns that 
     h.event('correction', {
       admission_id: 'adm-requeued',
       correction_id: 'c-lost',
-      execution_generation: 1,
+      // An older generation: the requeue frame only names the queued admission, so the
+      // generation fence that guards painting must not drop the bookkeeping.
+      execution_generation: 0,
       status: 'requeued',
       text: 'undelivered words',
       verb: 'steer'
