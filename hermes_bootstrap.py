@@ -627,7 +627,7 @@ class RelaunchExit(SystemExit):
     relaunched = True
 
 
-from pm.environments import activate_dependencies, install_state_permission_message
+from pm.environments import NoCommittedEnvironment, activate_dependencies, install_state_permission_message
 from hermes_cli._early_recovery import recover_if_needed
 
 from hermes_cli._parser import command_argv
@@ -672,7 +672,12 @@ if not _pm_repair:
         if command_argv(sys.argv[1:])[:1] != ["pm"]:
             from hermes_cli.venv_sync import unbootable_launch_exit_code
 
-            print(f"hermes: {exc}; run `hermes pm repair`", file=sys.stderr)
+            # An unprovisioned home is an INSTALL, not a repair: `pm install` is the command that
+            # provisions a home (tools, Python and the `all` extra); `pm repair` is the recovery
+            # path for a recorded environment that is damaged.
+            remedy = ("run `hermes pm install` to provision this home"
+                      if isinstance(exc, NoCommittedEnvironment) else "run `hermes pm repair`")
+            print(f"hermes: {exc}; {remedy}", file=sys.stderr)
             raise SystemExit(unbootable_launch_exit_code(_root)) from None
 install_happy_eyeballs_socket_connect()
 export_scratch_tmp_env()
