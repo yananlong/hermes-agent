@@ -368,6 +368,30 @@ def test_a_refused_linked_turn_is_a_typed_result_not_a_generic_turn(
     assert transcript_rows(store, "row") == []
 
 
+def test_a_queued_live_peer_delivery_is_a_visible_ack_not_an_empty_success(store, monkeypatch):
+    """A busy native session accepted the prompt: that is a success with a deferred answer.
+
+    Returning an empty assistant row would look broken; returning an error would tell the user to
+    send the same prompt again, duplicating it in the receiving session's queue.
+    """
+    seed_session(store, "row", "desktop",
+                 model_config={"claude_linked_thread": True, "claude_session_id": CLAUDE_ID})
+    monkeypatch.setattr(route, "_run_claude", lambda *_a, **_k: SimpleNamespace(
+        rows=[], final_text="", delivery="queued", transport="peer",
+        native_session_id=CLAUDE_ID))
+    agent = _FakeAgent(store, "row")
+    state = _row_state(text="carry on")
+
+    result = conversation_loop._turn_without_loop(agent, state, "")
+
+    assert result is not None and result["completed"] is True and result["error"] is None
+    assert "Delivered to the running Claude Code session" in result["final_response"]
+    assert [row["role"] for row in state.messages] == ["user", "assistant"]
+    assert state.messages[-1]["content"].startswith("Delivered to the running Claude Code session")
+    assert result["agent_persisted"] is True
+    assert transcript_rows(store, "row") == [], "the pointer row stays empty"
+
+
 def test_a_linked_row_with_unreadable_configuration_fails_closed(store, monkeypatch):
     """A pointer row nobody can validate is refused rather than run as an ordinary session."""
     monkeypatch.setattr(route, "_linked_config", lambda: None)

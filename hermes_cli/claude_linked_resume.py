@@ -19,6 +19,12 @@ of that contract, and every step exists to keep the pointer honest:
   (:data:`CLAUDE_NOT_RECORDED`), and a second session file appearing under the projects root
   (:data:`CLAUDE_FORK_DETECTED`). The transport separately asserts the id the CLI echoes.
 
+A session that is still RUNNING in Claude Code is the exception the headless path cannot serve:
+``claude -p --resume`` against it either refuses or starts a copy under a new id (the fork this
+module exists to prevent). Those turns go through :mod:`hermes_cli.claude_peer_messaging`, which
+writes the prompt to the live session's own messaging socket and proves delivery from the native
+record carrying the frame's ``msg_id``; no second CLI is ever spawned against a live session.
+
 A failure never leaves a phantom behind silently: on any transport refusal the post-run scan lists
 the session files that appeared while we ran, so a fresh jsonl the CLI created for a *different*
 session is named in the error the user sees.
@@ -30,6 +36,7 @@ import contextlib
 import hashlib
 import json
 import os
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator, Mapping
@@ -49,6 +56,18 @@ CLAUDE_LINKED_BUSY = "claude_linked_busy"
 CLAUDE_WRITER_CONFLICT = "claude_native_writer_conflict"
 CLAUDE_NOT_RECORDED = "claude_linked_turn_not_recorded"
 CLAUDE_FORK_DETECTED = "claude_linked_fork_detected"
+
+#: How long a live send waits for the receiving session to START the queued turn. A session busy
+#: with its own long turn often cannot start ours for minutes; reporting the delivery then is more
+#: useful than holding the chat open, and the answer still lands in the native thread.
+PEER_START_TIMEOUT_SECONDS = 10.0
+_PEER_POLL_SECONDS = 0.1
+#: Bound on the bytes read from a live transcript per poll (a tool-output record can be large).
+_PEER_READ_BYTES = 4 * 1024 * 1024
+#: ``message.stop_reason`` values that end a turn; ``tool_use``/``pause_turn`` mean it continues.
+_TERMINAL_STOP_REASONS = frozenset({"end_turn", "max_tokens", "stop_sequence", "refusal",
+                                    "content_filter"})
+
 
 _PREFIX_BYTES = 64 * 1024
 _MAX_PHANTOM_NAMES = 3
@@ -98,6 +117,14 @@ class LinkedClaudeTurn:
     bytes_appended: int = 0
     slug_verified: bool = False
     turn: Any = None
+    #: ``"resume"`` — a headless ``claude -p --resume`` process appended the turn;
+    #: ``"peer"`` — the prompt went through the LIVE session's own messaging socket and the
+    #: running Claude Code process owns the append (no second CLI was spawned).
+    transport: str = "resume"
+    #: ``"complete"`` — the turn's terminal assistant record is in ``rows``;
+    #: ``"streaming"`` — the live session started answering but had not finished inside the bound;
+    #: ``"queued"`` — the live session accepted the prompt and will answer after its current turn.
+    delivery: str = "complete"
 
 
 @dataclass(frozen=True)
@@ -321,8 +348,14 @@ def _prefix_digest(path: Path, length: int) -> str:
     return digest.hexdigest()
 
 
-def verify_native_append(before: NativeSnapshot, native_session_id: str) -> NativeSnapshot:
-    """Re-snapshot the file and refuse a turn that did not land, or landed beside another writer."""
+def verify_native_append(before: NativeSnapshot, native_session_id: str, *,
+                         allow_torn_tail: bool = False) -> NativeSnapshot:
+    """Re-snapshot the file and refuse a turn that did not land, or landed beside another writer.
+
+    ``allow_torn_tail`` is for a LIVE writer: its turn may still be streaming when the caller
+    stops waiting, so the final line of the appended region can be mid-write. Complete records are
+    still parsed and identity-checked; only the unterminated tail is ignored.
+    """
     try:
         after = native_snapshot(before.path)
     except OSError as exc:
@@ -347,20 +380,23 @@ def verify_native_append(before: NativeSnapshot, native_session_id: str) -> Nati
             CLAUDE_NOT_RECORDED,
             "Claude answered but the native transcript did not grow: the turn did not land on the "
             "linked thread", native_session_id)
-    _check_appended_records(before, after, native_session_id)
+    _check_appended_records(before, after, native_session_id, allow_torn_tail)
     return after
 
 
-def _check_appended_records(before: NativeSnapshot, after: NativeSnapshot, native: str) -> None:
+def _check_appended_records(before: NativeSnapshot, after: NativeSnapshot, native: str,
+                            allow_torn_tail: bool = False) -> None:
     """The appended region must be complete records of this session, not another writer's."""
     with before.path.open("rb") as handle:
         handle.seek(before.size)
         chunk = handle.read(after.size - before.size)
     if not chunk.endswith(b"\n"):
-        raise LinkedClaudeError(
-            CLAUDE_WRITER_CONFLICT,
-            "the linked transcript ends mid-record: another writer is appending to it",
-            native)
+        if not allow_torn_tail:
+            raise LinkedClaudeError(
+                CLAUDE_WRITER_CONFLICT,
+                "the linked transcript ends mid-record: another writer is appending to it",
+                native)
+        chunk = chunk[:chunk.rfind(b"\n") + 1] if b"\n" in chunk else b""
     for raw in chunk.splitlines():
         line = raw.strip()
         if not line:
@@ -426,7 +462,10 @@ def run_linked_claude_turn(
 ) -> LinkedClaudeTurn:
     """Append *prompt* to the linked Claude thread and return the rows to display.
 
-    The entry point a turn loop calls.
+    The entry point a turn loop calls. Transport selection is the fork boundary: a session that is
+    LIVE in Claude Code's registry is continued through its own messaging socket (concurrent, no
+    second CLI process — see :func:`_run_live_peer_turn`); only a session with no live process
+    falls through to the sequential headless ``claude -p --resume`` transport.
 
     Args:
         prompt: the user's message; passed to the CLI as ``-p``'s value, or on stdin when it starts
@@ -442,28 +481,31 @@ def run_linked_claude_turn(
             ``PATH`` then Claude Code's install prefixes.
         config: merged Hermes config, for ``model.claude_bin`` (loaded lazily when both this and
             *claude_bin* are ``None``).
-        timeout: hard bound for the turn; the child's process group is killed when it expires.
-        cancel_event: anything with ``is_set()``; cancelling kills the child and refuses the turn.
+        timeout: hard bound for the turn; for a headless run the child's process group is killed
+            when it expires, and for a live session it bounds how long Hermes waits for the answer.
+        cancel_event: anything with ``is_set()``; cancelling a headless run kills the child and
+            refuses the turn, while a live send that already reached the session is reported by
+            its delivery state (the message cannot be un-queued).
         on_event: receives each parsed CLI event as it arrives (display only; failures are logged).
         lock_timeout: how long to wait for a concurrent writer of this thread (default: no wait).
 
     Returns:
         :class:`LinkedClaudeTurn` — the redacted display *rows* this turn produced,
-        *final_text*, the exact *argv* spawned, *bytes_appended* to the native transcript, and the
-        transport's own :class:`~agent.transports.claude_cli_resume.ClaudeCliTurn` in ``turn``.
+        *final_text*, the exact *argv* spawned (empty for a live peer turn), *bytes_appended* to
+        the native transcript, the *transport* that ran (``"resume"`` | ``"peer"``) and its
+        *delivery* state (``"complete"`` | ``"streaming"`` | ``"queued"``). The headless
+        transport's own :class:`~agent.transports.claude_cli_resume.ClaudeCliTurn` is in ``turn``.
         The caller renders :attr:`LinkedClaudeTurn.rows`; it must NOT persist them — the native
         store stays the transcript (pointer semantics), and history re-reads it.
 
     Raises:
         :class:`LinkedClaudeError` with a stable ``code``: the linked-session codes defined in this
-        module, or the transport's ``claude_*`` code passed through in ``code``/``upstream_code``.
+        module, the peer-socket codes from :mod:`hermes_cli.claude_peer_messaging`, or the
+        transport's ``claude_*`` code passed through in ``code``/``upstream_code``.
     """
     target = resolve_linked_claude_target(store=store, session_id=session_id,
                                           native_session_id=native_session_id, cwd=cwd,
                                           profile_home=profile_home)
-    from agent.transports.claude_cli_resume import (
-        DEFAULT_TURN_TIMEOUT_SECONDS, ClaudeCliError, run_claude_resume_turn,
-    )
 
     if config is None and claude_bin is None:
         # A gateway/service launch has a bare PATH; `model.claude_bin` is the operator's override
@@ -472,27 +514,226 @@ def run_linked_claude_turn(
 
         config = load_config()
 
-    env_overrides = {"CLAUDE_CONFIG_DIR": str(target.projects_root.parent)}
     with native_thread_lock(target.native_session_id, timeout=lock_timeout):
-        before = _snapshot_or_refuse(target)
-        projects_before = project_session_files(target.projects_root)
-        try:
-            turn = run_claude_resume_turn(
-                prompt, native_session_id=target.native_session_id, cwd=target.cwd,
-                claude_bin=claude_bin, config=config,
-                timeout=DEFAULT_TURN_TIMEOUT_SECONDS if timeout is None else timeout,
-                cancel_event=cancel_event, on_event=on_event, env_overrides=env_overrides)
-        except ClaudeCliError as exc:
-            raise _transport_failure(exc, target, projects_before) from exc
-        # A second transcript is the headline failure, so it is checked before "did ours grow":
-        # a turn that wrote the thread somewhere else also left this file untouched.
-        _assert_single_transcript(target, projects_before)
-        after = verify_native_append(before, target.native_session_id)
+        live = _live_peer_target(target, profile_home)
+        if live is not None:
+            return _run_live_peer_turn(prompt, target, timeout=timeout,
+                                       cancel_event=cancel_event)
+        return _run_sequential_resume_turn(
+            prompt, target, claude_bin=claude_bin, config=config, timeout=timeout,
+            cancel_event=cancel_event, on_event=on_event)
+
+
+def _run_sequential_resume_turn(prompt: str, target: LinkedClaudeTarget, *, claude_bin: Any,
+                                config: Any, timeout: float | None, cancel_event: Any,
+                                on_event: Any) -> LinkedClaudeTurn:
+    """The headless ``claude -p --resume`` path, for a session with NO live process."""
+    from agent.transports.claude_cli_resume import (
+        DEFAULT_TURN_TIMEOUT_SECONDS, ClaudeCliError, run_claude_resume_turn,
+    )
+
+    env_overrides = {"CLAUDE_CONFIG_DIR": str(target.projects_root.parent)}
+    before = _snapshot_or_refuse(target)
+    projects_before = project_session_files(target.projects_root)
+    try:
+        turn = run_claude_resume_turn(
+            prompt, native_session_id=target.native_session_id, cwd=target.cwd,
+            claude_bin=claude_bin, config=config,
+            timeout=DEFAULT_TURN_TIMEOUT_SECONDS if timeout is None else timeout,
+            cancel_event=cancel_event, on_event=on_event, env_overrides=env_overrides)
+    except ClaudeCliError as exc:
+        raise _transport_failure(exc, target, projects_before) from exc
+    # A second transcript is the headline failure, so it is checked before "did ours grow":
+    # a turn that wrote the thread somewhere else also left this file untouched.
+    _assert_single_transcript(target, projects_before)
+    after = verify_native_append(before, target.native_session_id)
     return LinkedClaudeTurn(
         native_session_id=target.native_session_id, session_path=target.session_path,
         cwd=target.cwd, prompt=prompt, rows=turn.rows, final_text=turn.final_text,
         output_format=turn.output_format, argv=turn.argv,
         bytes_appended=after.size - before.size, slug_verified=target.slug_verified, turn=turn)
+
+
+def _live_peer_target(target: LinkedClaudeTarget, profile_home: Any) -> Any:
+    """The live registry row for this native session, or ``None`` when it is not live.
+
+    The registry is Claude Code's own optional state: a machine without it (or with a store this
+    profile cannot read) simply has no live session, and the sequential resume path decides the
+    rest. A LIVE row is the only thing that reroutes the turn away from ``--resume``, because
+    resuming a running session forks its transcript (anthropics/claude-code#97833).
+    """
+    from hermes_cli.claude_peer_messaging import live_claude_session
+
+    try:
+        return live_claude_session(target.native_session_id, profile_home)
+    except (OSError, ValueError):
+        return None
+
+
+def _run_live_peer_turn(prompt: str, target: LinkedClaudeTarget, *, timeout: float | None,
+                        cancel_event: Any) -> LinkedClaudeTurn:
+    """Deliver *prompt* through the live session's messaging socket and watch it land.
+
+    The live claude is the ONLY writer: we read the transcript before and after and never spawn a
+    second CLI against the session (that is the #97833 fork). Delivery is proven by the native
+    record whose ``origin.msg_id`` is the frame's id; the answer is collected until its terminal
+    assistant record, and a turn that has not finished inside the bound is reported as
+    ``delivery="queued"``/``"streaming"`` rather than as a failed send the user would duplicate.
+    """
+    from hermes_cli import claude_peer_messaging as peer
+    from agent.transports.claude_cli_resume import DEFAULT_TURN_TIMEOUT_SECONDS
+
+    before = _snapshot_or_refuse(target)
+    projects_before = project_session_files(target.projects_root)
+    started = time.monotonic()
+    deadline = started + (DEFAULT_TURN_TIMEOUT_SECONDS if timeout is None else timeout)
+    start_deadline = min(deadline, started + PEER_START_TIMEOUT_SECONDS)
+    reply_wait = (peer.DEFAULT_RECEIPT_WAIT_SECONDS if timeout is None
+                  else min(peer.DEFAULT_RECEIPT_WAIT_SECONDS, max(0.05, deadline - time.monotonic())))
+    try:
+        send = peer.send_peer_prompt(
+            target.native_session_id, prompt, cancel_event=cancel_event,
+            reply_wait_s=reply_wait,
+            landed=lambda msg_id: _peer_record_landed(target.session_path, before.size, msg_id))
+    except peer.ClaudePeerError as exc:
+        raise LinkedClaudeError(exc.code, exc.detail, target.native_session_id) from None
+    records, after = _wait_for_peer_answer(target.session_path, before, send.msg_id,
+                                           start_deadline, deadline, cancel_event)
+    _assert_single_transcript(target, projects_before)
+    delivery = _peer_delivery(records)
+    if after is not None:
+        after = verify_native_append(before, target.native_session_id,
+                                     allow_torn_tail=delivery != "complete")
+    rows, final_text = _project_live_records(records)
+    return LinkedClaudeTurn(
+        native_session_id=target.native_session_id, session_path=target.session_path,
+        cwd=target.cwd, prompt=prompt, rows=rows, final_text=final_text,
+        output_format="live-peer", argv=(),
+        bytes_appended=(after.size - before.size) if after is not None else 0,
+        slug_verified=target.slug_verified, transport="peer", delivery=delivery)
+
+
+def _peer_record_landed(session_path: Path, offset: int, msg_id: str) -> bool:
+    """True when the live session has written the user record our frame minted."""
+    return _find_peer_start(_read_new_records(session_path, offset), msg_id) is not None
+
+
+def _wait_for_peer_answer(session_path: Path, before: NativeSnapshot, msg_id: str,
+                          start_deadline: float, deadline: float,
+                          cancel_event: Any) -> tuple[list[dict], Any]:
+    """Poll the live transcript until the turn finishes, the bounds expire, or the turn cancels.
+
+    Two bounds: a busy receiving session that has not STARTED our turn within ``start_deadline``
+    is reported as a delivery (the prompt is queued, and waiting minutes for it to start would
+    hold the chat open for no reason); once our record appears, the answer may run to ``deadline``.
+
+    Returns the records from our delivered user record onwards (empty when the message is still
+    queued) and the post-turn snapshot when the file grew. A cancellation after delivery is not a
+    failed send: the message is already in the receiving session's queue, so the records read so
+    far are returned and the caller reports the delivery state truthfully.
+    """
+    records: list[dict] = []
+    after: Any = None
+    while True:
+        try:
+            after = native_snapshot(session_path)
+        except OSError as exc:
+            raise LinkedClaudeError(
+                CLAUDE_WRITER_CONFLICT,
+                f"the linked transcript vanished during the live turn: {session_path.name}",
+                before.path.stem) from exc
+        if after.inode != before.inode or after.size < before.size:
+            raise LinkedClaudeError(
+                CLAUDE_WRITER_CONFLICT,
+                "another writer replaced or truncated the linked transcript while the live turn ran",
+                before.path.stem)
+        if after.size > before.size:
+            found = _read_new_records(session_path, before.size)
+            start = _find_peer_start(found, msg_id)
+            if start is not None:
+                records = found[start:]
+                if _peer_turn_finished(records):
+                    return records, after
+        now = time.monotonic()
+        if _event_set(cancel_event):
+            return records, after if records else None
+        if not records and now >= start_deadline:
+            return [], None
+        if now >= deadline:
+            return records, after if records else None
+        time.sleep(_PEER_POLL_SECONDS)
+
+
+def _read_new_records(session_path: Path, offset: int) -> list[dict]:
+    """Parse complete JSONL records appended after *offset*; a torn tail is ignored."""
+    try:
+        with session_path.open("rb") as handle:
+            handle.seek(offset)
+            chunk = handle.read(_PEER_READ_BYTES)
+    except OSError:
+        return []
+    records: list[dict] = []
+    for raw in chunk.split(b"\n")[:-1]:
+        line = raw.strip()
+        if not line:
+            continue
+        try:
+            record = json.loads(line.decode("utf-8", errors="strict"))
+        except (ValueError, UnicodeDecodeError):
+            continue
+        if isinstance(record, dict):
+            records.append(record)
+    return records
+
+
+def _find_peer_start(records: list[dict], msg_id: str) -> int | None:
+    """Index of the user record the receiver wrote for OUR frame (``origin.msg_id``)."""
+    for index, record in enumerate(records):
+        origin = record.get("origin")
+        if not isinstance(origin, dict) or origin.get("kind") != "peer":
+            continue
+        if record.get("type") == "user" and str(origin.get("msg_id") or "") == msg_id:
+            return index
+    return None
+
+
+def _peer_turn_finished(records: list[dict]) -> bool:
+    """True when the receiving session wrote a terminal assistant record for the turn."""
+    for record in records:
+        if record.get("type") != "assistant" or record.get("isSidechain") or record.get("isMeta"):
+            continue
+        message = record.get("message")
+        if isinstance(message, dict) and message.get("stop_reason") in _TERMINAL_STOP_REASONS:
+            return True
+    return False
+
+
+def _peer_delivery(records: list[dict]) -> str:
+    """The delivery state implied by the records collected for our frame."""
+    if _peer_turn_finished(records):
+        return "complete"
+    return "streaming" if _has_assistant_row(records) else "queued"
+
+
+def _has_assistant_row(records: list[dict]) -> bool:
+    """True when the collected records already carry displayable assistant text."""
+    return any(row.get("role") == "assistant" for row in _project_live_records(records)[0])
+
+
+def _project_live_records(records: list[dict]) -> tuple[list[dict], str]:
+    """Display rows from the live records, projected exactly like a history re-read."""
+    from hermes_cli.claude_linked_history import _display_row
+
+    rows = [row for row in (_display_row(record) for record in records) if row is not None]
+    final_text = next((row["content"] for row in reversed(rows)
+                       if row.get("role") == "assistant" and row.get("content")), "")
+    return rows, final_text
+
+
+def _event_set(event: Any) -> bool:
+    """True when a cancellation event (any ``is_set()``-shaped object) is set."""
+    checker = getattr(event, "is_set", None)
+    return bool(checker()) if callable(checker) else False
 
 
 def _snapshot_or_refuse(target: LinkedClaudeTarget) -> NativeSnapshot:
