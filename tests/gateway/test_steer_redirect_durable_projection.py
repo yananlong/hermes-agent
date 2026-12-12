@@ -388,6 +388,11 @@ async def test_other_attached_clients_receive_the_accepted_correction_live(tmp_p
         reply = await correct(connection, REF, {'session_id': 's', 'text': STEER_TEXT,
                                                 'execution_generation': generation}, verb='steer')
         assert reply['status'] == 'queued', reply
+        # The frame is published INSIDE the RPC, before the acknowledgement can reach the
+        # submitting client on the same socket: that client sees the words first and dedupes
+        # its own optimistic paint by the journal ticket (app/correctionFanout.ts).
+        published = [f['params']['payload'] for f in frames if f['params']['type'] == 'correction']
+        assert [p['correction_id'] for p in published] == [reply['correction_id']], published
         # The turn's drain consumes the steer, so settlement settles to removal (no requeue frame).
         assert agent._drain_pending_steer() == STEER_TEXT
         steered.set()
