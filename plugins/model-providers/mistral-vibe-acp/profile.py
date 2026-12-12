@@ -17,6 +17,14 @@ _LOG = logging.getLogger(__name__)
 class VibeACPProfile(ProviderProfile):
     """Vibe's Unified Harness performs inference; Hermes retains all tool execution."""
 
+    def __init__(self, **kwargs: Any) -> None:
+        # Vibe 3.2.1's extension refuses any route that is not its Mistral backend, so every
+        # alias this provider offers -- including ``deepseek-…`` and ``zai-…`` ids -- runs
+        # through Mistral's API, which accepts only a nine-character alphanumeric tool-call id.
+        # The transport reads that from the route instead of guessing from the model's name.
+        kwargs.setdefault("requires_mistral_tool_ids", True)
+        super().__init__(**kwargs)
+
     def create_client(self, **client_kwargs: Any) -> VibeACPClient:
         # The bundled launcher, rather than stock `vibe-acp`, installs the reviewed 3.2.1
         # structured-completion hook inside the Vibe Python process.

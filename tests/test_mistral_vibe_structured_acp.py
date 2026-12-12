@@ -1091,3 +1091,277 @@ def test_private_api_version_gate_fails_closed(monkeypatch):
     monkeypatch.setattr(extension, "version", lambda _name: "3.2.2")
     with pytest.raises(RuntimeError, match="supports Vibe 3.2.1"):
         extension.install()
+
+
+# ── Route properties the structured provider owns ────────────────────────────────
+#
+# Vibe 3.2.1's extension refuses any session whose Unified Harness route is not the
+# ``mistral`` backend (vibe3_extension.install/extension), so EVERY alias this provider
+# offers -- including ``deepseek-…`` and ``zai-…`` names -- is executed through Mistral's
+# API. Mistral accepts only a nine-character alphanumeric ``tool_call_id`` ("Unexpected
+# tool call id"), and the chat-completions transport only rewrites ids for mistral.ai hosts
+# and Mistral-named models. The profile therefore declares the backend itself.
+
+_ECHO_ACP_SERVER = r'''
+"""Scripted ACP peer: unique session per ``session/new``; echoes session + prompt."""
+import json
+import sys
+import uuid
+from pathlib import Path
+
+log_path = Path(sys.argv[1])
+config = [
+    {"id": "model", "category": "model", "currentValue": "mistral-large-4-0",
+     "options": [{"value": "mistral-large-4-0"}, {"value": "deepseek-v4-1-flash-1017"}]},
+    {"id": "thinking", "category": "thinking", "currentValue": "high",
+     "options": [{"value": "off"}, {"value": "high"}]},
+]
+
+
+def record(value):
+    with log_path.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(value) + "\n")
+
+
+def respond(request, result):
+    print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+
+
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request.get("method")
+    params = request.get("params") or {}
+    record({"method": method, "params": params})
+    if method == "initialize":
+        respond(request, {"protocolVersion": 1})
+    elif method == "session/new":
+        respond(request, {"sessionId": "session-" + uuid.uuid4().hex[:8], "configOptions": config})
+    elif method == "session/set_config_option":
+        option = next(row for row in config if row["id"] == params["configId"])
+        option["currentValue"] = params["value"]
+        respond(request, {"configOptions": config})
+    elif method == "_hermes/v1/complete":
+        label = params["messages"][-1]["content"]
+        text = "%s:%s" % (params["sessionId"], label)
+        if params.get("stream"):
+            update = {"sessionUpdate": "agent_message_chunk", "content": {"text": text}}
+            print(json.dumps({"jsonrpc": "2.0", "method": "session/update",
+                              "params": {"sessionId": params["sessionId"], "update": update}}), flush=True)
+        completion = {
+            "parts": [{"type": "text", "text": text}],
+            "finish_reason": "stop",
+            "usage": {"input_tokens": len(label), "output_tokens": 1,
+                      "total_tokens": len(label) + 1},
+        }
+        respond(request, {"model": params["model"], "actionId": "action-echo", "completion": completion})
+    else:
+        respond(request, {})
+'''
+
+
+def _echo_acp_server(tmp_path: Path) -> tuple[Path, Path]:
+    log_path = tmp_path / "echo-acp-requests.jsonl"
+    script = tmp_path / "echo_vibe_acp.py"
+    script.write_text(_ECHO_ACP_SERVER, encoding="utf-8")
+    return script, log_path
+
+
+def test_registered_profile_declares_the_mistral_backend_of_every_alias_it_serves():
+    """The route property lives on the registered profile, not on a model name."""
+    package = _plugin_package()
+    source = PLUGIN_DIR / "__init__.py"
+    exec(compile(source.read_text(encoding="utf-8"), str(source), "exec"), package.__dict__)  # the plugin's own registration
+
+    import providers
+
+    profile = providers.get_provider_profile("vibe-acp")  # the alias the fleet routes on
+    assert profile is not None, "the provider did not register"
+    assert profile.name == "mistral-vibe-acp"
+    assert profile.requires_mistral_tool_ids is True
+
+
+def test_wire_tool_ids_are_mistral_shaped_for_aliases_that_are_not_mistral_named():
+    """A Hermes tool turn must survive on the ``deepseek-…``/``zai-…`` aliases too.
+
+    Everything here is Hermes's own send path: the transport strips history sidecars and
+    rewrites ids, then the provider validates the result exactly as Vibe will.
+    """
+    _plugin_package()
+    from hermes_vibe_acp import wire
+    from hermes_vibe_acp.profile import VibeACPProfile
+    from agent.message_metadata import PERSISTENCE_ONLY_MESSAGE_FIELDS
+    from agent.transports.chat_completions import ChatCompletionsTransport
+
+    profile = VibeACPProfile(name="mistral-vibe-acp")
+    # Ids Hermes synthesises or inherits from another provider are not Mistral-shaped.
+    assistant_call_id = "call-01HZX9ABC"
+    history = [
+        {"role": "user", "content": "delegate this", "timestamp": 1.0},
+        {
+            "role": "assistant",
+            "content": "Working on it.",
+            "reasoning": "think",
+            "finish_reason": "tool_calls",
+            "timestamp": 2.0,
+            "reasoning_content": "think",
+            "tool_calls": [{
+                "id": assistant_call_id,
+                "call_id": assistant_call_id,
+                "response_item_id": "fc_01HZX9ABC",
+                "type": "function",
+                "function": {"name": "delegate_task", "arguments": _delegate_arguments()},
+            }],
+        },
+        {
+            "role": "tool",
+            "name": "delegate_task",
+            "tool_name": "delegate_task",
+            "content": "accepted",
+            "tool_call_id": assistant_call_id,
+            "timestamp": 3.0,
+            "effect_disposition": "none",
+            "_tool_output_risk": {"risk": "low"},
+        },
+    ]
+    api_messages = []
+    for row in history:  # agent.turn_context.assemble_api_request's outgoing copy
+        row = dict(row)
+        for key in PERSISTENCE_ONLY_MESSAGE_FIELDS:
+            row.pop(key, None)
+        row.pop("finish_reason", None)
+        api_messages.append(row)
+
+    for model in ("mistral-large-4-0", "deepseek-v4-1-flash-1017", "zai-glm-5-3-flash-vibe-free"):
+        kwargs = ChatCompletionsTransport().build_kwargs(
+            model, [dict(row) for row in api_messages], [_schema()],
+            provider_profile=profile, provider_name="mistral-vibe-acp",
+            base_url="process://mistral-vibe-structured",
+        )
+        converted = wire.normalized_messages(kwargs["messages"])
+        call = next(part for part in converted[1]["content"] if part["type"] == "tool_call")
+        result = converted[2]
+        assert call["name"] == "delegate_task"
+        assert len(call["id"]) == 9 and call["id"].isalnum(), (model, call["id"])
+        assert result["tool_call_id"] == call["id"], model
+        assert result["outcome"] == "success"
+        assert call["arguments"]["value"]["tasks"][0]["group"] == "batch-a"
+
+
+def test_concurrent_completions_keep_their_own_acp_session(tmp_path: Path, monkeypatch):
+    """One shared client, two children in flight: no session, text or usage cross-talk."""
+    _plugin_package()
+    import threading
+
+    from hermes_vibe_acp.client import VibeACPClient
+
+    script, log_path = _echo_acp_server(tmp_path)
+    _isolate_child_home(monkeypatch, tmp_path)
+    client = VibeACPClient(acp_command=sys.executable, acp_args=[str(script), str(log_path)])
+    replies: dict[str, tuple[str, int]] = {}
+    failures: list[BaseException] = []
+
+    def run(label: str) -> None:
+        try:
+            response = client.chat.completions.create(
+                model="mistral-large-4-0",
+                messages=[{"role": "user", "content": label}],
+                tools=[_schema()],
+                timeout=30,
+            )
+            replies[label] = (response.choices[0].message.content, response.usage.prompt_tokens)
+        except BaseException as exc:  # surfaced by the assertion below
+            failures.append(exc)
+
+    threads = [threading.Thread(target=run, args=(label,)) for label in ("alpha", "beta")]
+    try:
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=60)
+    finally:
+        client.close()
+
+    assert not failures, failures
+    assert sorted(replies) == ["alpha", "beta"]
+    sessions = {}
+    for label, (answer, prompt_tokens) in replies.items():
+        session_id, echoed = answer.split(":", 1)
+        assert echoed == label, (label, answer)
+        # The usage belongs to this completion's own prompt, not to the sibling in flight.
+        assert prompt_tokens == len(label), (label, prompt_tokens)
+        sessions[label] = session_id
+    assert len(set(sessions.values())) == 2, sessions
+    records = _read_log(log_path)
+    created = [row for row in records if row["method"] == "session/new"]
+    completions = [row["params"] for row in records if row["method"] == "_hermes/v1/complete"]
+    assert len(created) == 2
+    assert {row["sessionId"] for row in completions} == set(sessions.values())
+    for payload in completions:
+        label = payload["messages"][-1]["content"]
+        assert replies[label][0].startswith(payload["sessionId"] + ":")
+
+
+def test_streamed_chunks_carry_text_only_and_never_the_tool_call_json(tmp_path: Path, monkeypatch):
+    """The user sees assistant text; a tool call arrives as a structured delta, never as JSON."""
+    _plugin_package()
+    from hermes_vibe_acp.client import VibeACPClient
+
+    script, log_path = _fake_acp_server(tmp_path)
+    _isolate_child_home(monkeypatch, tmp_path)
+    client = VibeACPClient(acp_command=sys.executable, acp_args=[str(script), str(log_path)])
+    try:
+        chunks = list(client.chat.completions.create(
+            model="mistral-large-4-0",
+            messages=[{"role": "user", "content": "delegate this"}],
+            tools=[_schema()],
+            stream=True,
+            timeout=30,
+        ))
+    finally:
+        client.close()
+
+    arguments = _delegate_arguments()
+    visible = []
+    tool_calls = []
+    for chunk in chunks:
+        for choice in chunk.choices:
+            delta = choice.delta
+            content = getattr(delta, "content", None)
+            if content:
+                visible.append(content)
+            tool_calls.extend(getattr(delta, "tool_calls", None) or [])
+    streamed = "".join(visible)
+    assert streamed == "answer"
+    for needle in ("tasks", "inspect the delegated task", "call-vibe-123", arguments):
+        assert needle not in streamed
+    assert [(call.id, call.function.name) for call in tool_calls] == [("call-vibe-123", "delegate_task")]
+    assert json.loads(tool_calls[0].function.arguments) == json.loads(arguments)
+
+
+def test_usage_buckets_arrive_in_the_buckets_hermes_prices_and_compacts_with():
+    """Every number Vibe reports must land in the bucket Hermes charges and measures.
+
+    ``prompt_tokens`` drives compaction, and the cache buckets are what make a cache read or a
+    write visible instead of being folded into fresh input at the wrong rate.
+    """
+    _plugin_package()
+    from hermes_vibe_acp import wire
+    from agent.usage_pricing import normalize_usage
+
+    payload = _completion_payload()
+    payload["usage"] = {
+        "input_tokens": 37, "output_tokens": 12, "total_tokens": 49,
+        "cached_input_tokens": 4, "cache_write_tokens": 9, "reasoning_tokens": 3,
+    }
+    response = wire.result_to_openai({"action_id": "action-usage", "result": payload}, "mistral-large-4-0")
+    raw = response.usage
+    assert (raw.prompt_tokens, raw.completion_tokens, raw.total_tokens) == (37, 12, 49)
+    assert raw.prompt_tokens_details.cached_tokens == 4
+    assert raw.completion_tokens_details.reasoning_tokens == 3
+
+    canonical = normalize_usage(raw, provider="mistral-vibe-acp", api_mode="chat_completions")
+    assert (canonical.prompt_tokens, canonical.output_tokens, canonical.total_tokens) == (37, 12, 49)
+    assert canonical.cache_read_tokens == 4
+    assert canonical.cache_write_tokens == 9
+    assert canonical.input_tokens == 37 - 4 - 9  # cache reads/writes are not fresh input
+    assert canonical.reasoning_tokens == 3

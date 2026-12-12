@@ -6,6 +6,11 @@ This provider uses Vibe 3.2.1 as an inference backend. Hermes sends structured m
 
 - Hermes v1 with provider plugins enabled and the generic `ACPClient.initialize_params` hook. The
   provider refuses to start without that hook because it must withhold ACP client tool capabilities.
+- Hermes v1 with the `ProviderProfile.requires_mistral_tool_ids` route declaration (`providers/base.py`).
+  Vibe's extension only completes on its Mistral backend, so every alias this route offers — including
+  `deepseek-…` and `zai-…` ids — is executed through Mistral's API, whose tool-call ids are nine
+  alphanumeric characters. The profile declares the backend so Hermes rewrites ids from the route
+  instead of guessing from the model's name; assistant calls and their results stay paired.
 - Linux or macOS with the Vibe 3.2.1 Python tool installation
 - `uv tool install mistral-vibe==3.2.1`, followed by `vibe --setup`
 
