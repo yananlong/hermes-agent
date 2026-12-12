@@ -60,7 +60,6 @@ def test_byot_keeps_the_toplevel_command_name_and_survives_startup(monkeypatch, 
 
 def test_byot_handler_forwards_the_command_it_was_given(monkeypatch):
     from hermes_cli import byot_bridge
-    from hermes_cli.subcommands import byot as byot_mod
 
     seen = {}
 
@@ -103,7 +102,6 @@ def test_bridge_strips_the_separator_before_spawning(monkeypatch):
 
 def test_bare_byot_forwards_no_command_so_the_bridge_uses_the_login_shell(monkeypatch):
     from hermes_cli import byot_bridge
-    from hermes_cli.subcommands import byot as byot_mod
 
     seen = {}
     monkeypatch.setattr(
