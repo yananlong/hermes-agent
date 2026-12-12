@@ -10,7 +10,7 @@ import { markSessionPersisted } from '../lib/programResume.js'
 import type { Msg } from '../types.js'
 
 import { takePastes } from './pasteStore.js'
-import { markBubbleShown, markCorrectionShown } from './pendingBubbles.js'
+import { correctionShown, markBubbleShown, markCorrectionShown } from './pendingBubbles.js'
 import { retireCanonicalControls } from './slash/canonicalSessionControls.js'
 import { captureDestination, isCurrentDestination, type SubmissionDestination } from './submissionDestination.js'
 import { turnController } from './turnController.js'
@@ -217,15 +217,20 @@ function settleControlReply(
     // durable rows are what a resume replays, and until they exist this bubble and the
     // journaled correction are the only places the words appear.
     if (accepted && show) {
-      markCorrectionShown(control.correction_id)
-      turnController.sealLiveArchive(deps.appendMessage)
+      // The authority publishes the accepted frame BEFORE it answers this RPC, and both
+      // travel the same socket, so the fanout usually painted these words already — never
+      // paint them a second time from the reply.
+      if (!correctionShown(control.correction_id)) {
+        markCorrectionShown(control.correction_id)
+        turnController.sealLiveArchive(deps.appendMessage)
 
-      const pastes = takePastes(item.preparedText ?? item.text)
-      deps.appendMessage({
-        role: 'user',
-        text: pastes?.display ?? item.display,
-        ...(pastes && { pastes: pastes.pastes })
-      })
+        const pastes = takePastes(item.preparedText ?? item.text)
+        deps.appendMessage({
+          role: 'user',
+          text: pastes?.display ?? item.display,
+          ...(pastes && { pastes: pastes.pastes })
+        })
+      }
     }
 
     deps.sys(accepted ? t('canonical.submit.correction', control.status) : t('canonical.submit.correctionRejected'))
