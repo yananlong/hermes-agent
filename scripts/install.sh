@@ -21,6 +21,10 @@ set -u
 export UV_NO_CONFIG=1
 
 REPO_URL="${HERMES_REPO_URL:-https://github.com/NousResearch/hermes-agent.git}"
+# The repository that publishes the stable releases a source checkout's version is derived
+# from. A fork's clone carries only the tags the fork itself advertises, so its history can
+# contain releases no local tag names (see fetch_release_provenance).
+UPSTREAM_REPO_URL="https://github.com/NousResearch/hermes-agent.git"
 BRANCH="main"
 INSTALL_COMMIT=""
 # The update channel to install: stable (the latest published release, the default for the
@@ -749,6 +753,75 @@ fetch_release() {
     run_logged --may-fail "Fetching $release" git -C "$1" fetch origin "+refs/tags/$release:refs/tags/$release"
 }
 
+# Release tags are a source checkout's version: `hermes_cli/version_info.py` names the newest
+# vX.Y.Z tag merged into HEAD and counts the commits since it. A clone creates only the tags
+# its remote advertises, so a fork that publishes no releases leaves its history's releases
+# unnamed -- a v1.0.0 checkout then reports the fork's last tag (0.23.3+9805 instead of
+# 1.0.0+124). These read the genuine tags from the repository that publishes them; nothing is
+# published to the fork's remote, rewritten, or hand-written into a stamp.
+
+# A GitHub origin is a fork or mirror of the official project, whose releases its history
+# came from. Any other origin (an internal mirror, a local path) has to name `upstream`
+# itself: its URL says nothing about where releases are published.
+is_github_repo() {
+    printf '%s' "$1" | tr '[:upper:]' '[:lower:]' \
+        | grep -Eq '^(https://github\.com/|git@github\.com:|ssh://git@github\.com/)[^/]+/[^/]+(\.git)?/?$'
+}
+
+# Where to read release tags for checkout $1: nothing for an official checkout (its clone
+# already carried every reachable tag), else its `upstream` remote, else the official
+# repository for a GitHub fork. Always returns 0: the caller assigns the result under `set -e`.
+release_provenance_source() {
+    local origin upstream
+    origin="$(git -C "$1" config --get remote.origin.url 2>/dev/null)" || origin=""
+    is_official_repo "$origin" && return 0
+    upstream="$(git -C "$1" config --get remote.upstream.url 2>/dev/null)" || upstream=""
+    if [ -n "$upstream" ]; then
+        printf '%s' "$upstream"
+    elif is_github_repo "$origin"; then
+        printf '%s' "$UPSTREAM_REPO_URL"
+    fi
+    return 0
+}
+
+# "<peeled commit> <ref>" for every v* tag URL $1 advertises. Annotated tags list their tag
+# object and then a "^{}" peeled commit; the commit is what has to exist locally. Non-zero
+# when the remote cannot be read at all.
+remote_release_tags() {
+    local listing
+    listing="$(git ls-remote --tags "$1" 'refs/tags/v*' 2>/dev/null)" || return 1
+    printf '%s' "$listing" | awk '
+        $2 ~ /\^\{\}$/ { ref = $2; sub(/\^\{\}$/, "", ref); peeled[ref] = $1; next }
+        NF == 2 { sha[$2] = $1; order[++count] = $2 }
+        END { for (i = 1; i <= count; i++) print (order[i] in peeled ? peeled[order[i]] : sha[order[i]]), order[i] }
+    '
+}
+
+# Add the release tags checkout $1 lacks, from the repository that publishes them. Create-only
+# and bounded: a tag whose commit this checkout does not already have cannot describe its
+# history, so it is skipped rather than fetching that history; an existing tag never moves (a
+# fork may have published its own). Best effort -- no release source leaves the checkout on its
+# own tags, exactly as before.
+fetch_release_provenance() {
+    local dir="$1" source tags sha ref refs=()
+    source="$(release_provenance_source "$dir")"
+    [ -n "$source" ] || return 0
+    if ! tags="$(remote_release_tags "$source")"; then
+        log_warn "could not read release tags from $source; the version keeps this checkout's own tags"
+        return 0
+    fi
+    while IFS=' ' read -r sha ref; do
+        [ -n "$ref" ] || continue
+        git -C "$dir" cat-file -e "$sha^{commit}" 2>/dev/null || continue
+        git -C "$dir" show-ref --verify --quiet "$ref" && continue
+        refs+=("+$ref:$ref")
+    done <<< "$tags"
+    [ "${#refs[@]}" -gt 0 ] || return 0
+    if ! run_logged --may-fail "Fetching release tags from $source" git -C "$dir" fetch --no-tags "$source" "${refs[@]}"; then
+        log_warn "could not fetch release tags from $source; the version keeps this checkout's own tags"
+    fi
+}
+
 # Stable applies but cannot be reached. A fresh install stops (installing main instead would be
 # a channel nobody chose); a rerun keeps its checkout for `hermes update`, unless stable was
 # asked for by name. $1 says what failed.
@@ -1040,6 +1113,8 @@ stage_repository() {
         run_logged "Pinning $INSTALL_COMMIT" git -C "$INSTALL_DIR" checkout "$INSTALL_COMMIT" \
             || fail "could not pin commit $INSTALL_COMMIT$(native_detail)" git_checkout_failed
     fi
+    # The checkout is where it will stay; supply the release tags that name its history.
+    fetch_release_provenance "$INSTALL_DIR"
 }
 
 stage_venv() {

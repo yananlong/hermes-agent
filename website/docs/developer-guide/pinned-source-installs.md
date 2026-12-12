@@ -121,12 +121,39 @@ is what a commit outside `origin/$BRANCH` produces (`stage_repository` runs
 `git merge-base --is-ancestor` before publishing). When the branch tip and the
 pin differ, the branch keeps its tip and only `HEAD` detaches.
 
+### Version provenance
+
+`hermes --version`, the install stamp and `/api/status` derive a source
+checkout's version from git: the newest stable `vX.Y.Z` release tag merged into
+`HEAD`, plus the number of commits since it (`1.0.0+124`). A clone creates only
+the tags its remote advertises, so a fork that publishes no releases cannot name
+the releases its history contains — a `v1.0.0` checkout read as the fork's last
+tag (`0.23.3+9805`). The `repository` stage supplies the missing tags for a
+GitHub checkout whose origin is not the official repository, reading them from
+the checkout's `upstream` remote when it has one and otherwise from
+`https://github.com/NousResearch/hermes-agent.git`:
+
+- **Create-only.** A tag the checkout already carries never moves; a fork's own
+  release claim wins.
+- **Bounded.** Only tags whose commits the checkout already has are fetched, so
+  the step adds refs, not history.
+- **Best effort.** An unreachable release source logs a warning and leaves the
+  checkout's own tags; the install still completes.
+- **Read, never published.** The tags are fetched into the checkout. Nothing is
+  pushed to the fork, and `install-stamp.json` is still written from `git` by
+  the completion, never by hand.
+
+A checkout from another host (an internal mirror, a local path) gets the same
+provenance when it names an `upstream` remote pointing at the repository that
+publishes the releases; without one it keeps its own tags.
+
+
 `--stage NAME` runs one stage on its own, which is how a caller that already has
 a checkout uses the installer:
 
 | Stage | Runs |
 |---|---|
-| `repository` | clone or fetch, stash local work, checkout/pin |
+| `repository` | clone or fetch, stash local work, checkout/pin, supply release tags |
 | `python-deps` | bootstrap `uv` + Python, then `python -m pm.cli install` |
 | `products` | `python -I -B -X utf8 hermes_cli/source_completion.py --source <dir>`, then appends the PATH line to your shell rc files |
 
@@ -319,7 +346,11 @@ cat <dir>/install-stamp.json
 ```
 
 `--version` must print the commit with no `.dirty` suffix, and the stamp must
-name the same commit with `"dirty": false`. Then exercise the surfaces that were
+name the same commit with `"dirty": false`. `baseVersion` must be the release
+the commit descends from — `git -C <dir> describe --tags --long --match
+'v[0-9]*' HEAD` names the same tag — with `distance` the commits since it. A
+fork or mirror that publishes its own tags reports those; see
+[Version provenance](#version-provenance). Then exercise the surfaces that were
 built:
 
 ```bash
