@@ -665,13 +665,23 @@ def _wait_for_peer_answer(session_path: Path, before: NativeSnapshot, msg_id: st
 
 
 def _read_new_records(session_path: Path, offset: int) -> list[dict]:
-    """Parse complete JSONL records appended after *offset*; a torn tail is ignored."""
+    """Parse complete JSONL records appended after *offset*, bounded and torn-tail tolerant.
+
+    A live session can dump megabytes of another turn's tool output between our snapshot and our
+    own record, so the window is the file's TAIL (which contains the newest records) rather than
+    the first ``_PEER_READ_BYTES`` after *offset*. A partial first line is dropped.
+    """
     try:
+        size = session_path.stat().st_size
+        start = max(offset, size - _PEER_READ_BYTES)
         with session_path.open("rb") as handle:
-            handle.seek(offset)
-            chunk = handle.read(_PEER_READ_BYTES)
+            handle.seek(start)
+            chunk = handle.read(size - start)
     except OSError:
         return []
+    if start > offset:
+        first_newline = chunk.find(b"\n")
+        chunk = chunk[first_newline + 1:] if first_newline >= 0 else b""
     records: list[dict] = []
     for raw in chunk.split(b"\n")[:-1]:
         line = raw.strip()
