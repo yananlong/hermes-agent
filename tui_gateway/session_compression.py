@@ -140,7 +140,7 @@ def _apply_live_compression_config(agent: Any, cfg: dict | None) -> None:
     # resolve_model_threshold returns ``pct`` unchanged when model_thresholds is empty.
     from agent.context_compressor import resolve_model_threshold
     pct: float | None = None
-    if "threshold" in compression:
+    if isinstance(compression, dict) and "threshold" in compression:
         with contextlib.suppress(TypeError, ValueError):
             pct = float(compression["threshold"])
     if pct is None:
@@ -305,7 +305,7 @@ def _compress_session_history(
     # that has no transcript — so those two are refused here, before any summarizer runs.
     from agent.linked_foreign_turn import linked_compaction_refusal
 
-    linked = _session_linked_foreign_agent(session)
+    linked = _session_linked_foreign_agent(session)  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
     if len(before_messages) < MIN_MESSAGES and linked is None:
         return 0, _get_usage(agent)
     refusal = linked_compaction_refusal(linked)

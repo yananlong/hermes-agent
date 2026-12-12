@@ -58,7 +58,7 @@ def _foreign_status(rid, params):
     """
     from hermes_cli.foreign_host_capability import host_capabilities
     probe_version = params.get("probe_version") is True
-    return _ok(rid, host_capabilities(profile_home=_profile_home(params.get("profile")),
+    return _ok(rid, host_capabilities(profile_home=_profile_home(params.get("profile")),  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
                                       probe_version=probe_version))
 
 
@@ -68,11 +68,11 @@ def _codex_list(rid, params):
     from agent.transports.codex_app_server import CodexAppServerError
     from hermes_cli.codex_linked_threads import list_codex_threads
     try:
-        return _ok(rid, list_codex_threads(params.get("cursor"), params.get("limit") or 25))
+        return _ok(rid, list_codex_threads(params.get("cursor"), params.get("limit") or 25))  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
     except ValueError as exc:
-        return _err(rid, -32602, str(exc))
+        return _err(rid, -32602, str(exc))  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
     except (CodexAppServerError, OSError, TimeoutError):
-        return _err(rid, -32000, "Could not list Codex threads")
+        return _err(rid, -32000, "Could not list Codex threads")  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
 
 
 @method("session.codex.history")
@@ -85,26 +85,26 @@ def _codex_history(rid, params):
         session_id, raw_thread_id = params.get("session_id"), params.get("thread_id")
         limit = params.get("limit") if params.get("limit") is not None else 50
         if not isinstance(session_id, str) or not session_id or type(limit) is not int or not 1 <= limit <= 100:
-            return _err(rid, -32602, "A linked session and a page limit from 1 to 100 are required")
+            return _err(rid, -32602, "A linked session and a page limit from 1 to 100 are required")  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
         thread_id = _thread_id(raw_thread_id)
-        with _profile_db(params) as db:
+        with _profile_db(params) as db:  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
             if db is None:
-                return _db_unavailable_error(rid, code=-32000)
+                return _db_unavailable_error(rid, code=-32000)  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
             from hermes_cli.codex_linked_history import linked_thread_id
             if linked_thread_id(db, session_id) != thread_id:
-                return _err(rid, -32000, "No linked Codex history is available for this session")
+                return _err(rid, -32000, "No linked Codex history is available for this session")  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
             owner_row = db.sessions.get(session_id)
-            profile_home = _profile_home(params.get("profile"))
+            profile_home = _profile_home(params.get("profile"))  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
             with _codex_client(profile_home=profile_home) as client:
                 result = display_native_turn_page(
                     thread_id, session_id=session_id, model=owner_row.model if owner_row is not None else None,
                     cursor=params.get("cursor"), limit=limit, client=client, session_db=db,
                     platform=owner_row.source if owner_row else "")
-        return _ok(rid, result)
+        return _ok(rid, result)  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
     except ValueError as exc:
-        return _err(rid, -32602, str(exc))
+        return _err(rid, -32602, str(exc))  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
     except (CodexAppServerError, OSError, TimeoutError):
-        return _err(rid, -32000, "Could not read linked Codex history")
+        return _err(rid, -32000, "Could not read linked Codex history")  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
 
 
 @method("session.codex.link")
@@ -113,75 +113,75 @@ def _codex_link(rid, params):
     from agent.transports.codex_app_server import CodexAppServerError
     from hermes_cli.codex_linked_threads import link_codex_thread
     try:
-        with _profile_db(params, writer=True) as db:
+        with _profile_db(params, writer=True) as db:  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
             if db is None:
-                return _db_unavailable_error(rid, code=-32000)
-            return _ok(rid, link_codex_thread(params.get("thread_id"), db,
-                                             _response_profile_name(params.get("profile"))))
+                return _db_unavailable_error(rid, code=-32000)  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
+            return _ok(rid, link_codex_thread(params.get("thread_id"), db,  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
+                                             _response_profile_name(params.get("profile"))))  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
     except ValueError as exc:
-        return _err(rid, -32602, str(exc))
+        return _err(rid, -32602, str(exc))  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
     except (CodexAppServerError, OSError, TimeoutError):
-        return _err(rid, -32000, "Could not link the Codex thread")
+        return _err(rid, -32000, "Could not link the Codex thread")  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
 
 
 def _linked_foreign_list(rid, params, agent):
     from hermes_cli import claude_linked_threads, mistral_linked_threads
-    module = {"claude": claude_linked_threads, "mistral": mistral_linked_threads}[agent]
     try:
-        lister = module.list_claude_threads if agent == "claude" else module.list_mistral_threads
-        return _ok(rid, lister(params.get("cursor"), params.get("limit") or 25,
-                               profile_home=_profile_home(params.get("profile"))))
+        lister = (claude_linked_threads.list_claude_threads if agent == "claude"
+                  else mistral_linked_threads.list_mistral_threads)
+        return _ok(rid, lister(params.get("cursor"), params.get("limit") or 25,  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
+                               profile_home=_profile_home(params.get("profile"))))  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
     except ValueError as exc:
-        return _err(rid, -32602, str(exc))
+        return _err(rid, -32602, str(exc))  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
     except (OSError, TimeoutError):
-        return _err(rid, -32000, f"Could not list {agent} sessions")
+        return _err(rid, -32000, f"Could not list {agent} sessions")  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
 
 
 def _linked_foreign_history(rid, params, agent):
     from hermes_cli import claude_linked_threads, claude_linked_history
     from hermes_cli import mistral_linked_threads, mistral_linked_history
-    threads = {"claude": claude_linked_threads, "mistral": mistral_linked_threads}[agent]
-    history = {"claude": claude_linked_history, "mistral": mistral_linked_history}[agent]
     try:
         session_id = params.get("session_id")
         raw_native_id = params.get("session_id_native") or params.get("thread_id")
         limit = params.get("limit") if params.get("limit") is not None else 50
         if not isinstance(session_id, str) or not session_id or type(limit) is not int or not 1 <= limit <= 100:
-            return _err(rid, -32602, "A linked session and a page limit from 1 to 100 are required")
-        profile_home = _profile_home(params.get("profile"))
-        with _profile_db(params) as db:
+            return _err(rid, -32602, "A linked session and a page limit from 1 to 100 are required")  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
+        profile_home = _profile_home(params.get("profile"))  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
+        with _profile_db(params) as db:  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
             if db is None:
-                return _db_unavailable_error(rid, code=-32000)
-            getter = history.linked_claude_session_id if agent == "claude" else history.linked_mistral_session_id
+                return _db_unavailable_error(rid, code=-32000)  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
+            getter = (claude_linked_history.linked_claude_session_id if agent == "claude"
+                      else mistral_linked_history.linked_mistral_session_id)
             native_id = getter(db, session_id)
             if native_id is None:
-                return _err(rid, -32000, f"No linked {agent} history is available for this session")
+                return _err(rid, -32000, f"No linked {agent} history is available for this session")  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
             if raw_native_id is not None and str(raw_native_id) != native_id:
-                return _err(rid, -32000, f"No linked {agent} history is available for this session")
-            reader = threads.read_claude_history if agent == "claude" else threads.read_mistral_history
+                return _err(rid, -32000, f"No linked {agent} history is available for this session")  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
+            reader = (claude_linked_threads.read_claude_history if agent == "claude"
+                      else mistral_linked_threads.read_mistral_history)
             result = reader(native_id, cursor=params.get("cursor"), limit=limit, profile_home=profile_home)
-        return _ok(rid, result)
+        return _ok(rid, result)  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
     except ValueError as exc:
-        return _err(rid, -32602, str(exc))
+        return _err(rid, -32602, str(exc))  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
     except (OSError, TimeoutError):
-        return _err(rid, -32000, f"Could not read linked {agent} history")
+        return _err(rid, -32000, f"Could not read linked {agent} history")  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
 
 
 def _linked_foreign_link(rid, params, agent):
     from hermes_cli import claude_linked_threads, mistral_linked_threads
-    module = {"claude": claude_linked_threads, "mistral": mistral_linked_threads}[agent]
     try:
-        with _profile_db(params, writer=True) as db:
+        with _profile_db(params, writer=True) as db:  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
             if db is None:
-                return _db_unavailable_error(rid, code=-32000)
-            linker = module.link_claude_thread if agent == "claude" else module.link_mistral_thread
-            return _ok(rid, linker(params.get("session_id") or params.get("thread_id"), db,
-                                   _response_profile_name(params.get("profile")),
-                                   profile_home=_profile_home(params.get("profile"))))
+                return _db_unavailable_error(rid, code=-32000)  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
+            linker = (claude_linked_threads.link_claude_thread if agent == "claude"
+                      else mistral_linked_threads.link_mistral_thread)
+            return _ok(rid, linker(params.get("session_id") or params.get("thread_id"), db,  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
+                                   _response_profile_name(params.get("profile")),  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
+                                   profile_home=_profile_home(params.get("profile"))))  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
     except ValueError as exc:
-        return _err(rid, -32602, str(exc))
+        return _err(rid, -32602, str(exc))  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
     except (OSError, TimeoutError):
-        return _err(rid, -32000, f"Could not link the {agent} session")
+        return _err(rid, -32000, f"Could not link the {agent} session")  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
 
 
 @method("session.claude.list")

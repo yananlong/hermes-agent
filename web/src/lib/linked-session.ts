@@ -40,6 +40,22 @@ export function isLinkedForeignSession(session: LinkedFlags | null | undefined):
   return linkedForeignAgent(session) !== null
 }
 
+/**
+ * The resume-in-chat tooltip: a linked row opens read-only, never into a PTY.
+ *
+ * A linked foreign row (Codex / Claude / Mistral) opens in chat like any other session: the
+ * pane is read-only for it (the native tool owns its transcript and its model), which only the
+ * tooltip says. Refusing to open it hid the transcript entirely, which read as "no history"
+ * for a thread that has plenty.
+ */
+export function resumeInChatTitle(
+  session: LinkedFlags | null | undefined,
+  linkedLabel: string,
+  ordinaryLabel: string
+): string {
+  return isLinkedForeignSession(session) ? linkedLabel : ordinaryLabel
+}
+
 /** What one `?resume=<id>` lookup answered, keyed by the id it answered for. */
 export interface LinkedResumeCheck {
   id: string

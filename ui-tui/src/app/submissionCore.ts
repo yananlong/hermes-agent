@@ -172,7 +172,8 @@ function settleControlReply(
   r: PromptSubmitResponse,
   deps: SubmitPromptDeps,
   focused: () => boolean,
-  sid: string
+  sid: string,
+  show: boolean
 ): boolean {
   // A bare stop phrase typed as a busy correction ended the voice chat and reached
   // no turn (TUI-26): settled, rendered as the stop-phrase event, the turn untouched.
@@ -205,6 +206,24 @@ function settleControlReply(
   item.settle?.(accepted)
 
   if (focused()) {
+    // The authority answers an accepted correction in this reply only — no live fanout
+    // event carries the words — so the client paints them or the turn steers invisibly.
+    // Placement first: seal the streamed output the user already watched into the
+    // transcript, so the correction lands after it and the model's next words stream
+    // below (the desktop sealAcceptedCorrection contract). This paint is the client's
+    // own row, not a durability claim — the authority's durable rows are what a resume
+    // replays, and until they exist this bubble is the only place the words appear.
+    if (accepted && show) {
+      turnController.sealLiveArchive(deps.appendMessage)
+
+      const pastes = takePastes(item.preparedText ?? item.text)
+      deps.appendMessage({
+        role: 'user',
+        text: pastes?.display ?? item.display,
+        ...(pastes && { pastes: pastes.pastes })
+      })
+    }
+
     deps.sys(accepted ? t('canonical.submit.correction', control.status) : t('canonical.submit.correctionRejected'))
   }
 
@@ -438,7 +457,7 @@ export function submitPrompt(
       )
       .then(r => {
         if (item?.controlMethod) {
-          if (!settleControlReply(item, r, deps, focused, sid)) {
+          if (!settleControlReply(item, r, deps, focused, sid, show)) {
             readmit(item)
           }
 

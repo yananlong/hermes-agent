@@ -7,17 +7,26 @@ helpers are reached via the late-binding seam so monkeypatching keeps working.
 """
 
 import asyncio
+import base64
+import binascii
 import contextlib
+import contextvars
+import functools
+import hashlib
 import json
+import os
 import re
 import sqlite3
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Callable, List, Optional
+from typing import Annotated, Callable, Optional
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import StreamingResponse
+
+from tui_gateway import git_probe
 
 from hermes_cli.session_listing import subagent_listing_scope
 from hermes_cli.web_deps import late
@@ -29,9 +38,9 @@ from hermes_cli.web_routers._common import (
     CORRUPT_STORE_DETAIL, corrupt_store_as_status, corrupt_store_status, log as _log, destructive_profile, http_failure,
     is_transient_store_error,
 )
-from persistence.conversation.messages import TranscriptRead, TranscriptView
+from persistence.conversation.messages import TranscriptCursor, TranscriptRead, TranscriptView
 from persistence.conversation.sessions import SessionCountQuery, SessionOrder, SessionQuery, SessionWindow
-from persistence.core.errors import CorruptStoreError, PersistenceError, SearchIndexCorrupt, StoreReplaced
+from persistence.core.errors import AuthorityRefusal, CorruptStoreError, PersistenceError, SearchIndexCorrupt, StoreReplaced
 from persistence.core.health import StorageState
 from persistence.housekeeping.maintenance import PruneCriteria
 from persistence_assembly import profile_scope, storage_health, store_location
@@ -47,6 +56,10 @@ _open_session_db_for_profile = late("_open_session_db_for_profile", "hermes_cli.
 _session_db_path_for_profile = late("_session_db_path_for_profile", "hermes_cli.web_server_sessions")
 
 _NOT_FOUND = "Session not found"
+
+# Annotated keeps the Python default a real None, so an in-process call that omits
+# it reads full rows instead of handing a Query object to TranscriptRead.
+_ToolPreviewChars = Annotated[Optional[int], Query(ge=1, le=65536)]
 
 # CRITICAL — every literal-path route on ``manage_router`` MUST be declared
 # BEFORE the templated ``/api/sessions/{session_id}`` family. Starlette matches
@@ -80,9 +93,8 @@ _PRUNE_NUM_FILTERS = (
 _PRUNE_ROW_KEYS = ("id", "source", "title", "model", "started_at", "last_active", "message_count")
 
 
-def _prune_sessions(body: SessionPrune):
-    """Delete ended sessions matching filters (mirrors `hermes sessions prune`)."""
-    from hermes_cli.config import get_hermes_home
+def _prune_plan(body: SessionPrune) -> tuple[Optional[float], Optional[str], dict]:
+    """``(older_than_days, source, PruneCriteria fields)`` for *body*; 400 on a bad cutoff."""
     has_window = body.started_before is not None or body.started_after is not None
     if body.older_than_days is not None and body.older_than_days < 1 and not has_window:
         raise HTTPException(status_code=400, detail="older_than_days must be >= 1")
@@ -94,14 +106,20 @@ def _prune_sessions(body: SessionPrune):
     effective_older_than = body.older_than_days
     if has_window or (attr_filters_set and "older_than_days" not in body.model_fields_set):
         effective_older_than = None
+    return effective_older_than, body.source or None, dict(
+        started_before=body.started_before, started_after=body.started_after,
+        archived=None if body.include_archived else False,
+        **{f: (getattr(body, f) or None) for f in _PRUNE_STR_FILTERS if f != "source"},
+        **{f: getattr(body, f) for f in _PRUNE_NUM_FILTERS})
+
+
+def _prune_sessions(body: SessionPrune):
+    """Delete ended sessions matching filters (mirrors `hermes sessions prune`)."""
+    from hermes_cli.config import get_hermes_home
+    effective_older_than, source, fields = _prune_plan(body)
     profile_home = _cron_profile_home(body.profile)[1] if body.profile else get_hermes_home()
     with _profile_store(body.profile, read_only=body.dry_run) as store:
-        source = body.source or None
-        criteria = PruneCriteria(
-            started_before=body.started_before, started_after=body.started_after,
-            archived=None if body.include_archived else False,
-            **{f: (getattr(body, f) or None) for f in _PRUNE_STR_FILTERS if f != "source"},
-            **{f: getattr(body, f) for f in _PRUNE_NUM_FILTERS})
+        criteria = PruneCriteria(**fields)
         skipped_open = store.maintenance.count_open_prune_matches(effective_older_than, source, criteria=criteria)
         if body.dry_run:
             # Same whole-lineage selection prune_sessions applies, so the preview lists what it deletes.
@@ -139,9 +157,53 @@ def _csv(value: Optional[str]) -> list[str]:
 
 
 def _is_active(row: dict, now: float) -> bool:
+    if row.get("ended_at") is not None:
+        return False
+    last_active = row["last_active"] if "last_active" in row else row.get("started_at")
     return (
-        row.get("ended_at") is None
-        and (now - row.get("last_active", row.get("started_at", 0))) < _ACTIVE_WINDOW_S)
+        isinstance(last_active, (int, float))
+        and not isinstance(last_active, bool)
+        and (now - last_active) < _ACTIVE_WINDOW_S)
+
+
+def _conditional_list_response(request: Optional[Request], payload: dict) -> Response:
+    """Serialize a list payload with a content ETag; honor If-None-Match (#165247).
+
+    A reconnect refreshes session lists even when nothing moved. The ETag covers
+    the EXACT response bytes — every volatile field (rows, totals, ``is_active``,
+    storage flags) is inside the hashed body, so a 304 can never hide a change —
+    and a matching conditional GET answers 304 with no body: zero JSON crosses
+    the wire and the client keeps its list.
+
+    ``no-cache`` (store, but always revalidate) is the deliberate pairing: this
+    is private per-profile state that any session mutation can change, so a
+    heuristic browser freshness window is wrong for it, while revalidation with
+    the saved ETag is exactly the cheap path this route offers. The body is
+    encoded exactly as FastAPI's default JSON response would encode it.
+    """
+    body = json.dumps(jsonable_encoder(payload), ensure_ascii=False, allow_nan=False,
+                      indent=None, separators=(",", ":")).encode("utf-8")
+    etag = f'"{hashlib.sha256(body).hexdigest()}"'
+    headers = {"ETag": etag, "Cache-Control": "no-cache"}
+
+    if _if_none_match_hits(request, etag):
+        return Response(status_code=304, headers=headers)
+
+    return Response(content=body, media_type="application/json", headers=headers)
+
+
+def _if_none_match_hits(request: Optional[Request], etag: str) -> bool:
+    """RFC 9110 If-None-Match: ``*`` always hits; otherwise any listed
+    entity-tag matching our current one hits (weak comparison, so ``W/`` is ignored)."""
+    header = request.headers.get("if-none-match") if request is not None else None
+
+    if not header:
+        return False
+
+    if header.strip() == "*":
+        return True
+
+    return any(token.strip().removeprefix("W/") == etag for token in header.split(","))
 
 
 @contextlib.contextmanager
@@ -161,6 +223,16 @@ def _media_root() -> str:
     return str(native_inputs_root())
 
 
+async def _write_or_hand_to_owner(profile: Optional[str], fn: Callable, owner_params: dict):
+    """``fn(store)`` under the exclusive owner lock, or *owner_params* run by the gateway owning the
+    home (``_maintain_via_gateway_owner``): ``(via_owner, result)``."""
+    def run():
+        with _profile_store(profile, read_only=False) as store:
+            return fn(store)
+    from hermes_cli.web_server_sessions import _maintain_via_gateway_owner
+    return await _maintain_via_gateway_owner(profile, owner_params, run)
+
+
 def _with_db(profile: Optional[str], fn: Callable, *, read_only: bool):
     """Open the profile's storage interface handle, run ``fn(store)``, always close."""
     def run():
@@ -170,6 +242,21 @@ def _with_db(profile: Optional[str], fn: Callable, *, read_only: bool):
         return run()
     from hermes_cli.web_server_sessions import _with_session_maintenance
     return _with_session_maintenance(profile, run)
+
+
+# Transcript reads (a page, a prompt window, the timeline, one message) scale with the chat, not the
+# request: a long compaction lineage can still cost seconds, and on the loop's default executor a few of
+# them in flight held every other endpoint's ``asyncio.to_thread`` call (status, profiles, config) behind
+# them (#164919). Their own pool bounds that to transcript reads; a pool thread starts on first use.
+_TRANSCRIPT_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="transcript-read")
+
+
+async def _on_transcript_pool(fn: Callable, *args, **kwargs):
+    """``fn(*args, **kwargs)`` on the transcript pool, in this request's context (its profile scope), as
+    ``asyncio.to_thread`` would run it on the default executor."""
+    context = contextvars.copy_context()
+    return await asyncio.get_running_loop().run_in_executor(
+        _TRANSCRIPT_POOL, functools.partial(context.run, fn, *args, **kwargs))
 
 
 def _serving_profile(profile: Optional[str]) -> str:
@@ -204,6 +291,7 @@ def _resolve_session_id(store, session_id: str) -> Optional[str]:
 # row (plus correlated-subquery preview work) out of SQLite in a single hit.
 @list_router.get("/api/sessions")
 def get_sessions(
+    request: Request,
     limit: int = Query(20, ge=0, le=100), offset: int = Query(0, ge=0), min_messages: int = 0,
     archived: str = "exclude", order: str = "created", source: str | None = None, sources: str | None = None,
     exclude_sources: str | None = None, cwd_prefix: str | None = None, full: bool = False,
@@ -264,8 +352,10 @@ def get_sessions(
             # ``{profile: "corrupt"}`` shape as the /api/profiles/sessions* lists.
             health = storage_health(profile_scope(home=home))
             storage = {row_profile: StorageState.CORRUPT.value} if health.storage_state() is StorageState.CORRUPT else {}
-            return {"sessions": sessions, "total": total, "limit": limit, "offset": offset,
-                    "storage": storage}
+            return _conditional_list_response(
+                request,
+                {"sessions": sessions, "total": total, "limit": limit, "offset": offset,
+                 "storage": storage})
         finally:
             store.close()
     except HTTPException:
@@ -529,7 +619,9 @@ async def bulk_delete_sessions_endpoint(body: BulkDeleteSessions):
         return outcome.deleted, list(outcome.skipped_guarded)
 
     # skipped: rows a live turn/compression still owns; the UI must keep them listed
-    deleted, skipped = await asyncio.to_thread(_with_db, profile, _delete, read_only=False)
+    ids = [sid for sid in body.ids or () if isinstance(sid, str) and sid]
+    via_owner, result = await _write_or_hand_to_owner(profile, _delete, {"ids": ids})
+    deleted, skipped = (result["deleted"], result.get("skipped_ids") or []) if via_owner else result
     return {"ok": True, "deleted": deleted, "skipped_active": skipped}
 
 
@@ -582,8 +674,8 @@ async def delete_empty_sessions_endpoint(profile: Optional[str] = None):
                                sessions_dir=_session_files_dir(profile))
         return len(removed)
 
-    deleted = await asyncio.to_thread(_with_db, profile, _delete_empty, read_only=False)
-    return {"ok": True, "deleted": deleted}
+    via_owner, deleted = await _write_or_hand_to_owner(profile, _delete_empty, {"empty": True})
+    return {"ok": True, "deleted": deleted["deleted"] if via_owner else deleted}
 
 
 @manage_router.get("/api/sessions/stats")
@@ -614,10 +706,15 @@ async def get_session_stats(profile: Optional[str] = None):
 async def get_session_detail(session_id: str, profile: Optional[str] = None):
     def _detail(store):
         sid = _resolve_session_id(store, session_id)
-        record = store.sessions.get(sid) if sid else None
-        if record is None:
-            raise HTTPException(status_code=404, detail=_NOT_FOUND)
-        session = record.as_session_row()
+        entry = store.sessions.summary(sid) if sid and hasattr(store.sessions, "summary") else None
+        if entry is not None:
+            session = entry.as_list_row()
+            session["is_active"] = _is_active(session, time.time())
+        else:
+            record = store.sessions.get(sid) if sid else None
+            if record is None:
+                raise HTTPException(status_code=404, detail=_NOT_FOUND)
+            session = record.as_session_row()
         # Always stamp the owner: unowned default-profile rows made multi-profile
         # clients resolve them to whichever gateway happened to be active.
         session["profile"] = _serving_profile(profile)
@@ -642,7 +739,19 @@ async def get_session_detail(session_id: str, profile: Optional[str] = None):
             session["scheduler_owned"] = owned
         return session
 
-    return await asyncio.to_thread(_with_db, profile, _detail, read_only=True)
+    def _detail_with_repo_root():
+        session = _with_db(profile, _detail, read_only=True)
+        cwd = (session.get("cwd") or "").strip()
+        if cwd and "\x00" not in cwd and os.path.isabs(cwd):
+            # Mirror `tui_gateway/project_tree.py:_session_repo_root` outside the
+            # SQLite connection so single-row S5 delta reads on linked worktrees
+            # carry the common repo root even when SQLite `git_repo_root` is NULL.
+            info = git_probe.resolve(cwd)
+            if info and info.get("repo_root"):
+                session["git_repo_root"] = info["repo_root"]
+        return session
+
+    return await asyncio.to_thread(_detail_with_repo_root)
 
 
 @manage_router.get("/api/sessions/{session_id}/mutation-snapshot")
@@ -656,12 +765,14 @@ async def get_session_mutation_snapshot(session_id: str, request: Request, profi
         from gateway.session_persistence import authority_persistence
         record = authority_persistence(authority).sessions.get(session_id)
     row = None if record is None else {
-        'runtime_revision': record.runtime_revision, 'runtime_generation': record.runtime_generation}
+        'runtime_revision': record.runtime_revision, 'runtime_generation': record.runtime_generation,
+        'project_id': record.project_id}
     # An absent import anchor has revision zero by the owner's storage contract,
     # not by a client guessing after a failed or stale detail request.
     return {'session_id': session_id, 'exists': row is not None,
             'runtime_revision': row['runtime_revision'] if row else 0,
-            'runtime_generation': row['runtime_generation'] if row else None}
+            'runtime_generation': row['runtime_generation'] if row else None,
+            'project_id': row['project_id'] if row else None}
 
 
 @manage_router.get("/api/sessions/{session_id}/latest-descendant")
@@ -822,8 +933,9 @@ def _project_for_display(messages: list, *, home=None, inline_images: bool = Tru
     Desktop collapses other display-only rows; typed notices stay for the timeline.
     """
     from agent.compaction_display import project_compaction_message_for_display
-    from session_rules.turns import is_compaction_summary_message, restates_inflight_request, withheld_prompt_text
-    from agent.conversation_compression import _extract_steer_text_from_message
+    from session_rules.turns import (
+        is_compaction_summary_message, is_compression_continuation_marker, steer_display_text, withheld_prompt_text,
+    )
     from agent.history_commentary import project_history_commentary
     from agent.prompt_builder import STEER_DISPLAY_KIND
     from agent.turn_failure_copy import CONTENT_REFUSED_DISPLAY_KIND, untyped_failed_turn_display_kind
@@ -850,18 +962,20 @@ def _project_for_display(messages: list, *, home=None, inline_images: bool = Tru
             message.get("role"), message.get("content"))
         if failed_turn:
             message = {**message, "display_kind": failed_turn}
-        if _is_untyped_scaffold_notice(message):
+        if _is_untyped_scaffold_notice(message) or is_compression_continuation_marker(message):
             projected = message.copy()
             projected["display_kind"] = "hidden"
             projected_messages.append(projected)
             continue
-        # A compaction re-statement shows the request as typed, never its model-only frame; the steer and
-        # withheld-prompt overrides below still win.
-        if not is_compaction_summary_message(message) and restates_inflight_request(message):
-            message = {**message, "display_content": project_compaction_message_for_display(message)["content"]}
+        # A compaction re-statement, or a row a continuation marker was merged into, shows what was sent,
+        # never the model-only text in front of it; the steer and withheld-prompt overrides below still win.
+        if message.get("role") == "user" and not is_compaction_summary_message(message):
+            projected_compaction = project_compaction_message_for_display(message)
+            if projected_compaction is not None and projected_compaction["content"] != message.get("content"):
+                message = {**message, "display_content": projected_compaction["content"]}
         # Mid-turn steer: the user's own words, not the model-facing marker (same as session.resume).
         if message.get("role") == "user" and message.get("display_kind") == STEER_DISPLAY_KIND and (
-                steer_text := _extract_steer_text_from_message(message)):
+                steer_text := steer_display_text(message)):
             message = {**message, "display_content": steer_text}
         # A pre_llm_call veto stores a placeholder; the transcript shows what the user typed.
         if message.get("role") == "user" and (typed := withheld_prompt_text(message)) is not None:
@@ -887,54 +1001,237 @@ def _project_for_display(messages: list, *, home=None, inline_images: bool = Tru
     return project_history_commentary(projected_messages, home=home)
 
 
+def _parse_before_cursor(
+    before_cursor: Optional[str],
+    *,
+    order: Optional[str],
+    offset: int,
+    view: TranscriptView,
+) -> Optional[TranscriptCursor]:
+    if before_cursor is None:
+        return None
+    if order == "oldest":
+        raise HTTPException(status_code=400, detail="before_cursor is incompatible with order=oldest")
+    if offset > 0:
+        raise HTTPException(status_code=400, detail="before_cursor is incompatible with offset")
+    try:
+        parsed = TranscriptCursor.decode(before_cursor)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    if parsed.view is not view:
+        raise HTTPException(status_code=400, detail="before_cursor view does not match include_compacted")
+    return parsed
+
+
+def _bound_local_target(store, sid: str, owner: str) -> Optional[str]:
+    """The validated physical transcript, or None if unbound.
+
+    Reset ends the logical row, so the generic resume resolver does not follow it.
+    An invalid creation receipt must never fall back to that parent's old history.
+    """
+    try:
+        if not store.bindings.binding_marks(sid).policy:
+            return None
+        receipt = store.bindings.receipt(sid)
+        if receipt.session_id != sid:
+            raise AuthorityRefusal("storage_unavailable")
+        target = store.bindings.restorable(receipt).current_target
+    except (AuthorityRefusal, ValueError, KeyError, TypeError) as exc:
+        _log.warning("invalid local-owner receipt for session %s: %s", sid, exc)
+        raise HTTPException(status_code=503, detail="storage_unavailable") from exc
+    for segment in store.lineage.resume_lineage_ids(target):
+        row = store.sessions.get(segment)
+        if row is None or row.profile_name not in (None, owner):
+            raise HTTPException(status_code=404, detail=_NOT_FOUND)
+    return target
+
+
+def _history_session_id(store, sid: str, owner: str) -> tuple[str, str]:
+    row = store.sessions.get(sid)
+    if row is None or row.profile_name not in (None, owner):
+        raise HTTPException(status_code=404, detail=_NOT_FOUND)
+    target = _bound_local_target(store, sid, owner)
+    if target is not None:
+        return sid, target
+    sid = store.lineage.resolve_resume_target(sid)
+    return sid, sid
+
+
+def _codex_linked_thread_id(store, session_id: str) -> Optional[str]:
+    """Return the native thread ID, failing closed if linked state lacks its reader."""
+    try:
+        from hermes_cli.codex_linked_history import linked_thread_id
+    except ModuleNotFoundError as exc:
+        if exc.name == "hermes_cli.codex_linked_history":
+            row = store.sessions.get(session_id)
+            config = getattr(row, "model_config", None)
+            if (getattr(row, "model_config_corrupt", False)
+                    or (isinstance(config, dict)
+                        and {"codex_linked_thread", "codex_thread_id"} & config.keys())):
+                raise RuntimeError("Linked Codex history reader is unavailable") from exc
+            return None
+        raise
+    return linked_thread_id(store, session_id)
+
+
+_LINKED_CURSOR_PREFIX = "lc1."
+_LINKED_CURSOR_MAX_CHARS = 512
+
+
+def _linked_history_tag(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _linked_codex_next_cursor(*, read_sid: str, thread_id: str, view: TranscriptView,
+                              next_offset: int, has_more: bool) -> Optional[str]:
+    if not has_more:
+        return None
+    if type(next_offset) is not int or not 1 <= next_offset < (1 << 63):
+        raise ValueError("Invalid linked Codex cursor offset")
+    payload = ["lc1", next_offset, _linked_history_tag(read_sid),
+               _linked_history_tag(thread_id), view.value]
+    encoded = base64.urlsafe_b64encode(
+        json.dumps(payload, separators=(",", ":")).encode("utf-8")).decode("ascii").rstrip("=")
+    token = _LINKED_CURSOR_PREFIX + encoded
+    if len(token) > _LINKED_CURSOR_MAX_CHARS:
+        raise ValueError("Linked Codex cursor exceeds the safe size limit")
+    return token
+
+
+def _linked_cursor_offset(token: Optional[str], *, read_sid: str, thread_id: str,
+                          view: TranscriptView) -> Optional[int]:
+    """Decode a linked-only cursor and return its tail-relative visible-row offset.
+
+    For a linked transcript, the encoded offset is the number of newer visible rows to skip. The
+    opaque token binds it to the owner-authorized physical session, native thread, and view.
+    """
+    if token is None:
+        return None
+    if (not isinstance(token, str) or not token.startswith(_LINKED_CURSOR_PREFIX)
+            or len(token) > _LINKED_CURSOR_MAX_CHARS):
+        raise HTTPException(status_code=400, detail="invalid linked before_cursor")
+    encoded = token[len(_LINKED_CURSOR_PREFIX):]
+    try:
+        padded = encoded + "=" * (-len(encoded) % 4)
+        raw = base64.b64decode(padded.encode("ascii"), altchars=b"-_", validate=True)
+        payload = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeError, binascii.Error):
+        raise HTTPException(status_code=400, detail="invalid linked before_cursor") from None
+    if (not isinstance(payload, list) or len(payload) != 5 or payload[0] != "lc1"
+            or type(payload[1]) is not int or not 1 <= payload[1] < (1 << 63)
+            or not isinstance(payload[2], str) or not isinstance(payload[3], str)
+            or not isinstance(payload[4], str)):
+        raise HTTPException(status_code=400, detail="invalid linked before_cursor")
+    if payload[4] != view.value:
+        raise HTTPException(status_code=400, detail="before_cursor view does not match include_compacted")
+    if (payload[2] != _linked_history_tag(read_sid)
+            or payload[3] != _linked_history_tag(thread_id)):
+        raise HTTPException(status_code=400, detail="before_cursor does not belong to this linked session")
+    return payload[1]
+
+
+def _read_linked_codex_history_page(read_window, thread_id: str, *, session_id: str,
+                                    model: Optional[str], platform: str, profile_home,
+                                    session_db, limit: int, offset: int,
+                                    latest: bool) -> tuple[list[dict], bool, int]:
+    """Read one native window and determine whether an older visible row remains.
+
+    A one-row probe handles pages cut short by the native byte budget. The extra row on a full
+    request is removed from the oldest edge, so returned rows remain chronological and bounded by
+    ``limit``.
+    """
+    if limit == 0:
+        return [], False, offset
+    kwargs = {
+        "session_id": session_id, "model": model, "profile_home": profile_home,
+        "latest": latest, "session_db": session_db, "platform": platform,
+    }
+    requested = limit + 1 if latest else limit
+    rows = read_window(thread_id, limit=requested, offset=offset, **kwargs)
+    if not isinstance(rows, list):
+        raise ValueError("Codex returned an invalid history window")
+    if not latest:
+        return rows[:limit], False, offset
+
+    if len(rows) > limit:
+        page_rows = rows[-limit:]
+        has_more = True
+    else:
+        page_rows = rows
+        if not page_rows:
+            return [], False, offset
+        probe = read_window(thread_id, limit=1, offset=offset + len(page_rows), **kwargs)
+        if not isinstance(probe, list):
+            raise ValueError("Codex returned an invalid history window")
+        has_more = bool(probe)
+    return page_rows, has_more, offset + len(page_rows)
+
+
 @manage_router.get("/api/sessions/{session_id}/messages")
 async def get_session_messages(
     session_id: str, profile: Optional[str] = None, limit: Optional[int] = Query(None, ge=0),
     offset: int = Query(0, ge=0), order: Optional[str] = Query(None),
-    include_compacted: bool = Query(False), inline_images: bool = Query(True)):
+    include_compacted: bool = Query(False), inline_images: bool = Query(True),
+    tool_preview_chars: _ToolPreviewChars = None,
+    before_cursor: Optional[str] = None):
     if order not in (None, "oldest", "latest"):
         raise HTTPException(status_code=400, detail="order must be one of: oldest, latest")
+    if before_cursor is not None and order == "oldest":
+        raise HTTPException(status_code=400, detail="before_cursor is incompatible with order=oldest")
+    if before_cursor is not None and offset > 0:
+        raise HTTPException(status_code=400, detail="before_cursor is incompatible with offset")
+    view = TranscriptView.DISPLAY if include_compacted else TranscriptView.ACTIVE
 
     def _read(store):
         sid = _resolve_session_id(store, session_id)
         if not sid:
             return None
-        sid = store.lineage.resolve_resume_target(sid)
+        # Keep the logical owner in responses while reading its current transcript.
+        sid, read_sid = _history_session_id(store, sid, _serving_profile(profile))
         # Always page (an omitted limit used to load whole transcripts). Explicit
         # pagination anchors at the start; the default view is the latest page.
-        default_page = limit is None
-        latest_page = order == "latest" or (order is None and default_page)
-        _limit = 500 if default_page else min(limit, 500)
-        # Resolving WHICH linked row this is can itself refuse (a damaged model_config, a flag
-        # without its native id). That refusal belongs inside the endpoint's typed error surface:
-        # outside it, it escaped as a bare 500 and the client had no way to read it as "this
-        # session's history lives in another tool".
+        default_page = limit is None and before_cursor is None
+        latest_page = order == "latest" or before_cursor is not None or (order is None and default_page)
+        _limit = 500 if limit is None else min(limit, 500)
+        owner = _serving_profile(profile)
+        read_owner = store.sessions.get(read_sid)
+        if read_owner is None or read_owner.profile_name not in (None, owner):
+            raise HTTPException(status_code=404, detail=_NOT_FOUND)
         try:
-            from hermes_cli.codex_linked_history import linked_thread_id
-            thread_id = linked_thread_id(store, sid)
-            foreign = None if thread_id else _linked_foreign_history_source(store, sid)
+            # Linked metadata belongs to the physical session that owns the transcript.
+            thread_id = _codex_linked_thread_id(store, read_sid)
+            foreign = None if thread_id else _linked_foreign_history_source(store, read_sid)
         except Exception as exc:
             _log.warning("Unable to resolve the linked history of session %s: %s", sid, exc)
             raise HTTPException(
                 status_code=503, detail="Unable to load the linked history of this session") from exc
         if thread_id:
             try:
-                from tui_gateway.server import _session_profile_runtime_scope
+                from tui_gateway.server import _session_profile_runtime_scope  # ty: ignore[missing-module-member]  # published by model_switch.register(bind_module)
                 from gateway.session_linked_codex import read_display_history_window
-                owner_row = store.sessions.get(sid)
+                cursor_offset = _linked_cursor_offset(
+                    before_cursor, read_sid=read_sid, thread_id=thread_id, view=view)
+                native_offset = offset if cursor_offset is None else cursor_offset
                 owning_home = _history_profile_home(profile)
-                with _session_profile_runtime_scope({"profile_home": _history_profile_home(profile)}):
-                    # Page the native trace itself so oversized threads can be loaded
-                    # window by window instead of failing the full-read byte budget.
-                    messages = read_display_history_window(
-                        thread_id, session_id=sid, model=owner_row.model if owner_row is not None else None, profile_home=owning_home,
-                        limit=_limit, offset=offset, latest=latest_page, session_db=store,
-                        platform=owner_row.source if owner_row else "")
+                with _session_profile_runtime_scope({"profile_home": owning_home}):
+                    messages, has_more, next_offset = _read_linked_codex_history_page(
+                        read_display_history_window, thread_id, session_id=read_sid,
+                        model=read_owner.model, platform=read_owner.source or "", profile_home=owning_home,
+                        session_db=store, limit=_limit, offset=native_offset, latest=latest_page)
+            except HTTPException:
+                raise
             except Exception as exc:
                 _log.warning("Unable to load linked Codex history for session %s: %s", sid, exc)
                 raise HTTPException(status_code=503, detail="Unable to load linked Codex history") from exc
-            return sid, _limit, messages
+            next_cursor = _linked_codex_next_cursor(
+                read_sid=read_sid, thread_id=thread_id, view=view,
+                next_offset=next_offset, has_more=has_more) if latest_page else None
+            return sid, _limit, latest_page, messages, has_more, next_cursor
+        if before_cursor is not None and before_cursor.startswith(_LINKED_CURSOR_PREFIX):
+            raise HTTPException(status_code=400, detail="linked before_cursor requires a linked Codex session")
         if foreign:
+            if before_cursor is not None:
+                raise HTTPException(status_code=400, detail="before_cursor is unavailable for linked foreign history")
             label, native_id, reader, pages_newest_first = foreign
             try:
                 messages = _read_linked_foreign_history(
@@ -943,38 +1240,51 @@ async def get_session_messages(
             except Exception as exc:
                 _log.warning("Unable to load linked %s history for session %s: %s", label, sid, exc)
                 raise HTTPException(status_code=503, detail=f"Unable to load linked {label} history") from exc
-            return sid, _limit, messages
+            return sid, _limit, latest_page, messages, False, None
+        parsed_cursor = _parse_before_cursor(before_cursor, order=order, offset=offset, view=view)
         # Include compression-ancestor messages so the REST transcript
         # matches the gateway's session.resume (which uses
         # include_ancestors=True). Without this, the desktop's REST
         # prefetch only shows the child continuation's messages after a
         # compression rotation, hiding the pre-compaction transcript
         # (#51058).
-        rows = store.messages.read_transcript(sid, TranscriptRead(
-            view=TranscriptView.DISPLAY if include_compacted else TranscriptView.ACTIVE, limit=_limit,
-            offset=offset, latest=latest_page, include_lineage=True))
-        return sid, _limit, [row.as_wire_row() for row in rows]
+        page = store.messages.read_transcript_page(read_sid, TranscriptRead(
+            view=view, limit=_limit, offset=offset, latest=latest_page,
+            before_cursor=parsed_cursor, include_lineage=True,
+            tool_preview_chars=tool_preview_chars))
+        return sid, _limit, latest_page, [row.as_wire_row() for row in page.rows], page.has_more, page.next_cursor
 
-    result = await asyncio.to_thread(_with_db, profile, _read, read_only=True)
+    try:
+        result = await _on_transcript_pool(_with_db, profile, _read, read_only=True)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
     if result is None:
         raise HTTPException(status_code=404, detail=_NOT_FOUND)
-    sid, _limit, messages = result
-    projected_messages = await asyncio.to_thread(
+    sid, _limit, latest_page, messages, has_more, next_cursor = result
+    projected_messages = await _on_transcript_pool(
         _project_for_display, messages, home=_history_profile_home(profile),
         inline_images=inline_images)
+    pagination = {
+        "limit": _limit,
+        "offset": offset,
+        "order": order or ("latest" if latest_page else "oldest"),
+        "returned": len(projected_messages),
+    }
+    if latest_page:
+        pagination["has_more"] = has_more
+        pagination["next_cursor"] = next_cursor.encode() if next_cursor is not None else None
     return {
         "session_id": sid,
         # The same stamp list rows carry, so the Desktop keys a page under the
         # owner it already routes the session by.
         "profile": _serving_profile(profile),
         "messages": projected_messages,
-        "pagination": {
-            "limit": _limit, "offset": offset,
-            "order": order or ("latest" if limit is None else "oldest"),
-            "returned": len(projected_messages)}}
+        "pagination": pagination,
+    }
 
 
-def _timeline_session_id(store, session_id: str, owner: str) -> str:
+def _timeline_session_id(store, session_id: str, owner: str) -> tuple[str, str]:
+    """Return the IDs to report and read, respectively."""
     # Durable jump addresses are exact ids, never title/prefix guesses. A NULL
     # legacy owner belongs to this profile's store, just like /messages pages.
     def owned(sid):
@@ -983,10 +1293,15 @@ def _timeline_session_id(store, session_id: str, owner: str) -> str:
 
     if not owned(session_id):
         raise HTTPException(status_code=404, detail=_NOT_FOUND)
+    target = _bound_local_target(store, session_id, owner)
+    if target is not None:
+        if not owned(target):
+            raise HTTPException(status_code=404, detail=_NOT_FOUND)
+        return session_id, target
     sid = store.lineage.resolve_resume_target(session_id)
     if not owned(sid):
         raise HTTPException(status_code=404, detail=_NOT_FOUND)
-    return sid
+    return sid, sid
 
 
 @manage_router.get("/api/sessions/{session_id}/timeline")
@@ -1002,7 +1317,7 @@ async def get_session_timeline(
     owner = _serving_profile(profile)
 
     def _read(store):
-        sid = _timeline_session_id(store, session_id, owner)
+        sid, read_sid = _timeline_session_id(store, session_id, owner)
         # One fail-closed check for all three agents: a pointer row's timeline lives in the native
         # tool, and a row whose configuration cannot be validated is refused rather than walked as
         # if it were an ordinary Hermes transcript.
@@ -1011,7 +1326,7 @@ async def get_session_timeline(
             raise HTTPException(
                 status_code=409,
                 detail=f"Timeline navigation is unavailable for linked {linked_foreign_label(kind)} threads")
-        timeline = store.messages.read_session_timeline(sid, limit=limit, after_row_id=after_row_id)
+        timeline = store.messages.read_session_timeline(read_sid, limit=limit, after_row_id=after_row_id)
         return {"session_id": sid, "profile": owner,
                 "entries": [{"row_id": e.row_id, "preview": e.preview, "timestamp": e.timestamp}
                             for e in timeline.entries],
@@ -1019,19 +1334,20 @@ async def get_session_timeline(
                                "returned": timeline.returned, "total": timeline.total,
                                "has_more": timeline.has_more, "next_cursor": timeline.next_cursor}}
 
-    return await asyncio.to_thread(_with_db, profile, _read, read_only=True)
+    return await _on_transcript_pool(_with_db, profile, _read, read_only=True)
 
 
 @manage_router.get("/api/sessions/{session_id}/messages/around")
 async def get_session_messages_around(
     session_id: str, row_id: int = Query(..., ge=1), profile: Optional[str] = None,
     limit: int = Query(120, ge=1, le=120),
+    tool_preview_chars: _ToolPreviewChars = None,
 ):
     """Bounded display page starting at a timeline prompt; no intervening payloads."""
     owner = _serving_profile(profile)
 
     def _read(store):
-        sid = _timeline_session_id(store, session_id, owner)
+        sid, read_sid = _timeline_session_id(store, session_id, owner)
         # One fail-closed check for all three agents: a pointer row's timeline lives in the native
         # tool, and a row whose configuration cannot be validated is refused rather than walked as
         # if it were an ordinary Hermes transcript.
@@ -1040,7 +1356,8 @@ async def get_session_messages_around(
             raise HTTPException(
                 status_code=409,
                 detail=f"Timeline navigation is unavailable for linked {linked_foreign_label(kind)} threads")
-        page = store.messages.read_prompt_page(sid, row_id, limit=limit)
+        page = store.messages.read_prompt_page(
+            read_sid, row_id, limit=limit, tool_preview_chars=tool_preview_chars)
         if page is None:
             raise HTTPException(status_code=404, detail="Prompt not found")
         return {"session_id": sid, "profile": owner,
@@ -1049,22 +1366,74 @@ async def get_session_messages_around(
                                "order": "oldest", "offset": page.offset, "total": page.total,
                                "has_older": page.has_older, "has_newer": page.has_newer}}
 
-    result = await asyncio.to_thread(_with_db, profile, _read, read_only=True)
-    result["messages"] = await asyncio.to_thread(
+    result = await _on_transcript_pool(_with_db, profile, _read, read_only=True)
+    result["messages"] = await _on_transcript_pool(
         _project_for_display, result["messages"], home=_history_profile_home(profile))
     return result
+
+
+@manage_router.get("/api/sessions/{session_id}/messages/{message_id}")
+async def get_session_message(
+    session_id: str,
+    message_id: int,
+    profile: Optional[str] = None,
+    inline_images: bool = Query(True),
+):
+    """Fetch one display-visible message row with its full, untruncated content (Show all)."""
+    if message_id < 1:
+        raise HTTPException(status_code=404, detail="Message not found")
+
+    def _read(store):
+        sid = _resolve_session_id(store, session_id)
+        if not sid:
+            return None
+        sid, read_sid = _history_session_id(store, sid, _serving_profile(profile))
+        owner = _serving_profile(profile)
+        read_owner = store.sessions.get(read_sid)
+        if read_owner is None or read_owner.profile_name not in (None, owner):
+            raise HTTPException(status_code=404, detail=_NOT_FOUND)
+        try:
+            thread_id = _codex_linked_thread_id(store, read_sid)
+        except Exception as exc:
+            _log.warning("Unable to resolve linked Codex history for session %s: %s", sid, exc)
+            raise HTTPException(status_code=503, detail="Unable to load linked Codex history") from exc
+        if thread_id:
+            raise HTTPException(
+                status_code=409,
+                detail="Single-message reads are unavailable for linked Codex history")
+        row = store.messages.read_display_message(read_sid, message_id, include_lineage=True)
+        if row is None:
+            return None
+        return sid, row.as_wire_row()
+
+    result = await _on_transcript_pool(_with_db, profile, _read, read_only=True)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Message not found")
+    sid, wire_row = result
+    projected = await _on_transcript_pool(
+        _project_for_display, [wire_row], home=_history_profile_home(profile),
+        inline_images=inline_images)
+    if not projected:
+        raise HTTPException(status_code=404, detail="Message not found")
+    return {
+        "session_id": sid,
+        "profile": _serving_profile(profile),
+        "message": projected[0],
+    }
 
 
 @manage_router.delete("/api/sessions/{session_id}")
 async def delete_session_endpoint(session_id: str, request: Request, profile: Optional[str] = None,
                                   request_id: Optional[str] = None, expected_revision: Optional[int] = None,
-                                  expected_generation: Optional[int] = None):
+                                  expected_generation: Optional[int] = None, keep_pinned: bool = False):
+    """``keep_pinned``: a bulk clean-up's delete, refused (409 ``session_pinned``) when any row it would remove is pinned."""
     from hermes_cli.web_server_sessions import _mutate_session_request
     from session_retention import remove_session_files
     try:
         result = await _mutate_session_request(request, profile, session_id,
             request_id=request_id, expected_revision=expected_revision,
-            expected_generation=expected_generation, operation='delete', payload={})
+            expected_generation=expected_generation, operation='delete',
+            payload={'keep_pinned': True} if keep_pinned else {})
     except HTTPException as exc:
         # Already-absent is an idempotent success: the desktop optimistically removes the row
         # and RESTORES it on any error, so a 404 resurrected ghost rows (a row deleted by
@@ -1140,6 +1509,10 @@ async def rename_session_endpoint(session_id: str, body: SessionRename, request:
     from hermes_cli.web_server_sessions import _mutate_session_request
     payload = {key: getattr(body, key) for key in ('title', 'archived', 'hidden', 'pinned', 'unread')
                if getattr(body, key) is not None}
+    if 'project_membership' in body.model_fields_set:
+        if body.project_membership is None:
+            raise HTTPException(status_code=400, detail='invalid_params')
+        payload['project_membership'] = body.project_membership.model_dump(exclude_none=True)
     return await _mutate_session_request(request, body.profile, session_id,
         request_id=body.request_id, expected_revision=body.expected_revision,
         expected_generation=body.expected_generation, operation='sidebar', payload=payload)
@@ -1203,5 +1576,17 @@ async def prune_sessions_endpoint(body: SessionPrune):
     # keeps working unnamed (it is the preview the confirm dialog reads).
     body = body.model_copy(update={
         "profile": destructive_profile(body.profile, "POST /api/sessions/prune")})
-    from hermes_cli.web_server_sessions import _with_session_maintenance
-    return await asyncio.to_thread(_with_session_maintenance, body.profile, _prune_sessions, body)
+    older_than, source, fields = _prune_plan(body)  # a bad cutoff is a 400 before any lock or forward
+    # older_than_days stays even when None: an attribute-only prune has no age bound, and the owner's
+    # prune_sessions would otherwise put its 90-day default back.
+    filters = {"older_than_days": older_than,
+               **{key: value for key, value in (("source", source), *fields.items()) if value is not None}}
+    from hermes_cli.web_server_sessions import _maintain_via_gateway_owner
+    via_owner, result = await _maintain_via_gateway_owner(body.profile, {"filters": filters}, _prune_sessions, body)
+    if not via_owner:
+        return result
+
+    def _open_matches():  # what the owner's prune left: open sessions are never pruned
+        with _profile_store(body.profile, read_only=True) as store:
+            return store.maintenance.count_open_prune_matches(older_than, source, criteria=PruneCriteria(**fields))
+    return {"ok": True, "removed": result["deleted"], "skipped_open": await asyncio.to_thread(_open_matches)}

@@ -15,6 +15,7 @@
  * drift on the next page.
  */
 
+import { type NativeHistoryOwner, readNativeTranscriptPage } from '@/api/native-session-history'
 import {
   dropPageFoldsCutByTheBoundary,
   dropPageRowsOfStoppedTurns,
@@ -22,8 +23,8 @@ import {
 } from '@/app/chat/transcript-receipt-turns'
 import { transcriptRowIds } from '@/app/session/hooks/use-session-actions/pending-turn-identity'
 import { getOlderSessionMessages, getSessionMessages, type ProfileScope } from '@/hermes'
-import { readNativeTranscriptPage, type NativeHistoryOwner } from '@/api/native-session-history'
 import { type ChatMessage, chatMessageText, toChatMessages } from '@/lib/chat-messages'
+import { nativeRowKey, nativeRowMessageId } from '@/lib/chat-messages/native-row-id'
 import {
   recordTranscriptBackfillPage,
   resetNativeTranscriptTail,
@@ -96,27 +97,48 @@ export function transcriptBackfillAvailable(
  * Preserves reference identity when nothing changes: handing React a fresh
  * array of the same messages re-renders the runtime for nothing.
  */
-export function mergeOlderTranscriptPage(existing: ChatMessage[], olderPage: ChatMessage[]): ChatMessage[] {
-  // Backfill only makes sense under an already-hydrated tail. An empty store
-  // here means the session was swapped or wiped mid-fetch; prepending would
-  // paint the older page as the whole conversation.
-  if (existing.length === 0 || olderPage.length === 0) {
-    return existing
+function retiredOptimisticUserIndices(existing: ChatMessage[], olderPage: ChatMessage[]): Set<number> {
+  const storedSubmissions = new Set(
+    olderPage.flatMap(message =>
+      message.role === 'user' && message.submissionId ? [`user-${message.submissionId}`] : []
+    )
+  )
+  const retired = new Set<number>()
+
+  if (storedSubmissions.size === 0) {
+    return retired
   }
 
+  existing.forEach((message, index) => {
+    if (message.role === 'user' && message.rowId === undefined && storedSubmissions.has(message.id)) {
+      retired.add(index)
+    }
+  })
+
+  return retired
+}
+
+interface TranscriptMergeAnchors {
+  existingIdIndices: Map<string, number>
+  existingNativeRowIndices: Map<string, number>
+  existingPartRowIndices: Map<number, number>
+  existingRowIndices: Map<number, number>
+  existingNativeRows: Set<string>
+}
+
+function indexTranscriptRows(existing: ChatMessage[]): TranscriptMergeAnchors {
   const existingRowIndices = new Map<number, number>()
   const existingIdIndices = new Map<string, number>()
-  // Part-level durable identity. Hydration folds a turn's tool rows and its
-  // final reply into one bubble addressed by its FIRST source row
-  // (message.rowId), while the final reply rides inside as a text part with
-  // its own sourceRowId. Message-level matching alone misses that shared
-  // final row and appends the fold next to the settled live bubble, so the
-  // same reply renders twice (#123801).
+  const existingNativeRowIndices = new Map<string, number>()
   const existingPartRowIndices = new Map<number, number>()
 
   existing.forEach((message, index) => {
     if (message.rowId !== undefined) {
       existingRowIndices.set(message.rowId, index)
+    }
+
+    for (const rowId of nativeTranscriptRowIds(message)) {
+      existingNativeRowIndices.set(rowId, index)
     }
 
     for (const part of message.parts) {
@@ -128,62 +150,111 @@ export function mergeOlderTranscriptPage(existing: ChatMessage[], olderPage: Cha
     existingIdIndices.set(message.id, index)
   })
 
-  // The offset counts backwards from the newest durable row. While a long
-  // turn persists, an "older" page can overlap the cached tail AND extend
-  // beyond its end. Position fresh rows by the shared anchors, not by the
-  // page's requested direction.
-  const insertions = new Map<number, ChatMessage[]>()
-  let pending: ChatMessage[] = []
-  let lastAnchor = -1
+  return {
+    existingIdIndices,
+    existingNativeRowIndices,
+    existingPartRowIndices,
+    existingRowIndices,
+    existingNativeRows: new Set(existingNativeRowIndices.keys())
+  }
+}
 
-  const heldRowAnchor = (row: number) => existingRowIndices.get(row) ?? existingPartRowIndices.get(row)
+interface OlderPagePlacement {
+  anchors: TranscriptMergeAnchors
+  insertions: Map<number, ChatMessage[]>
+  lastAnchor: number
+  pending: ChatMessage[]
+}
 
-  // A fetched fold is only a duplicate when EVERY row it carries is already
-  // held; one unheld row (narration beside a tool call) means dropping it
-  // would lose that content, so it is appended as before.
-  const partRowAnchor = (message: ChatMessage): number | undefined => {
-    const anchors = transcriptRowIds(message).map(heldRowAnchor)
+function heldRowAnchor(row: number, anchors: TranscriptMergeAnchors): number | undefined {
+  return anchors.existingRowIndices.get(row) ?? anchors.existingPartRowIndices.get(row)
+}
 
-    if (!anchors.length || anchors.includes(undefined)) {
-      return undefined
-    }
+function partRowAnchor(message: ChatMessage, anchors: TranscriptMergeAnchors): number | undefined {
+  const rowAnchors = transcriptRowIds(message).map(row => heldRowAnchor(row, anchors))
 
-    // With a rowId the fold is addressed by its FIRST source row, the same key
-    // hydration uses. Without one its part rows are the only identity, and the
-    // last of them is the turn's final reply — the row the settled live bubble
-    // holds (#123801) — so preceding pending rows land before that bubble.
-    return message.rowId !== undefined ? anchors[0] : anchors[anchors.length - 1]
+  if (!rowAnchors.length || rowAnchors.includes(undefined)) {
+    return undefined
   }
 
-  for (const message of olderPage) {
-    const anchor =
-      (message.rowId !== undefined ? existingRowIndices.get(message.rowId) : undefined) ??
-      existingIdIndices.get(message.id) ??
-      partRowAnchor(message)
+  // The fold is addressed by its first row; otherwise its final reply is the
+  // shared row that determines where pending rows go.
+  return message.rowId !== undefined ? rowAnchors[0] : rowAnchors[rowAnchors.length - 1]
+}
 
+function placeOlderPageMessage(state: OlderPagePlacement, message: ChatMessage): void {
+  const { anchors, insertions } = state
+  const nativeRowIds = nativeTranscriptRowIds(message)
+  const nativeAnchor = nativeRowIds
+    .map(rowId => anchors.existingNativeRowIndices.get(rowId))
+    .find((index): index is number => index !== undefined)
+  const retainedNativeMessage =
+    nativeRowIds.length > 0 ? retainUnrefreshedNativeRows(message, anchors.existingNativeRows) : message
+  const anchor =
+    (message.rowId !== undefined ? anchors.existingRowIndices.get(message.rowId) : undefined) ??
+    anchors.existingIdIndices.get(message.id) ??
+    nativeAnchor ??
+    partRowAnchor(message, anchors)
+
+  // A fully represented native fold is only an anchor; retain partial folds.
+  if (nativeRowIds.length > 0 && retainedNativeMessage === undefined) {
     if (anchor === undefined) {
-      pending.push(message)
-
-      continue
+      return
     }
 
-    if (pending.length) {
-      insertions.set(anchor, [...(insertions.get(anchor) ?? []), ...pending])
-      pending = []
+    if (state.pending.length) {
+      insertions.set(anchor, [...(insertions.get(anchor) ?? []), ...state.pending])
+      state.pending = []
     }
 
-    lastAnchor = anchor
+    state.lastAnchor = anchor
+
+    return
   }
 
-  if (pending.length) {
-    const position = lastAnchor < 0 ? 0 : lastAnchor + 1
-    insertions.set(position, [...(insertions.get(position) ?? []), ...pending])
+  const row = retainedNativeMessage ?? message
+
+  if (anchor === undefined) {
+    state.pending.push(row)
+
+    return
   }
 
-  if (insertions.size === 0) {
-    return existing
+  if (state.pending.length) {
+    insertions.set(anchor, [...(insertions.get(anchor) ?? []), ...state.pending])
+    state.pending = []
   }
 
+  if (nativeRowIds.length > 0 && retainedNativeMessage) {
+    const firstShared = nativeRowIds.findIndex(rowId => anchors.existingNativeRows.has(rowId))
+    const firstNew = nativeRowIds.findIndex(rowId => !anchors.existingNativeRows.has(rowId))
+    const position = firstNew >= 0 && firstNew < firstShared ? anchor : anchor + 1
+
+    insertions.set(position, [...(insertions.get(position) ?? []), retainedNativeMessage])
+  }
+
+  state.lastAnchor = anchor
+}
+
+function placeOlderPageRows(olderPage: ChatMessage[], anchors: TranscriptMergeAnchors): Map<number, ChatMessage[]> {
+  const state: OlderPagePlacement = { anchors, insertions: new Map(), lastAnchor: -1, pending: [] }
+
+  olderPage.forEach(message => placeOlderPageMessage(state, message))
+
+  if (state.pending.length) {
+    const position = state.lastAnchor < 0 ? 0 : state.lastAnchor + 1
+
+    state.insertions.set(position, [...(state.insertions.get(position) ?? []), ...state.pending])
+  }
+
+  return state.insertions
+}
+
+function materializeOlderPageMerge(
+  existing: ChatMessage[],
+  insertions: Map<number, ChatMessage[]>,
+  retired: Set<number>
+): ChatMessage[] {
   const merged: ChatMessage[] = []
 
   for (let index = 0; index <= existing.length; index++) {
@@ -193,12 +264,167 @@ export function mergeOlderTranscriptPage(existing: ChatMessage[], olderPage: Cha
       merged.push(...additions)
     }
 
-    if (index < existing.length) {
+    if (index < existing.length && !retired.has(index)) {
       merged.push(existing[index])
     }
   }
 
   return merged
+}
+
+export function mergeOlderTranscriptPage(existing: ChatMessage[], olderPage: ChatMessage[]): ChatMessage[] {
+  // Backfill only makes sense under an already-hydrated tail. An empty store
+  // here means the session was swapped or wiped mid-fetch; prepending would
+  // paint the older page as the whole conversation.
+  if (existing.length === 0 || olderPage.length === 0) {
+    return existing
+  }
+
+  const retired = retiredOptimisticUserIndices(existing, olderPage)
+  const insertions = placeOlderPageRows(olderPage, indexTranscriptRows(existing))
+
+  if (insertions.size === 0 && retired.size === 0) {
+    return existing
+  }
+
+  return materializeOlderPageMerge(existing, insertions, retired)
+}
+
+type ToolCallPart = Extract<ChatMessage['parts'][number], { type: 'tool-call' }>
+
+/** The held turn's tool calls still waiting for a result, by call id. */
+function openToolCalls(existing: ChatMessage[]): Map<string, [number, number]> {
+  const open = new Map<string, [number, number]>()
+
+  for (let index = existing.length - 1; index >= 0 && existing[index].role !== 'user'; index--) {
+    existing[index].parts.forEach((part, partIndex) => {
+      if (
+        part.type === 'tool-call' &&
+        part.toolCallId &&
+        !Object.hasOwn(part, 'result') &&
+        !open.has(part.toolCallId)
+      ) {
+        open.set(part.toolCallId, [index, partIndex])
+      }
+    })
+  }
+
+  return open
+}
+
+/**
+ * A page limit can fall between a tool call and its result. Each page is
+ * hydrated on its own, so the newer page opens with that result as an unpaired
+ * stored part, and the render-time tool fold drops it as a repeat of the call's
+ * id. Hand each such result to the call in the held turn that still waits for
+ * it, the way hydrating both rows on one page would.
+ */
+function joinBoundaryToolResults(existing: ChatMessage[], newerPage: ChatMessage[]) {
+  const open = openToolCalls(existing)
+  const firstPrompt = newerPage.findIndex(message => message.role === 'user')
+  const joined = [...existing]
+  const page = [...newerPage]
+  let changed = false
+
+  for (let index = 0; open.size && index < (firstPrompt < 0 ? page.length : firstPrompt); index++) {
+    const parts = page[index].parts.filter(part => {
+      const id = part.type === 'tool-call' && part.unpairedStoredToolResult ? part.toolCallId : undefined
+      const target = id === undefined ? undefined : open.get(id)
+
+      if (!target || id === undefined || part.type !== 'tool-call') {
+        return true
+      }
+
+      const [messageIndex, partIndex] = target
+      const message = joined[messageIndex]
+
+      const answered: ToolCallPart = {
+        ...(message.parts[partIndex] as ToolCallPart),
+        completedAt: part.completedAt,
+        isError: part.isError,
+        result: part.result,
+        storedResultToolName: part.toolName,
+        toolResultMetadata: part.toolResultMetadata,
+        ...(part.resultTruncated
+          ? {
+              resultRowId: part.resultRowId,
+              resultTruncated: true,
+              ...(part.resultBytes !== undefined ? { resultBytes: part.resultBytes } : {}),
+              ...(part.resultChars !== undefined ? { resultChars: part.resultChars } : {})
+            }
+          : {})
+      }
+
+      joined[messageIndex] = {
+        ...message,
+        parts: message.parts.map((each, at) => (at === partIndex ? answered : each))
+      }
+      open.delete(id)
+
+      return false
+    })
+
+    if (parts.length !== page[index].parts.length) {
+      page[index] = { ...page[index], parts }
+      changed = true
+    }
+  }
+
+  return changed
+    ? { existing: joined, newerPage: page.filter(message => message.parts.length > 0) }
+    : { existing, newerPage }
+}
+
+/**
+ * Append a newer historical page to an open display window, skipping any
+ * message already covered by durable row id, renderer id, or folded part rows.
+ * Preserves reference identity when nothing new is appended.
+ */
+export function mergeNewerTranscriptPage(held: ChatMessage[], fetched: ChatMessage[]): ChatMessage[] {
+  if (held.length === 0 || fetched.length === 0) {
+    return held
+  }
+
+  const { existing, newerPage } = joinBoundaryToolResults(held, fetched)
+  const existingRowIds = new Set<number>()
+  const existingIds = new Set<string>()
+  const existingPartRowIds = new Set<number>()
+
+  for (const message of existing) {
+    if (message.rowId !== undefined) {
+      existingRowIds.add(message.rowId)
+    }
+
+    for (const part of message.parts) {
+      if (part.sourceRowId !== undefined) {
+        existingPartRowIds.add(part.sourceRowId)
+      }
+    }
+
+    existingIds.add(message.id)
+  }
+
+  const additions: ChatMessage[] = []
+
+  for (const message of newerPage) {
+    if (message.rowId !== undefined && existingRowIds.has(message.rowId)) {
+      continue
+    }
+
+    if (existingIds.has(message.id)) {
+      continue
+    }
+
+    const sourceRows = transcriptRowIds(message)
+
+    if (sourceRows.length > 0 && sourceRows.every(row => existingRowIds.has(row) || existingPartRowIds.has(row))) {
+      continue
+    }
+
+    additions.push(message)
+  }
+
+  return additions.length ? [...existing, ...additions] : existing
 }
 
 /**
@@ -220,6 +446,41 @@ function pageCoversWindow(previous: ChatMessage[], refreshedIds: Set<string>, re
   return previous.every(
     message => (message.rowId !== undefined && refreshedRowIds.has(message.rowId)) || refreshedIds.has(message.id)
   )
+}
+
+/** Native Codex ids are opaque; preserve them as identity without ordering their values. */
+function nativeTranscriptRowIds(message: ChatMessage): string[] {
+  if (message.nativeRowIds?.length) {
+    return message.nativeRowIds.map(nativeRowKey)
+  }
+
+  return message.id.startsWith('codex:') && message.id.length > 'codex:'.length ? [nativeRowKey(message.id)] : []
+}
+
+/** Keep only native source rows a refreshed page does not already represent. */
+function retainUnrefreshedNativeRows(message: ChatMessage, refreshedRows: Set<string>): ChatMessage | undefined {
+  const nativeRowIds = nativeTranscriptRowIds(message)
+
+  if (!nativeRowIds.length) {
+    return message
+  }
+
+  const remainingRows = nativeRowIds.filter(rowId => !refreshedRows.has(rowId))
+
+  if (!remainingRows.length) {
+    return undefined
+  }
+
+  if (remainingRows.length === nativeRowIds.length) {
+    return message
+  }
+
+  const hasPartSources = message.parts.some(part => part.sourceNativeRowId !== undefined)
+  const parts = hasPartSources
+    ? message.parts.filter(part => part.sourceNativeRowId === undefined || !refreshedRows.has(part.sourceNativeRowId))
+    : message.parts
+
+  return { ...message, id: nativeRowMessageId(remainingRows[0]), nativeRowIds: remainingRows, parts }
 }
 
 function durableRowIds(messages: ChatMessage[]): Set<number> {
@@ -407,12 +668,9 @@ function mergeOverlappingTail(previous: ChatMessage[], refreshedTail: ChatMessag
     return pending
   }
 
-  const previousTrailing = withoutLiveTurnsThePageStores(
-    place(
-      receiptDrop.window.filter(message => !anchorNotice(message)),
-      false
-    ),
-    refreshedTail
+  const rawPreviousTrailing = place(
+    receiptDrop.window.filter(message => !anchorNotice(message)),
+    false
   )
 
   const freshRows = dropPageRowsOfStoppedTurns(previous, dropPageFoldsCutByTheBoundary(previous, refreshedTail))
@@ -421,6 +679,8 @@ function mergeOverlappingTail(previous: ChatMessage[], refreshedTail: ChatMessag
   const stored = [...byRowId.entries()]
     .sort((left, right) => left[0] - right[0])
     .flatMap(([rowId, { leading, message }]) => [...leading, ...(anchored.get(rowId) ?? []), message])
+
+  const previousTrailing = withoutLiveTurnsThePageStores(rawPreviousTrailing, [...stored, ...refreshedTrailing])
 
   // A notice whose anchor row the page dropped after all still stays on screen.
   const unplaced = [...anchored.entries()].filter(([rowId]) => !byRowId.has(rowId)).flatMap(([, notices]) => notices)
@@ -435,12 +695,24 @@ export function graftRefreshedTailOntoBackfill(refreshedTail: ChatMessage[], pre
 
   // Native ids are opaque and stable; unlike SQLite row ids they cannot be
   // ordered numerically. A shared row identifies the chronological splice.
-  if (refreshedTail.some(message => message.id.startsWith('codex:'))) {
-    const freshIds = new Set(refreshedTail.map(message => message.id))
-    const anchor = previous.findIndex(message => freshIds.has(message.id))
-    return anchor < 0
-      ? refreshedTail
-      : [...previous.slice(0, anchor).filter(message => !freshIds.has(message.id)), ...refreshedTail]
+  const refreshedNativeRows = new Set(refreshedTail.flatMap(nativeTranscriptRowIds))
+  const previousHasNativeRows = previous.some(message => nativeTranscriptRowIds(message).length > 0)
+
+  if (refreshedNativeRows.size > 0 && previousHasNativeRows) {
+    const anchor = previous.findIndex(message =>
+      nativeTranscriptRowIds(message).some(rowId => refreshedNativeRows.has(rowId))
+    )
+
+    if (anchor < 0) {
+      return refreshedTail
+    }
+
+    const prefix = previous.slice(0, anchor + 1).flatMap(message => {
+      const retained = retainUnrefreshedNativeRows(message, refreshedNativeRows)
+      return retained ? [retained] : []
+    })
+
+    return [...prefix, ...refreshedTail]
   }
 
   // The first rendered message can be a page-local tool fold whose id is not
@@ -497,6 +769,7 @@ export function graftRefreshedTailOntoBackfill(refreshedTail: ChatMessage[], pre
 }
 
 const REFRESH_OVERLAP_PAGE_LIMIT = 4
+const MAX_EMPTY_REFRESH_PAGES = 8
 
 /**
  * Reader for the pages older than a refreshed newest page. Paging follows the
@@ -511,24 +784,46 @@ export function olderPageReader(
 ): () => Promise<ChatMessage[]> {
   let state = page ? tailStateFromPage(page) : undefined
   const nativeOwner: NativeHistoryOwner = {
-    connectionId: typeof scope === 'object' && scope ? scope.connectionId ?? null : null,
+    connectionId: typeof scope === 'object' && scope ? (scope.connectionId ?? null) : null,
     profile: (typeof scope === 'string' ? scope : scope?.profile) || page?.profile || 'default'
   }
 
   return async () => {
-    if (!state?.possiblyTruncated) {
-      return []
+    let emptyPages = 0
+
+    while (state?.possiblyTruncated && emptyPages < MAX_EMPTY_REFRESH_PAGES) {
+      const previousCursor = state.native?.cursor
+      const previousOffset = state.nextOffset
+      const usedCursor = Boolean(state.nextCursor)
+      const older = state.native?.cursor
+        ? await readNativeTranscriptPage(storedSessionId, nativeOwner, state.native.cursor)
+        : state.nextCursor
+          ? await getOlderSessionMessages(storedSessionId, scope, state.nextOffset, undefined, state.nextCursor)
+          : await getOlderSessionMessages(storedSessionId, scope, state.nextOffset)
+
+      if (
+        older.native_history &&
+        (older.native_history.reset || older.native_history.identity !== page?.native_history?.identity)
+      ) {
+        setNativeHistoryError(storedSessionId, nativeOwner, 'changed')
+        throw new Error('Native history changed')
+      }
+
+      state = tailStateFromPage(older, undefined, usedCursor ? previousOffset : undefined)
+      const messages = toChatMessages(older.messages)
+
+      if (messages.length) {
+        return messages
+      }
+
+      if (state.native?.cursor === previousCursor && state.nextOffset === previousOffset) {
+        return []
+      }
+
+      emptyPages += 1
     }
 
-    const older = state.native?.cursor
-      ? await readNativeTranscriptPage(storedSessionId, nativeOwner, state.native.cursor)
-      : await getOlderSessionMessages(storedSessionId, scope, state.nextOffset)
-    if (older.native_history && (older.native_history.reset || older.native_history.identity !== page?.native_history?.identity)) {
-      throw new Error('Native history changed')
-    }
-    state = tailStateFromPage(older)
-
-    return toChatMessages(older.messages)
+    return []
   }
 }
 
@@ -547,6 +842,52 @@ export async function extendRefreshPageToOverlap(
 ): Promise<ChatMessage[]> {
   if (!refreshedTail.length || !previous.length) {
     return refreshedTail
+  }
+
+  const previousNativeRows = new Set(previous.flatMap(nativeTranscriptRowIds))
+  const refreshedNativeRows = new Set(refreshedTail.flatMap(nativeTranscriptRowIds))
+
+  if (previousNativeRows.size > 0 || refreshedNativeRows.size > 0) {
+    // Native history is a separate identity space from Hermes' integer row ids.
+    // Do not compare the two or graft an ordinary transcript onto a native one.
+    if (!previousNativeRows.size || !refreshedNativeRows.size) {
+      return refreshedTail
+    }
+
+    const sharesPreviousNativeRow = (messages: ChatMessage[]) =>
+      messages.some(message => nativeTranscriptRowIds(message).some(rowId => previousNativeRows.has(rowId)))
+
+    if (sharesPreviousNativeRow(refreshedTail)) {
+      return refreshedTail
+    }
+
+    let extended = refreshedTail
+
+    for (let page = 0; page < REFRESH_OVERLAP_PAGE_LIMIT; page += 1) {
+      let older: ChatMessage[]
+
+      try {
+        older = await readOlderPage()
+      } catch {
+        // A reset cursor means this page belongs to a replaced native snapshot.
+        return refreshedTail
+      }
+
+      if (!older.length) {
+        return [...previous, ...extended]
+      }
+
+      extended = [...older, ...extended]
+
+      if (sharesPreviousNativeRow(older)) {
+        return extended
+      }
+    }
+
+    // The current tail can be hundreds of rows past the window the user had
+    // already paged through. Keep both ordered regions visible while a later
+    // page can provide an exact native-row splice.
+    return [...previous, ...extended]
   }
 
   const previousRowIds = durableRowIds(previous)
@@ -627,13 +968,18 @@ export function _resetTranscriptBackfillForTests(): void {
   inflightByStoredSessionId.clear()
 }
 
-/** Read one older page for the tail's mode: the native thread when bound, else the REST pager.
+/** Read one older page for the tail's mode: the native thread when bound, else
+ *  the REST pager (cursor-backed when the backend advertised one).
  *
  *  A native tail must carry its owner (connection + profile) to page at all — the gateway serves a
  *  linked transcript per profile, so a tail without one is a bug, not a fallback to REST. */
 async function fetchOlderPage(storedSessionId: string, tail: TranscriptTailState) {
   const owner = tail.profile
-  if (!tail.native) return getOlderSessionMessages(storedSessionId, tail.profile, tail.nextOffset)
+  if (!tail.native) {
+    return tail.nextCursor
+      ? getOlderSessionMessages(storedSessionId, tail.profile, tail.nextOffset, undefined, tail.nextCursor)
+      : getOlderSessionMessages(storedSessionId, tail.profile, tail.nextOffset)
+  }
   if (!tail.native.cursor || !owner || typeof owner !== 'object' || !owner.profile) {
     throw new Error('Missing native history owner or cursor')
   }
@@ -662,15 +1008,15 @@ function pageLeftItsSnapshot(page: SessionMessagesResponse, tail: TranscriptTail
  * Whether the walk is done: it either added rows, has nothing to page against,
  * read a page the backend repeated, reached the top, or spent its page budget.
  */
-function walkSettled(
-  state: { added: boolean; held: number; repeated: boolean; tail: TranscriptTailState; heldPages: number }
-): boolean {
+function walkSettled(state: {
+  added: boolean
+  held: number
+  repeated: boolean
+  tail: TranscriptTailState
+  heldPages: number
+}): boolean {
   return (
-    state.added ||
-    !state.held ||
-    state.repeated ||
-    !state.tail.possiblyTruncated ||
-    state.heldPages >= MAX_HELD_PAGES
+    state.added || !state.held || state.repeated || !state.tail.possiblyTruncated || state.heldPages >= MAX_HELD_PAGES
   )
 }
 
@@ -694,6 +1040,7 @@ async function walkToOlderRows(
   let previousPage = ''
 
   while (tail?.possiblyTruncated) {
+    const usedCursor = Boolean(tail.nextCursor)
     let page
 
     try {
@@ -738,11 +1085,11 @@ async function walkToOlderRows(
     // the paging query and returned the FULL transcript one-shot. The merge
     // prepends whatever prefix the store is missing, and the recorded state
     // marks the session fully loaded so the REST action retires.
-    recordTranscriptBackfillPage(storedSessionId, page, profile)
+    recordTranscriptBackfillPage(storedSessionId, page, profile, { usedCursor })
     const olderRows = tail.native ? page.messages : unhideOpeningUserRows(page.messages)
     const added = request.applyOlderPage(toChatMessages(olderRows)) !== false
     // The same rows as the page before is a backend repeating itself.
-    const pageRows = page.messages.map(row => row.codex_native_row_id ?? row.row_id ?? row.id).join(',')
+    const pageRows = JSON.stringify(page.messages.map(row => row.codex_native_row_id ?? row.row_id ?? row.id))
     const repeated = pageRows === previousPage
     previousPage = pageRows
     tail = transcriptTailState(storedSessionId, profile) ?? tail
@@ -775,12 +1122,17 @@ export function backfillOlderTranscriptPage(request: BackfillRequest): Promise<b
     const existing = transcriptTailState(storedSessionId, profile)
     if (existing?.native?.error === 'changed') {
       const owner = existing.profile
-      if (!request.applyResetPage || !owner || typeof owner !== 'object' || !owner.profile) return false
+      if (!request.applyResetPage || !owner || typeof owner !== 'object' || !owner.profile) {
+        return false
+      }
       try {
         const page = await readNativeTranscriptPage(storedSessionId, {
-          connectionId: owner.connectionId ?? null, profile: owner.profile
+          connectionId: owner.connectionId ?? null,
+          profile: owner.profile
         })
-        if (!request.isCurrent() || transcriptTailState(storedSessionId, profile) !== existing) return false
+        if (!request.isCurrent() || transcriptTailState(storedSessionId, profile) !== existing) {
+          return false
+        }
         request.applyResetPage(toChatMessages(page.messages))
         resetNativeTranscriptTail(storedSessionId, page, profile)
         return true

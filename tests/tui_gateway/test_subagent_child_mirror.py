@@ -80,10 +80,13 @@ def test_no_live_child_session_no_mirror(server, emits):
 
 def test_live_child_session_gets_native_stream(server, emits):
     # A window resumed the child session: live sid differs from the stored key.
-    server._sessions["live-1"] = {"session_key": "child-1", "agent": None}
+    server._sessions["parent-sid"] = {"session_key": "parent", "show_reasoning": True}
+    server._sessions["live-1"] = {"session_key": "child-1", "agent": None, "show_reasoning": True}
 
     _relay(server, "subagent.tool", tool_name="terminal", preview="ls", child_session_id="child-1")
     _relay(server, "subagent.thinking", preview="hmm", child_session_id="child-1")
+    _relay(server, "subagent.reasoning", preview="real chain ", child_session_id="child-1")
+    _relay(server, "subagent.reasoning", preview="of thought", child_session_id="child-1")
     _relay(server, "subagent.tool", tool_name="read_file", child_session_id="child-1")
     _relay(
         server,
@@ -95,10 +98,13 @@ def test_live_child_session_gets_native_stream(server, emits):
 
     child = [(e, p) for e, s, p in emits if s == "live-1"]
 
-    # Synthetic turn: start → tool → reasoning → tool rotation → close + summary.
+    # Synthetic turn: start → tool → activity status (NOT reasoning) → reasoning deltas →
+    # tool rotation → close + summary.
     assert [e for e, _ in child] == [
         "message.start",
         "tool.start",
+        "thinking.delta",
+        "reasoning.delta",
         "reasoning.delta",
         "tool.complete",
         "tool.start",
@@ -108,20 +114,59 @@ def test_live_child_session_gets_native_stream(server, emits):
     first_tool = child[1][1]
     assert first_tool["name"] == "terminal"
     assert first_tool["tool_id"].startswith("submirror:child-1:")
+    # subagent.thinking is the activity preview: the status line, never the reasoning pane.
     assert child[2][1] == {"text": "hmm"}
+    # subagent.reasoning mirrors verbatim, in order, one frame per delta.
+    assert [p for _, p in child[3:5]] == [{"text": "real chain "}, {"text": "of thought"}]
     # The rotated-out tool closes with the same id it opened with.
-    assert child[3][1]["tool_id"] == first_tool["tool_id"]
-    assert child[6][1] == {"text": "done deal", "status": "complete"}
+    assert child[5][1]["tool_id"] == first_tool["tool_id"]
+    assert child[8][1] == {"text": "done deal", "status": "complete"}
 
-    # Parent relay is untouched alongside the mirror.
+    # The parent keeps its own lifecycle and reasoning events alongside the child mirror.
     assert [e for e, s, _ in emits if s == "parent-sid"] == [
         "subagent.tool",
         "subagent.thinking",
+        "subagent.reasoning",
+        "subagent.reasoning",
         "subagent.tool",
         "subagent.complete",
     ]
-    # Completion clears mirror state.
-    assert server._child_mirrors == {}
+
+
+def test_tool_lifecycle_keeps_call_identity_and_redacted_args(server, emits):
+    server._sessions["parent-sid"] = {"session_key": "parent", "show_reasoning": False}
+    server._sessions["live-1"] = {"session_key": "child-1", "agent": None, "show_reasoning": True}
+    args = {"command": "printf safe", "token": "[redacted]"}
+    server._on_tool_progress(
+        "parent-sid", "subagent.tool", "terminal", "printf safe", args,
+        child_session_id="child-1", subagent_id="child-id", tool_call_id="call-7",
+    )
+    server._on_tool_progress(
+        "parent-sid", "subagent.tool.completed", "terminal", None, None,
+        child_session_id="child-1", subagent_id="child-id", tool_call_id="call-7",
+        duration_seconds=1.25, is_error=False,
+    )
+
+    parent = [(e, p) for e, sid, p in emits if sid == "parent-sid"]
+    assert parent == [
+        ("subagent.tool", {
+            "goal": "", "task_count": 1, "task_index": 0, "subagent_id": "child-id",
+            "child_session_id": "child-1", "tool_name": "terminal", "tool_call_id": "call-7",
+            "tool_args": args, "text": "printf safe", "tool_preview": "printf safe",
+        }),
+        ("subagent.tool.completed", {
+            "goal": "", "task_count": 1, "task_index": 0, "subagent_id": "child-id",
+            "child_session_id": "child-1", "tool_name": "terminal", "tool_call_id": "call-7",
+            "duration_seconds": 1.25, "is_error": False,
+        }),
+    ]
+    child = [(e, p) for e, sid, p in emits if sid == "live-1"]
+    assert child[1] == ("tool.start", {"name": "terminal", "tool_id": "call-7", "args": args,
+                                         "preview": "printf safe"})
+    assert child[2] == ("tool.complete", {"name": "terminal", "tool_id": "call-7", "args": args,
+                                           "preview": "printf safe", "duration_s": 1.25})
+    # A completed tool clears its call entry but keeps the child turn open.
+    assert server._child_mirrors[(None, "child-1")]["open_tools"] == {}
 
 
 def test_completed_child_http_summary_is_not_a_desktop_failure(server, emits):
@@ -274,5 +319,82 @@ def test_text_mirrors_as_message_delta(server, emits):
         ("message.delta", {"text": "Here is "}),
         ("message.delta", {"text": "the answer."}),
     ]
+    parent = [(e, p) for e, sid, p in emits if sid == "parent-sid"]
+    assert [event for event, _ in parent] == ["subagent.text", "subagent.text"]
+    assert [payload["text"] for _, payload in parent] == ["Here is ", "the answer."]
+
+
+def test_reasoning_mirror_keeps_spaces_and_order_and_gates_per_child_session(server, emits):
+    """subagent.reasoning is the child's REAL provider reasoning: one verbatim reasoning.delta
+    per event (spaces and newlines kept, arrival order kept). The parent panel follows its own
+    display gate while each watch window follows that child's independent display gate."""
+    server._sessions["parent-sid"] = {"session_key": "parent", "show_reasoning": True}
+    server._sessions["live-1"] = {"session_key": "child-1", "agent": None, "show_reasoning": False}
+    server._sessions["live-2"] = {"session_key": "child-2", "agent": None, "show_reasoning": True}
+
+    _relay(server, "subagent.reasoning", preview="Check 12.18/2 ", child_session_id="child-1")
+    _relay(server, "subagent.reasoning", preview="Check 12.18/2 ", child_session_id="child-2")
+    _relay(server, "subagent.reasoning", preview="= 6.09 ✓\n", child_session_id="child-2")
+
+    hidden = [(e, p) for e, s, p in emits if s == "live-1"]
+    assert hidden == [("message.start", None)], "a reasoning-hidden window gets no reasoning frames"
+    visible = [(e, p) for e, s, p in emits if s == "live-2"]
+    assert visible == [
+        ("message.start", None),
+        ("reasoning.delta", {"text": "Check 12.18/2 "}),
+        ("reasoning.delta", {"text": "= 6.09 ✓\n"}),
+    ], "verbatim deltas, whitespace kept, in order"
+    parent = [(e, p) for e, s, p in emits if s == "parent-sid"]
+    assert [e for e, _ in parent] == ["subagent.reasoning"] * 3
+    assert [p["text"] for _, p in parent] == ["Check 12.18/2 ", "Check 12.18/2 ", "= 6.09 ✓\n"]
+    assert [p["child_session_id"] for _, p in parent] == ["child-1", "child-2", "child-2"]
+
+
+def test_reasoning_mirror_routes_only_to_the_child_in_the_parent_profile(server, emits):
+    """A parent that hides reasoning can still have a visible child watch; a matching child key
+    in another profile never receives the mirror."""
+    server._sessions["parent-sid"] = {
+        "session_key": "parent", "profile_home": "/profiles/a", "show_reasoning": False,
+    }
+    server._sessions["live-a"] = {
+        "session_key": "same-child-key", "profile_home": "/profiles/a", "agent": None,
+        "show_reasoning": True,
+    }
+    server._sessions["live-b"] = {
+        "session_key": "same-child-key", "profile_home": "/profiles/b", "agent": None,
+        "show_reasoning": True,
+    }
+
+    _relay(server, "subagent.reasoning", preview="profile a thought ", child_session_id="same-child-key")
+
+    assert [(event, payload) for event, sid, payload in emits if sid == "parent-sid"] == []
+    assert [(event, payload) for event, sid, payload in emits if sid == "live-a"] == [
+        ("message.start", None), ("reasoning.delta", {"text": "profile a thought "}),
+    ]
+    assert not any(sid == "live-b" for _, sid, _ in emits)
+
+
+def test_reasoning_mirror_never_labels_the_activity_preview_as_reasoning(server, emits):
+    """The old mirror mapped subagent.thinking (the child's reply-first-line activity
+    preview) to reasoning.delta — dressing the visible answer up as internal reasoning and
+    duplicating the reply that subagent.text already streams. It must land on the status
+    line instead, whatever the reasoning setting."""
+    for show in (True, False):
+        emits.clear()
+        server._sessions.clear()
+        server._child_mirrors.clear()
+        server._active_child_runs.clear()
+        server._sessions["parent-sid"] = {"session_key": "parent"}
+        server._sessions["live-1"] = {"session_key": "child-1", "agent": None,
+                                       "show_reasoning": show}
+        _relay(server, "subagent.thinking", preview="Step 1 — Arithmetic: PASS.",
+               child_session_id="child-1")
+        _relay(server, "subagent.text", preview="Step 1 — Arithmetic: PASS.", child_session_id="child-1")
+
+        child = [(e, p) for e, s, p in emits if s == "live-1"]
+        assert [e for e, _ in child] == ["message.start", "thinking.delta", "message.delta"]
+        assert not any(e == "reasoning.delta" for e, _ in child), (
+            "the activity preview must never render as reasoning"
+        )
 
 

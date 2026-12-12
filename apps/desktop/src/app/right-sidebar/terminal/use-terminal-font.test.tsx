@@ -20,6 +20,9 @@ describe('useTerminalFontController', () => {
     setTerminalFontFamilyFromConfig('')
     setTerminalFontSizeFromConfig(DEFAULT_TERMINAL_FONT_SIZE)
     mocks.redrawAllTerminals.mockClear()
+    window.document.documentElement.style.removeProperty('--browser-ui-scale')
+    delete (window as unknown as { hermesDesktop?: unknown }).hermesDesktop
+    vi.restoreAllMocks()
   })
 
   it('repaints and refits an already-mounted xterm when profile font settings change', async () => {
@@ -120,5 +123,55 @@ describe('useTerminalFontController', () => {
     })
     expect(mocks.redrawAllTerminals).toHaveBeenCalled()
     panes.forEach(pane => pane.unmount())
+  })
+
+  it('scales fontSize and refits when Webapp UI scale changes, while staying a no-op when scale is 1', async () => {
+    let onZoomChanged: (() => void) | null = null
+    ;(window as unknown as { hermesDesktop: unknown }).hermesDesktop = {
+      zoom: {
+        onChanged: vi.fn((callback: () => void) => {
+          onZoomChanged = callback
+
+          return () => {
+            onZoomChanged = null
+          }
+        })
+      }
+    }
+
+    const term = {
+      options: { fontFamily: 'monospace', fontSize: DEFAULT_TERMINAL_FONT_SIZE },
+      refresh: vi.fn(),
+      rows: 18
+    }
+
+    const fit = vi.fn()
+
+    const refs = {
+      fitRef: { current: fit },
+      termRef: { current: term },
+      webglRef: { current: { clearTextureAtlas: vi.fn() } }
+    }
+
+    const { result } = renderHook(() =>
+      useTerminalFontController(refs as unknown as Parameters<typeof useTerminalFontController>[0])
+    )
+
+    result.current.mountedRef.current = true
+
+    // Native Desktop fires zoom.onChanged without setting --browser-ui-scale;
+    // fontSize must remain the configured size and avoid redundant refits.
+    act(() => onZoomChanged?.())
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+    expect(term.options.fontSize).toBe(DEFAULT_TERMINAL_FONT_SIZE)
+    expect(fit).not.toHaveBeenCalled()
+
+    // Webapp updates --browser-ui-scale to 1.25: fontSize scales to 1.25x the
+    // configured size and refits.
+    window.document.documentElement.style.setProperty('--browser-ui-scale', '1.25')
+    act(() => onZoomChanged?.())
+
+    await waitFor(() => expect(term.options.fontSize).toBe(18.75))
+    await waitFor(() => expect(fit).toHaveBeenCalledTimes(2))
   })
 })

@@ -56,7 +56,7 @@ def test_resume_route_returns_the_binding_api_mode():
 
 def test_resume_route_reads_a_json_text_pointer_row():
     # CONTRACT: the CLI reads model_config as its JSON text; the binding survives that decode.
-    model, route = resume_route(json.dumps(_codex_pointer_row()), model="gpt-6-luna")
+    _model, route = resume_route(json.dumps(_codex_pointer_row()), model="gpt-6-luna")
     assert route.api_mode == "codex_app_server"
 
 

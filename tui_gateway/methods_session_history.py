@@ -20,12 +20,25 @@ LINKED_CONFIG_UNREADABLE_REASON = "LINKED_CONFIG_UNREADABLE"
 
 def _linked_config_unreadable_error(rid) -> dict:
     """The typed refusal for a linked row whose ``model_config`` cannot be read or validated."""
-    return _err(
+    return _err(  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
         rid, LINKED_CONFIG_UNREADABLE_CODE,
         "This session's linked-thread configuration cannot be read — re-link the session from the "
         "foreign session list",
         {"reason": LINKED_CONFIG_UNREADABLE_REASON},
     )
+
+
+def _resume_read_failure(ctx, exc) -> dict:
+    """The response for a cold/eager resume whose history read failed: the typed 4095 for an unreadable
+    linked configuration, else the generic "its transcript could not be read" 5000.
+
+    The generic wrap used to swallow the refusal too, so a row the USER repairs by re-linking reached the
+    client as a transcript read failure — of a read that never happened.
+    """
+    from hermes_cli.foreign_linked_store import LinkedConfigUnreadable
+    if isinstance(exc, LinkedConfigUnreadable):
+        raise exc  # session.resume's typed catch answers LINKED_CONFIG_UNREADABLE for it
+    return _err(ctx.rid, 5000, resume_failed_message(exc))  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
 
 
 def _linked_foreign_target(store, key: str):
@@ -108,7 +121,7 @@ def read_resume_history(resume, profile_scope) -> tuple:
                     profile_home=resume.profile_home, session_db=db,
                     platform=owner_row.source if owner_row else "")
         except Exception:
-            logger.warning("Unable to load linked %s history for resume",
+            logger.warning("Unable to load linked %s history for resume",  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
                            _LINKED_AGENT_LABELS[agent], exc_info=True)
             stored = db.messages.read_resume_conversations(target)
             return [m.as_openai_message() for m in stored.model], [
@@ -124,7 +137,7 @@ def _session_linked_foreign_agent(session: dict) -> str | None:
     key = session.get("session_key")
     if not key:
         return None
-    with _session_db(session) as db:
+    with _session_db(session) as db:  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
         if db is None:
             raise RuntimeError("session database is unavailable")
         linked = _linked_foreign_target(db, key)
@@ -149,65 +162,71 @@ def _refuse_linked_model_switch(session: dict) -> None:
 
 def _linked_compression_result(rid, session: dict, agent, usage: dict) -> dict:
     from agent.conversation_compression import finalize_context_engine_compression_notification
-    owner_session_id = _submit_row_target_key(session)
-    with _session_db(session) as db:
+    owner_session_id = _submit_row_target_key(session)  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
+    with _session_db(session) as db:  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
         linked = _linked_foreign_target(db, owner_session_id)
-        linked_agent, native_id = linked if linked is not None else ("codex", None)
+        assert linked is not None
+        linked_agent, native_id = linked
         label = _LINKED_AGENT_LABELS[linked_agent]
         owner_row = db.sessions.get(owner_session_id)
         try:
-            with _session_profile_runtime_scope(session):
+            with _session_profile_runtime_scope(session):  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
                 display = _read_linked_display(
                     linked_agent, native_id, session_id=owner_session_id,
                     model=owner_row.model if owner_row is not None else None,
                     profile_home=session.get("profile_home"),
                     session_db=db, platform=owner_row.source if owner_row else "")
-            rendered = _history_to_messages(display, profile_home=session.get("profile_home"))
+            rendered = _history_to_messages(display, profile_home=session.get("profile_home"))  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
         except Exception:
-            logger.warning("%s compacted but its history could not be refreshed", label, exc_info=True)
+            logger.warning("%s compacted but its history could not be refreshed", label, exc_info=True)  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
             rendered = None
     finalize_context_engine_compression_notification(agent, committed=True)
     noun = "thread" if linked_agent == "codex" else "session"
-    return _ok(rid, {"status": "compressed", "message": f"{label} {noun} compressed.",
-                     "usage": usage, "info": _session_info(agent, session), "messages": rendered})
+    return _ok(rid, {"status": "compressed", "message": f"{label} {noun} compressed.",  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
+                     "usage": usage, "info": _session_info(agent, session), "messages": rendered})  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
 
 
 def _session_history_result(rid, session: dict) -> dict:
     history = list(session.get("history", []))
     # Address the live writer's tip after compression, so resumed clients also see
     # rows written since the rotation.
-    row_session = _submit_row_target_key(session)
+    row_session = _submit_row_target_key(session)  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
+    fork_after_row_id = None
     if row_session:
-        with _session_db(session) as db:
+        with _session_db(session) as db:  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
             if db is not None:
                 try:
                     linked = _linked_foreign_target(db, row_session)
                 except ValueError:
                     # An unreadable pointer is a typed refusal, never a -32603 internal error.
-                    logger.warning("Linked session row %s has an unreadable configuration", row_session)
+                    logger.warning("Linked session row %s has an unreadable configuration", row_session)  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
                     return _linked_config_unreadable_error(rid)
                 if linked is not None:
                     agent, native_id = linked
                     label = _LINKED_AGENT_LABELS[agent]
                     owner_row = db.sessions.get(row_session)
                     try:
-                        with _session_profile_runtime_scope(session):
+                        with _session_profile_runtime_scope(session):  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
                             history = _read_linked_display(
                                 agent, native_id, session_id=row_session,
                                 model=owner_row.model if owner_row is not None else None,
                                 profile_home=session.get("profile_home"), session_db=db,
                                 platform=owner_row.source if owner_row else "")
                     except Exception:
-                        logger.warning("Unable to load linked %s history", label, exc_info=True)
-                        return _err(rid, 5000, f"Unable to load linked {label} history")
-                    return _ok(rid, {"count": len(history), "messages": _history_to_messages(
+                        logger.warning("Unable to load linked %s history", label, exc_info=True)  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
+                        return _err(rid, 5000, f"Unable to load linked {label} history")  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
+                    return _ok(rid, {"count": len(history), "messages": _history_to_messages(  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
                         history, profile_home=session.get("profile_home"))})
-                with contextlib.suppress(Exception):
+                row = db.sessions.get(row_session) if row_session else None
+                fork_after_row_id = row.fork_after_row_id if row is not None else None
+                with contextlib.suppress(Exception):  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
                     from persistence.conversation.messages import ConversationRequest
                     options = ConversationRequest(include_lineage=True, include_row_ids=True)
                     history = [row.as_openai_message() for row in db.messages.read_conversation(row_session, options)]
-    return _ok(rid, {"count": len(history), "messages": _history_to_messages(
-        history, profile_home=session.get("profile_home"))})
+    payload = {"count": len(history), "messages": _history_to_messages(history, profile_home=session.get("profile_home"))}  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
+    if fork_after_row_id is not None:
+        payload["fork_after_row_id"] = fork_after_row_id
+    return _ok(rid, payload)  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
 
 
 def register(server):

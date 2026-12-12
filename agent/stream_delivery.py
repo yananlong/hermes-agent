@@ -174,6 +174,9 @@ class StreamDeliveryMixin:
         # Inline <think> text is forwarded to the reasoning pane only while no native reasoning delta
         # arrived for this model response (#89647).
         self._native_reasoning_streamed = False
+        # Intake must not send a second full block after either native or inline deltas
+        # reached the reasoning callback during this response.
+        self._reasoning_streamed = False
         # Next stream re-reads plugins.stream_reasoning_deltas (config edits land per request).
         self._stream_reasoning_hooks_enabled = None
 
@@ -477,7 +480,8 @@ class StreamDeliveryMixin:
             # content deltas.
             self._note_dropped_stream_writer("_fire_reasoning_delta")
             return
-        self._call_quietly(self.reasoning_callback, text)
+        if self._call_quietly(self.reasoning_callback, text):
+            self._reasoning_streamed = True
         # Resolve the opt-in once per stream, not per token: each lookup took _CONFIG_LOCK and
         # serialized every streaming thread in the process behind a config cache hit.
         enabled = getattr(self, "_stream_reasoning_hooks_enabled", None)

@@ -14,6 +14,7 @@ here may pull in a Hermes package that a project-local directory could shadow.
 """
 
 from __future__ import annotations
+from typing import Any
 
 import errno
 import importlib.abc
@@ -215,7 +216,8 @@ def install_happy_eyeballs_socket_connect() -> None:
         return _happy_eyeballs_create_connection(address, effective, source_address=source_address)
 
     _socket_racer._hermes_happy_eyeballs = True  # type: ignore[attr-defined]
-    socket.create_connection = _socket_racer
+    socket_mod: Any = socket
+    socket_mod.create_connection = _socket_racer
 
     urllib3_connection = sys.modules.get(_URLLIB3_CONNECTION_MODULE)
     if urllib3_connection is not None:
@@ -412,9 +414,9 @@ def install_never_free_environ() -> None:
             # order on x86-64 (TSO). aarch64 may reorder them, which is theoretical there and
             # matches glibc < 2.41's own plain-store publish; Python has no cheap portable fence.
             gen[0] += 1
-            if hit:
+            if hit and live is not None:
                 live[n] = entry  # replace in place, as glibc does
-            elif not grow:
+            elif not grow and own is not None:
                 own[n + 1] = None  # terminator first, so a walker never runs past the new entry
                 own[n] = entry
             else:
@@ -428,7 +430,50 @@ def install_never_free_environ() -> None:
 
     _putenv._hermes_never_free_environ = True  # type: ignore[attr-defined]
     _unsetenv._hermes_never_free_environ = True  # type: ignore[attr-defined]
-    os.putenv, os.unsetenv = _putenv, _unsetenv
+    os_mod: Any = os
+    os_mod.putenv, os_mod.unsetenv = _putenv, _unsetenv
+
+
+def _drop_zipapp_launcher_from_sys_path() -> None:
+    """Keep a Windows distlib ``.exe`` zipapp launcher off ``sys.path``.
+
+    distlib's ``t64.exe`` runs ``python.exe -I <path>\\hermes.exe``, so
+    CPython adds ``hermes.exe`` to ``sys.path`` as a zip archive. The first
+    ``importlib.metadata`` scan (e.g. ``load_post_move_modules`` during
+    ``hermes update``) then opens ``hermes.exe`` as a ``ZipFile`` inside
+    ``FastPath.__new__``'s unbounded LRU cache — holding a handle without
+    ``FILE_SHARE_DELETE`` until the process exits and blocking every in-place
+    launcher replacement (``WinError 32``), even ``.deleteme`` renames. The
+    zipapp contains only ``__main__.py`` (already executing); nothing imports
+    packages or distribution metadata from it.
+    """
+    loader = getattr(sys.modules.get("__main__"), "__loader__", None)
+    archive = getattr(loader, "archive", None)
+    if not isinstance(archive, str) or not archive.lower().endswith(".exe"):
+        return
+    target = os.path.normcase(os.path.abspath(archive))
+    removed: list[str] = []
+    kept: list[str] = []
+    for entry in sys.path:
+        if not entry:
+            kept.append(entry)
+            continue
+        same = os.path.normcase(os.path.abspath(entry)) == target
+        if not same:
+            try:
+                same = os.path.samefile(entry, archive)
+            except OSError:
+                same = False
+        if same:
+            removed.append(entry)
+        else:
+            kept.append(entry)
+    if not removed:
+        return
+    sys.path[:] = kept
+    for entry in removed:
+        sys.path_importer_cache.pop(entry, None)
+    sys.path_importer_cache.pop(archive, None)
 
 
 def harden_import_path(src_root: str | None = None) -> None:
@@ -443,6 +488,7 @@ def harden_import_path(src_root: str | None = None) -> None:
     shipped entry point), never an inherited ``HERMES_PYTHON_SRC_ROOT``: a checkout's dev
     shell exports that, and an install started from it would import the checkout's code.
     """
+    _drop_zipapp_launcher_from_sys_path()
     root = src_root or os.path.dirname(os.path.abspath(__file__))
 
     sys.path[:] = [p for p in sys.path if p not in ("", ".")]
@@ -533,8 +579,11 @@ def _settle_interrupted_update() -> None:
             if recovery.restore_interrupted_pull(_root):
                 recovery.relaunch_after_restore()
         finally:
-            for name in [n for n in sys.modules if n == "hermes_cli" or n.startswith("hermes_cli.")]:
-                del sys.modules[name]
+            # Same atomic-snapshot eviction as plugins_loader._evict_modules: a comprehension
+            # walks the live dict and can race a concurrent import (#132259).
+            for name in list(sys.modules):
+                if name == "hermes_cli" or name.startswith("hermes_cli."):
+                    sys.modules.pop(name, None)
         return
     if recovery.restore_interrupted_pull(_root):
         recovery.relaunch_after_restore()
@@ -578,7 +627,7 @@ class RelaunchExit(SystemExit):
     relaunched = True
 
 
-from pm.environments import activate_dependencies, install_state_permission_message
+from pm.environments import NoCommittedEnvironment, activate_dependencies, install_state_permission_message
 from hermes_cli._early_recovery import recover_if_needed
 
 from hermes_cli._parser import command_argv
@@ -621,7 +670,14 @@ if not _pm_repair:
             print(f"hermes: {message}", file=sys.stderr)
             raise SystemExit(1) from None
         if command_argv(sys.argv[1:])[:1] != ["pm"]:
-            print(f"hermes: {exc}; run `hermes pm repair`", file=sys.stderr)
-            raise SystemExit(1) from None
+            from hermes_cli.venv_sync import unbootable_launch_exit_code
+
+            # An unprovisioned home is an INSTALL, not a repair: `pm install` is the command that
+            # provisions a home (tools, Python and the `all` extra); `pm repair` is the recovery
+            # path for a recorded environment that is damaged.
+            remedy = ("run `hermes pm install` to provision this home"
+                      if isinstance(exc, NoCommittedEnvironment) else "run `hermes pm repair`")
+            print(f"hermes: {exc}; {remedy}", file=sys.stderr)
+            raise SystemExit(unbootable_launch_exit_code(_root)) from None
 install_happy_eyeballs_socket_connect()
 export_scratch_tmp_env()

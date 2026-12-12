@@ -8,9 +8,11 @@ import asyncio
 import logging
 from contextlib import nullcontext, suppress
 from functools import partial
+from typing import Any, Callable
 
 from gateway.session_messaging_picks import CHAT_PICKS, is_chat_pick
 from gateway.session_persistence import authority_persistence, owner_rule
+from gateway.user_device_bridge import release_session_devices
 from persistence.core.errors import MUTATION_GUARD_REFUSALS, AuthorityRefusal
 
 logger = logging.getLogger(__name__)
@@ -204,6 +206,16 @@ async def _mutate_session(authority, actor, ref, params, *, commit_lock=None, ow
         _guard_linked_mutation(authority, ref.session_id, operation)
     if operation == 'branch' and 'session:create' not in actor.capabilities:
         raise AuthorityRefusal('permission_denied')
+    if operation == 'sidebar' and 'project_membership' in payload:
+        store = authority_persistence(authority)
+        if not store.runtime.has_mutation_receipt(actor.subject, ref.session_id, params['request_id']):
+            from persistence.authority.runtime import parse_project_membership
+            membership = parse_project_membership(payload['project_membership'])
+            if membership.state == 'assigned':
+                from hermes_cli.projects_db import is_active_project_id
+                if membership.project_id is None or not is_active_project_id(store.scope.profile_dir, membership.project_id):
+                    raise AuthorityRefusal('invalid_project', field='project_id',
+                                           detail=f'unknown or archived project: {membership.project_id}')
     authority._require_admission_open()
     live = authority.sessions.get((owner or ref).session_id)
     if is_chat_pick(live, operation):
@@ -217,7 +229,11 @@ async def _mutate_session(authority, actor, ref, params, *, commit_lock=None, ow
         from session_rules.legacy_local import login_label
         writer = HistoryActor(actor.profile_id, actor.subject, login_label(actor.subject),
                               'session:create' in actor.capabilities)
-        history = ImportControl(writer, imported_ids) if operation == 'import' else ClaimHistory(writer)
+        if operation == 'import':
+            assert imported_ids is not None
+            history = ImportControl(writer, imported_ids)
+        else:
+            history = ClaimHistory(writer)
     if operation == 'workspace' and live is None:
         from gateway.session_linked_codex import linked_thread_id
         store = authority_persistence(authority)
@@ -377,7 +393,7 @@ async def write_mutation(authority, ref, params, editor_servers, *, principal_id
             # state.db or a contended writer lock never stalls other clients (main 1769024ca3b).
             guard = live_guard()
 
-            def commit(values=prepared):
+            def commit_prepared(values=prepared):
                 from gateway.session_ingress_media import native_inputs_root
                 from session_retention import emit_session_deleted
                 outcome = store.runtime.mutate(
@@ -389,10 +405,11 @@ async def write_mutation(authority, ref, params, editor_servers, *, principal_id
                     emit_session_deleted(store.scope.profile_dir, outcome.gone.session_ids, reason=outcome.gone.reason,
                                          primary=ref.session_id)
                 return outcome
+            commit: Callable[..., Any] = commit_prepared
             if linked_workspace:
                 from gateway.session_mutation_linked_workspace import commit_linked_workspace
                 commit = partial(commit_linked_workspace, store, ref.session_id, fields['request_id'],
-                                 principal_id, prepared, commit)
+                                 principal_id, prepared, commit_prepared)
             if operation == 'delete':
                 from gateway.session_onboarding import ending_run_on_delete
                 commit = partial(ending_run_on_delete, store, ref.session_id, commit, persistence=store)
@@ -593,5 +610,6 @@ def retire_live_sessions(authority, session_ids, *, require_fence=False):
     release_editor_mcp(authority, session_ids)
     from gateway.session_worker_construct import release_session_prefill
     release_session_prefill(authority, session_ids)
+    release_session_devices(authority, session_ids)
     if fence_error is not None and require_fence:
         raise AuthorityRefusal('storage_unavailable') from fence_error

@@ -4,7 +4,10 @@ Bodies are rebound onto server.py's globals at install time (see
 method_ctx.bind_module), so they reference server.py globals bare.
 """
 
+from typing import Any
 import contextlib
+
+from tui_gateway import user_device_sidecar
 
 from .method_ctx import HandlerRegistry, bind_module
 
@@ -487,15 +490,20 @@ def _archived_user_turns(session, sid, history, cut_index, survivor_ids) -> int:
 def _truncate_history_for_submit(rid, sid, session, params, requested_rebind_ids):
     """Rewind/regenerate cut under ``history_lock``: ``(err, survivor_fields)``; the fields
     are the client rowId-rebind payload."""
+    history = _history_without_ephemeral_scaffolding(session.get("history", []))
+    # A stale target is not consent. Refuse malformed or unconfirmed correction metadata before
+    # opening the durable store, resolving row ids, or healing live history with row stamps.
+    _, _, admission_error = _parse_truncation_params(rid, sid, session, params, history)
+    if admission_error is not None:
+        return admission_error, {}
     # A rewind/regenerate on a pointer row would rewrite a transcript the native tool owns and
     # leave the two copies disagreeing: refuse for EVERY linked agent, not just Codex.
     from hermes_cli.foreign_linked_store import linked_foreign_kind, linked_foreign_label
-    with _session_db(session) as db, _persistence_for(db) as store:
+    with _session_db(session) as db, _persistence_for(db) as store:  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
         if store is None:
-            return _err(rid, 5008, "session database is unavailable"), {}
+            return _err(rid, 5008, "session database is unavailable"), {}  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
         if kind := linked_foreign_kind(store, session.get("session_key") or sid):
-            return _err(rid, 4008, f"Editing or regenerating a linked {linked_foreign_label(kind)} thread is not supported"), {}
-    history = _history_without_ephemeral_scaffolding(session.get("history", []))
+            return _err(rid, 4008, f"Editing or regenerating a linked {linked_foreign_label(kind)} thread is not supported"), {}  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
     resolved = _resolve_truncation_ordinal(rid, sid, session, params, history)
     ordinal, cut_index, err = resolved[0], resolved[1], resolved[2]
     if err is not None:
@@ -546,7 +554,7 @@ def _truncate_history_for_submit(rid, sid, session, params, requested_rebind_ids
     # Write the truncated transcript BEFORE touching memory (fail closed: a failed write
     # after the in-memory rewrite would stack the new exchange on the "undone" turns).
     # Writes through _session_db (profile sessions own their state.db).
-    fields = {}
+    fields: dict[str, Any] = {}
     from persistence.conversation.messages import ReplaceMode
     with _session_db(session) as db, _persistence_for(db) as persistence:
         if persistence is not None:
@@ -709,7 +717,7 @@ def _run_after_agent_ready(
         # the only way resume shows this to a disconnected client.
         _emit_terminal_turn_error(
             sid, session, (err.get("error") or {}).get("message", "agent initialization failed"),
-            error_surface={"layer": "runtime", "code": "agent_init_failed", "retryable": True})
+            error_surface=session.get("agent_error_surface") or {"layer": "runtime", "code": "agent_init_failed", "retryable": True})
         with session["history_lock"]:
             session["running"] = False
             session["last_active"] = time.time()
@@ -878,7 +886,7 @@ def _linked_foreign_submit_refusal(rid, session: dict):
     if not key:
         return None
     try:
-        with _session_db(session) as db:
+        with _session_db(session) as db:  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
             # No readable row -> cannot be a linked pointer; the store-unavailable case is
             # already refused loudly later by the persist path (5072), so fail open here.
             if db is None:
@@ -894,7 +902,7 @@ def _linked_foreign_submit_refusal(rid, session: dict):
                 record = getter(key) if callable(getter) else None
                 raw_config = getattr(record, "model_config", None) if record is not None else None
     except Exception:
-        logger.warning("prompt.submit: linked-row check failed for session %s", key, exc_info=True)
+        logger.warning("prompt.submit: linked-row check failed for session %s", key, exc_info=True)  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
         return None
     if not is_linked_foreign_config(raw_config):
         return None
@@ -907,17 +915,75 @@ def _linked_foreign_submit_refusal(rid, session: dict):
     refusal = linked_send_refusal(agent)
     if refusal is None:
         return None
-    logger.warning("prompt.submit: REFUSED send on linked %s session %s (read-only pointer row).",
+    logger.warning("prompt.submit: REFUSED send on linked %s session %s (read-only pointer row).",  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
                    agent, key)
     # ``reason`` is the desktop's error-card key for exactly this refusal (error-surface.ts
     # maps it to a "continue it in the native app" card instead of a generic gateway error).
-    return _err(rid, 4008, refusal,
+    return _err(rid, 4008, refusal,  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
                 data={"linked_agent": agent, "reason": "linked_session_read_only"})
+
+
+def _admitted_submit_session(rid, params: dict):
+    """The session prompt.submit may start, or the refusal to return instead.
+
+    The linked-pointer verdict is checked before the busy queue, db row and agent build, so
+    a refusal leaves the session untouched.
+    """
+    session, err = _sess_nowait(params, rid)  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
+    if err:
+        return session, err
+    return session, _linked_foreign_submit_refusal(rid, session)
 
 
 # Per-turn client surfaces that carry a model-bound note (session_notifications._hud_surface_note);
 # the canonical admission path shares the same set (gateway.session_surface).
 from gateway.session_surface import SURFACES as _CLIENT_SURFACES
+
+
+# ── prompt.submit: isolated compute-host dispatch ──────────────────────────
+
+
+def _try_isolated_dispatch(rid, sid, session, text, *, turn_isolation, turn_author,
+                            display_kind, display_metadata, survivor_fields):
+    """Try to hand an isolated compute worker this turn before the inline path runs.
+
+    Returns an error-free JSON-RPC reply to return to the client (already updated with the
+    survivor fields), or ``None`` when isolation is off or dispatch failed, leaving the
+    admitted turn to continue through the ordinary inline path. The caller has already claimed
+    the turn and applied any confirmed history cut before reaching this helper.
+    """
+    if not turn_isolation:
+        return None
+    if turn_author:
+        logger.debug("isolated compute turns carry no author yet; the turn from %s runs unattributed",
+                     turn_author.get("id"))
+    # The isolated dispatch returns to the caller before the inline persist, so the reopen
+    # cannot live only in _persist_session_row_for_submit: the turn is already admitted here
+    # (running, in flight, active-slot lease claimed, any confirmed truncation applied), and
+    # the child's transcript writes must land in a live row
+    # (#85303 review: the early return made _reopen_if_finalized unreachable on
+    # this path). Best-effort like the helper: a failed read never blocks the send.
+    try:
+        with _session_db(session) as db:
+            if db is not None:
+                _reopen_if_finalized(db, str(session.get("session_key") or ""))
+    except Exception:
+        logger.debug("finalized-session reopen before isolated dispatch failed for %s",
+                     sid, exc_info=True)
+    isolated_response = _submit_prompt_to_compute_host(
+        rid, sid, session, text, display_kind=display_kind, display_metadata=display_metadata)
+    if not isolated_response.get("error"):
+        # The truncation already happened inline above (memory + DB).
+        isolated_response["result"].update(survivor_fields)
+        return isolated_response
+    # Truncation consent and target resolution were checked during _claim_submit_turn before
+    # reaching this helper. An ordinal/id alone must never authorize a destructive
+    # replace_messages() (#80763: 296 -> 52 messages, 244 durable rows gone), so do not infer
+    # or re-resolve a correction here when compute-host dispatch fails.
+    logger.warning(
+        "compute-host dispatch failed for session %s; falling back inline: %s", sid,
+        isolated_response["error"].get("message", "unknown error"))
+    return None
 
 
 @method("prompt.submit")
@@ -941,13 +1007,9 @@ def _(rid, params: dict) -> dict:
         # Client-side barge-in: latch so this turn's model message carries the note.
         from speech.synthesis.streaming import mark_speech_interrupted
         mark_speech_interrupted()
-    session, err = _sess_nowait(params, rid)
+    session, err = _admitted_submit_session(rid, params)
     if err:
         return err
-    if (linked_refusal := _linked_foreign_submit_refusal(rid, session)) is not None:
-        # An agent this build cannot append to is refused before the busy queue, db row and agent
-        # build, so nothing starts on (or beside) the native thread.
-        return linked_refusal
     from bots.relay import DeliveryAuthor
 
     # Only the relay handler can build a DeliveryAuthor. A dict here is a client claiming a sender.
@@ -993,6 +1055,7 @@ def _(rid, params: dict) -> dict:
             return refusal
         if (t := current_transport()) is not None:
             _rebind_live_transport(sid, session, t)
+            user_device_sidecar.note(sid, t)  # the submitting socket's computer is the chat's device
     # Claim the turn against a possibly-running session (busy/queued reply, else fall
     # through once ``running`` is observed False).  The provider interrupt happens after
     # history_lock is released (a non-interruptible tool may hold it); if the old turn
@@ -1027,40 +1090,11 @@ def _(rid, params: dict) -> dict:
         internal_hosted_submit)
     if err is not None:
         return err
-    if turn_isolation:
-        if turn_author:
-            logger.debug("isolated compute turns carry no author yet; the turn from %s runs unattributed",
-                         turn_author.get("id"))
-        # The isolated dispatch returns BELOW before the inline persist, so the reopen
-        # cannot live only in _persist_session_row_for_submit: the turn is already
-        # admitted here (running, in flight, active-slot lease claimed, truncation
-        # applied inline), and the child's transcript writes must land in a live row
-        # (#85303 review: the early return made _reopen_if_finalized unreachable on
-        # this path). Best-effort like the helper: a failed read never blocks the send.
-        try:
-            with _session_db(session) as db:
-                if db is not None:
-                    _reopen_if_finalized(db, str(session.get("session_key") or ""))
-        except Exception:
-            logger.debug("finalized-session reopen before isolated dispatch failed for %s",
-                         sid, exc_info=True)
-        isolated_response = _submit_prompt_to_compute_host(
-            rid, sid, session, text, display_kind=display_kind, display_metadata=display_metadata)
-        if not isolated_response.get("error"):
-            # The truncation already happened inline above (memory + DB).
-            isolated_response["result"].update(survivor_fields)
-            return isolated_response
-        # An ordinal/id alone is not consent. A client that carries a leftover ordinal into an ORDINARY
-        # submit sends a request that is indistinguishable, field by field, from a real rewind — same
-        # method, same shape, an in-range target — and the cut it asks for is a destructive
-        # replace_messages() the user never requested (#80763: 296 -> 52 messages, 244 durable rows gone).
-        # Only the client knows whether this submit is a rewind/edit/regenerate, so it has to say so; refuse
-        # the cut when it doesn't. Consent is checked BEFORE target resolution: an unconfirmed
-        # (leaked-state) request must refuse with 4029 without paying the durable transcript read or
-        # heal-stamping live history dicts that row-id resolution performs.
-        logger.warning(
-            "compute-host dispatch failed for session %s; falling back inline: %s", sid,
-            isolated_response["error"].get("message", "unknown error"))
+    isolated_reply = _try_isolated_dispatch(
+        rid, sid, session, text, turn_isolation=turn_isolation, turn_author=turn_author,
+        display_kind=display_kind, display_metadata=display_metadata, survivor_fields=survivor_fields)
+    if isolated_reply is not None:
+        return isolated_reply
     if (err := _persist_session_row_for_submit(rid, session, text, display_kind)) is not None:
         return err
     # Capture before starting the worker: it consumes the staging dict and may finish before the RPC returns.
@@ -1419,9 +1453,14 @@ def _(rid, params: dict) -> dict:
 
 @method("approval.pending")
 def _(rid, params: dict) -> dict:
-    session, err = _sess(params, rid)
+    session, err = _sess_nowait(params, rid)  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
     if err:
         return err
+    # No built agent yet means nothing can be awaiting approval; never park the WS serial lane
+    # on `_wait_agent` (up to 30 s) while a cold agent build is still in flight (#164776).
+    if (session.get("agent") is None and session.get("agent_ready") is not None
+            and not session.get("_compute_host_active")):
+        return _ok(rid, {"approvals": []})  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
     return _approval_reply(
         rid, "approvals", lambda a: a.list_gateway_approvals(session["session_key"]))
 

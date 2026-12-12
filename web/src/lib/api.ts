@@ -1,9 +1,20 @@
+// health: allow FILE_LINES -- the 2496-line API client gained the linked-session type fields; splitting the client's types is a separate refactor
 import {
   buildHermesWebSocketUrl,
   type ModelOptionProvider,
   type ModelOptionsResult,
 } from "@hermes/shared";
 import { createDashboardSessionMutations } from "./session-mutations";
+import { createConditionalGet, HTTP_NOT_MODIFIED } from "./api-conditional";
+import {
+  appendProfileParam,
+  appendQueryParam,
+  appendSessionFilters,
+  normalizeSessionQueryOptions,
+  type SessionQueryOptions,
+} from "./api-session-query";
+
+export type { SessionQueryOptions };
 
 const mutateSessionHttp = createDashboardSessionMutations(fetchJSON);
 
@@ -68,6 +79,19 @@ import type {
   ManagedFilesResponse,
   ManagedFileWriteResponse,
 } from "./api-files";
+import type {
+  MemoryProviderConfig,
+  MemoryProviderSetupResponse,
+  MemoryStatus,
+} from "./api-memory";
+import type {
+  AgentPluginInstallRequest,
+  AgentPluginInstallResponse,
+  DashboardFontResponse,
+  DashboardThemesResponse,
+  PluginManifestResponse,
+  PluginsHubResponse,
+} from "./api-dashboard";
 import { dashboardServingProfile } from "./profile-bootstrap";
 import { PROFILE_SCOPED_PREFIXES, sameOriginRequestUrl as resolveSameOrigin } from "./api-request-scope";
 
@@ -90,7 +114,6 @@ function readBasePath(): string {
 export const HERMES_BASE_PATH = readBasePath();
 const BASE = HERMES_BASE_PATH;
 
-import type { DashboardTheme } from "@/themes/types";
 import {
   attemptDashboardTokenReloadOnce,
   clearDashboardTokenReloadAttempt,
@@ -161,11 +184,13 @@ function withManagementProfile(url: string): string {
   return `${url}${sep}profile=${encodeURIComponent(scope)}`;
 }
 
-export async function fetchJSON<T>(
+export function fetchJSON<T = unknown>(url: string, init?: RequestInit, options?: FetchJSONBaseOptions & { ifNoneMatch?: undefined }): Promise<T>;
+export function fetchJSON<T = unknown>(url: string, init: RequestInit | undefined, options: FetchJSONOptions): Promise<T | typeof HTTP_NOT_MODIFIED>;
+export async function fetchJSON<T = unknown>(
   url: string,
   init?: RequestInit,
   options?: FetchJSONOptions,
-): Promise<T> {
+): Promise<T | typeof HTTP_NOT_MODIFIED> {
   url = withManagementProfile(url);
   const target = resolveSameOrigin(BASE, url);
   // Inject the session token into all /api/ requests.
@@ -173,6 +198,9 @@ export async function fetchJSON<T>(
   const token = window.__HERMES_SESSION_TOKEN__;
   if (token) {
     setSessionHeader(headers, token);
+  }
+  if (options?.ifNoneMatch) {
+    headers.set("If-None-Match", options.ifNoneMatch);
   }
   let res: Response;
   try {
@@ -197,6 +225,12 @@ export async function fetchJSON<T>(
     // The toast shows only the sentence; keep status/path/body in the console for bug reports.
     console.warn("[api]", err.details);
     throw err;
+  }
+  if (res.status === 304) {
+    // Only a conditional GET (the ifNoneMatch option above) can reach here: the
+    // server confirmed the caller's saved ETag still describes the resource.
+    // 304 carries no body; hand back the sentinel and never treat it as an error.
+    return HTTP_NOT_MODIFIED;
   }
   if (res.status === 401) {
     // Phase 6: the gated middleware emits a structured envelope so the
@@ -250,6 +284,7 @@ export async function fetchJSON<T>(
     if (window.__HERMES_SESSION_TOKEN__) {
       clearDashboardTokenReloadAttempt();
     }
+    options?.onEtag?.(res.headers.get("etag"));
   }
   if (!res.ok) {
     const text = await res.text().catch(() => res.statusText);
@@ -259,6 +294,16 @@ export async function fetchJSON<T>(
   }
   return res.json();
 }
+
+// Conditional-GET list reads (#165247): ETag revalidation, cache and 304
+// handling live in ./api-conditional; fetchJSON provides the plumbing.
+const conditionalGet = createConditionalGet(<T,>(
+  url: string,
+  options: { ifNoneMatch?: string; onEtag: (etag: string | null) => void },
+) => fetchJSON<T>(url, undefined, options));
+
+/** Test seam: drop every stored conditional-GET validator. */
+export const __resetConditionalCacheForTests = conditionalGet.reset;
 
 /** Encode a plugin registry key for URL paths (preserves `/` segment separators). */
 function pluginPath(name: string): string {
@@ -372,50 +417,6 @@ function profileQuery(profile?: string): string {
   return profile ? `?profile=${encodeURIComponent(profile)}` : "";
 }
 
-function appendProfileParam(url: string, profile?: string): string {
-  if (!profile || url.includes("profile=")) return url;
-  return `${url}${url.includes("?") ? "&" : "?"}profile=${encodeURIComponent(profile)}`;
-}
-
-function appendQueryParam(url: string, key: string, value?: string): string {
-  if (!value) return url;
-  return `${url}${url.includes("?") ? "&" : "?"}${key}=${encodeURIComponent(value)}`;
-}
-
-export interface SessionQueryOptions {
-  profile?: string;
-  order?: "created" | "recent";
-  source?: string | null;
-  sources?: string[];
-  excludeSources?: string[];
-}
-
-function normalizeSessionQueryOptions(
-  profileOrOptions?: string | SessionQueryOptions,
-  order: "created" | "recent" = "created",
-): SessionQueryOptions {
-  if (typeof profileOrOptions === "string") {
-    return { profile: profileOrOptions, order };
-  }
-  return {
-    profile: getManagementProfile(),
-    order,
-    ...(profileOrOptions ?? {}),
-  };
-}
-
-function appendSessionFilters(url: string, options: SessionQueryOptions): string {
-  let next = url;
-  next = appendQueryParam(next, "source", options.source ?? undefined);
-  if (options.sources && options.sources.length > 0) {
-    next = appendQueryParam(next, "sources", options.sources.join(","));
-  }
-  if (options.excludeSources && options.excludeSources.length > 0) {
-    next = appendQueryParam(next, "exclude_sources", options.excludeSources.join(","));
-  }
-  return appendProfileParam(next, options.profile);
-}
-
 export const api = {
   buildWsUrl,
   getStatus: () => fetchJSON<StatusResponse>("/api/status"),
@@ -452,8 +453,8 @@ export const api = {
     profileOrOptions: string | SessionQueryOptions = getManagementProfile(),
     order: "created" | "recent" = "created",
   ) => {
-    const options = normalizeSessionQueryOptions(profileOrOptions, order);
-    return fetchJSON<PaginatedSessions>(
+    const options = normalizeSessionQueryOptions(profileOrOptions, order, getManagementProfile());
+    return conditionalGet.get<PaginatedSessions>(
       appendSessionFilters(
         `/api/sessions?limit=${limit}&offset=${offset}&order=${options.order ?? order}`,
         options,
@@ -901,7 +902,7 @@ export const api = {
     q: string,
     profileOrOptions: string | SessionQueryOptions = getManagementProfile(),
   ) => {
-    const options = normalizeSessionQueryOptions(profileOrOptions);
+    const options = normalizeSessionQueryOptions(profileOrOptions, "created", getManagementProfile());
     return fetchJSON<SessionSearchResponse>(
       appendSessionFilters(
         `/api/sessions/search?q=${encodeURIComponent(q)}`,
@@ -1211,24 +1212,6 @@ export const api = {
         body: JSON.stringify({ enabled }),
       },
     ),
-  getMcpCatalog: () =>
-    fetchJSON<{ entries: McpCatalogEntry[]; diagnostics: McpCatalogDiagnostic[] }>(
-      "/api/mcp/catalog",
-    ),
-  installMcpCatalogEntry: (
-    name: string,
-    env: Record<string, string> = {},
-    enable = true,
-  ) =>
-    fetchJSON<{ ok: boolean; name: string; background: boolean; action?: string }>(
-      "/api/mcp/catalog/install",
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name, env, enable }),
-      },
-    ),
-
   // ── Admin: Pairing ──────────────────────────────────────────────────
   // The mutating endpoints read the profile off the BODY, so the query-param
   // rewrite in withManagementProfile doesn't reach them — send it explicitly
@@ -1632,36 +1615,6 @@ export interface McpServer {
   tools: string[] | null;
 }
 
-export interface McpCatalogEntry {
-  name: string;
-  description: string;
-  source: string;
-  transport: "http" | "stdio";
-  auth_type: "api_key" | "oauth" | "none";
-  required_env: Array<{ name: string; prompt: string; required: boolean }>;
-  // Transport details — what actually connects (http) or runs (stdio).
-  command: string | null;
-  args: string[];
-  url: string | null;
-  // Git bootstrap (only set for entries that clone + build locally).
-  install_url: string | null;
-  install_ref: string | null;
-  bootstrap: string[];
-  // Default tool pre-selection (null = all tools pre-checked) + guidance text.
-  default_enabled: string[] | null;
-  post_install: string;
-  needs_install: boolean;
-  installed: boolean;
-  enabled: boolean;
-}
-
-export interface McpCatalogDiagnostic {
-  name: string;
-  kind: string;
-  message: string;
-}
-
-
 export type McpHttpAuth = "none" | "header" | "oauth";
 
 export interface McpServerCreate {
@@ -1718,82 +1671,6 @@ export interface CredentialPoolEntry {
 export interface CredentialPoolProvider {
   provider: string;
   entries: CredentialPoolEntry[];
-}
-
-export interface MemoryProviderInfo {
-  name: string;
-  description: string;
-  available: boolean;
-  configured: boolean;
-  status: "ready" | "needs_config" | "unavailable" | "missing";
-  setup?: MemoryProviderSetupInfo;
-}
-
-export interface MemoryStatus {
-  active: string;
-  providers: MemoryProviderInfo[];
-  builtin_files: { memory: number; user: number };
-}
-
-export interface MemoryProviderExternalDependency {
-  name: string;
-  install: string;
-  check: string;
-}
-
-export interface MemoryProviderSetupInfo {
-  pip_dependencies: string[];
-  python_dependencies_declared?: boolean;
-  external_dependencies: MemoryProviderExternalDependency[];
-  required_env: string[];
-  dependencies_installed: boolean;
-}
-
-export interface MemoryProviderSetupResult {
-  kind: string;
-  name: string;
-  status: string;
-  command: string;
-  returncode: number | null;
-  stdout: string;
-  stderr: string;
-}
-
-export interface MemoryProviderSetupResponse {
-  ok: boolean;
-  provider: string;
-  results: MemoryProviderSetupResult[];
-  status?: MemoryProviderInfo | null;
-}
-
-export interface MemoryProviderFieldOption {
-  value: string;
-  label: string;
-  description?: string;
-}
-
-export interface MemoryProviderField {
-  key: string;
-  label: string;
-  kind: "text" | "secret" | "select" | "boolean" | "integer" | "number";
-  description: string;
-  placeholder: string;
-  required: boolean;
-  value: string | boolean | number;
-  is_set: boolean;
-  options: MemoryProviderFieldOption[];
-  url: string;
-  minimum?: number | null;
-  maximum?: number | null;
-  step?: number | null;
-  when?: Record<string, string | boolean | number> | null;
-}
-
-export interface MemoryProviderConfig {
-  name: string;
-  label: string;
-  fields: MemoryProviderField[];
-  setup?: MemoryProviderSetupInfo;
 }
 
 export interface HookEntry {
@@ -1886,14 +1763,23 @@ export interface CheckpointsResponse {
   total_bytes: number;
 }
 
-/** Per-call overrides for {@link fetchJSON}. */
-interface FetchJSONOptions {
+/** Per-call overrides for ordinary {@link fetchJSON} calls. */
+interface FetchJSONBaseOptions {
   /** When true, a 401 response is surfaced as a normal thrown error rather
-   *  than triggering the loopback stale-token page reload. Use for probes
-   *  whose 401 is an expected signal (e.g. /api/auth/me in non-gated mode)
-   *  rather than evidence of a rotated session token. */
+   *  than triggering the loopback stale-token page reload (e.g. /api/auth/me). */
   allowUnauthorized?: boolean;
+  /** Receives the response's ETag header on every 2xx. */
+  onEtag?: (etag: string | null) => void;
 }
+
+/** Per-call overrides for {@link fetchJSON}, including conditional GET. */
+interface FetchJSONOptions extends FetchJSONBaseOptions {
+  ifNoneMatch?: string; // Sent as If-None-Match; on 304 fetchJSON resolves with HTTP_NOT_MODIFIED.
+}
+
+/** Sentinel returned by {@link fetchJSON} when an ``ifNoneMatch`` conditional
+ *  GET hit: the caller's cached value still describes the resource. */
+export { HTTP_NOT_MODIFIED };
 
 export interface ActionStatusResponse {
   exit_code: number | null;
@@ -2466,95 +2352,4 @@ export interface OAuthPollResponse {
   status: "pending" | "approved" | "denied" | "expired" | "error";
   error_message?: string | null;
   expires_at?: number | null;
-}
-
-// ── Dashboard theme types ──────────────────────────────────────────────
-
-export interface DashboardThemeSummary {
-  description: string;
-  label: string;
-  name: string;
-  /** Full theme definition for user themes; undefined for built-ins
-   *  (which the frontend already has locally). */
-  definition?: DashboardTheme;
-}
-
-export interface DashboardThemesResponse {
-  active: string;
-  themes: DashboardThemeSummary[];
-}
-
-export interface DashboardFontResponse {
-  /** Active font-override id, or "theme" when no override is set. */
-  font: string;
-}
-
-// ── Dashboard plugin types ─────────────────────────────────────────────
-
-export interface PluginManifestResponse {
-  name: string;
-  label: string;
-  description: string;
-  icon: string;
-  version: string;
-  tab: {
-    path: string;
-    position?: string;
-    override?: string;
-    hidden?: boolean;
-  };
-  slots?: string[];
-  entry: string;
-  css?: string | null;
-  has_api: boolean;
-  source: string;
-}
-
-export interface HubAgentPluginRow {
-  name: string;
-  version: string;
-  description: string;
-  source: string;
-  runtime_status: "disabled" | "enabled" | "inactive";
-  has_dashboard_manifest: boolean;
-  dashboard_manifest: PluginManifestResponse | null;
-  path: string;
-  can_remove: boolean;
-  can_update_git: boolean;
-  auth_required: boolean;
-  auth_command: string;
-  user_hidden: boolean;
-  /** Reason string when this plugin is on the catalog removed blocklist. */
-  removed_reason?: string | null;
-}
-
-export interface PluginsHubProviders {
-  memory_provider: string;
-  memory_options: MemoryProviderInfo[];
-  context_engine: string;
-  context_options: Array<{ name: string; description: string }>;
-}
-
-export interface PluginsHubResponse {
-  plugins: HubAgentPluginRow[];
-  orphan_dashboard_plugins: PluginManifestResponse[];
-  providers: PluginsHubProviders;
-}
-
-export interface AgentPluginInstallRequest {
-  identifier: string;
-  force?: boolean;
-  enable?: boolean;
-  /** Install by curated-catalog name (resolves repo + pinned SHA server-side). */
-  catalog_name?: string;
-}
-
-export interface AgentPluginInstallResponse {
-  ok: boolean;
-  plugin_name?: string;
-  warnings?: string[];
-  missing_env?: string[];
-  after_install_path?: string | null;
-  enabled?: boolean;
-  error?: string;
 }

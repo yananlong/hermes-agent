@@ -127,6 +127,39 @@ def test_live_tail_and_steer_share_exact_owner_and_end_with_child(runtime):
         _unregister_subagent("child")
 
 
+def test_hidden_reasoning_tail_drops_think_rows_and_a_partial_prefix(runtime, tmp_path, monkeypatch):
+    """Exercise the real ``subagent.tail`` RPC against the live-log writer. When the byte
+    window starts mid-record, its prefix cannot be classified by role and is dropped with
+    hidden reasoning; later non-reasoning rows remain available."""
+    from agent.subagents.child_run import _register_child
+    from agent.subagents.registry import _unregister_subagent
+    from agent.subagents.live_log import LiveTranscriptWriter
+
+    server, owner, transport, call = runtime
+    owner["show_reasoning"] = False
+    monkeypatch.setattr(server, "_SUBAGENT_TAIL_BYTES", 128)
+    writer = LiveTranscriptWriter("deleg-hidden-tail", 0, "owned task", root=tmp_path)
+    child = SimpleNamespace(
+        _subagent_id="child", _delegate_depth=1, model="test", _live_transcript_path=str(writer.path),
+    )
+    _register_child(child, None, "owned task", owner_session_id="ui-owner",
+                    owner_transport=transport, owner_session_record=owner)
+    try:
+        writer.thinking("partial-think-row-" * 24)
+        writer.tool_result("read_file", "visible result")
+        hidden = call("subagent.tail", subagent_id="child")["result"]
+        assert hidden["available"] and hidden["truncated"]
+        assert "partial-think-row" not in hidden["text"]
+        assert "visible result" in hidden["text"]
+
+        owner["show_reasoning"] = True
+        writer.thinking("shown reasoning row")
+        shown = call("subagent.tail", subagent_id="child")["result"]
+        assert "think    | shown reasoning row" in shown["text"]
+    finally:
+        _unregister_subagent("child")
+
+
 
 def test_interrupt_requires_exact_live_owner_but_direct_helper_stays_legacy(runtime):
     from agent.subagents.child_run import _register_child

@@ -208,7 +208,7 @@ def _extract_thread_id(result: dict) -> Optional[str]:
 
 
 def _default_client_factory(codex_bin: str = "codex", codex_home: Optional[str] = None,
-                            **kwargs: Any) -> "CodexAppServerWire":
+                            **kwargs: Any) -> CodexAppServerWire:
     """Daemon-joined client when the shared daemon answers, else the spawned child.
 
     Joining the daemon is what lets Hermes append to a thread the Codex TUI/CLI has
@@ -465,6 +465,7 @@ class CodexAppServerSession:
 
     def _request_for(self, result: TurnResult, method: str, params: dict, label: str) -> Optional[dict]:
         """Issue ``method``; on failure fill ``result.error`` and return None. A timeout always retires."""
+        assert self._client is not None
         try:
             return self._client.request(method, params, timeout=10)
         except CodexAppServerTransportError as exc:
@@ -595,6 +596,8 @@ class CodexAppServerSession:
 
         def on_server_request(sreq: dict) -> bool:
             nonlocal last_tool_completion_at
+            if client is None:  # close() landed between the poll snapshot and this request
+                return False
             # Drain pending notifications first so _pending_file_changes is current for the
             # approval decision and display events still reach on_event. Codex pauses while a
             # server request awaits its response, so this queue is finite; an arbitrary cap can

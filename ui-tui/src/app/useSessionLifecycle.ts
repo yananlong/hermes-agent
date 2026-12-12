@@ -17,8 +17,8 @@ import { type RefObject, useCallback, useEffect, useMemo, useRef } from 'react'
 
 import { STARTUP_WORKSPACE_CWD } from '../config/env.js'
 import { buildSetupRequiredSections, setupRequiredTitle } from '../content/setup.js'
-import { introMsg, toTranscriptMessages } from '../domain/messages.js'
 import { toLinkedHistoryMessages } from '../domain/linkedHistoryMessages.js'
+import { introMsg, toTranscriptMessages } from '../domain/messages.js'
 import { ZERO } from '../domain/usage.js'
 import { type GatewayClient } from '../gatewayClient.js'
 import { t } from '../i18n/runtime.js'
@@ -31,7 +31,7 @@ import type { Msg, PanelSection } from '../types.js'
 import { noteBackgroundHandoff } from './backgroundSessionNotices.js'
 import { applyConnectionRequest, clearConnectionOperation } from './connectionOperationStore.js'
 import type { ComposerActions, GatewayRpc, StateSetter } from './interfaces.js'
-import { linkedHistoryPage, LinkedHistoryWindow, type HistoryRequest } from './linkedHistory.js'
+import { type HistoryRequest, linkedHistoryPage, LinkedHistoryWindow } from './linkedHistory.js'
 import { patchOverlayState } from './overlayStore.js'
 import { scheduleResumeScrollToBottom } from './sessionResumeView.js'
 import { renameCanonicalSession } from './slash/canonicalSessionCommands.js'
@@ -85,11 +85,19 @@ const attachedTranscript = (
   r: Pick<SessionResumeResult, 'inflight' | 'messages'>,
   opened: null | { error: string; window: LinkedHistoryWindow },
   isLinked: boolean
-) => [
-  ...(isLinked ? toLinkedHistoryMessages(opened?.window.rows ?? []) : toTranscriptMessages(r.messages)),
-  ...(opened?.error ? [{ role: 'system' as const, text: opened.error }] : []),
-  ...liveSessionInflightMessages(r.inflight)
-]
+) => {
+  const durable = isLinked ? toLinkedHistoryMessages(opened?.window.rows ?? []) : toTranscriptMessages(r.messages)
+
+  return [
+    ...durable,
+    ...(opened?.error ? [{ role: 'system' as const, text: opened.error }] : []),
+    ...liveSessionInflightMessages(r.inflight, durable)
+  ]
+}
+
+/** True when a linked attach awaited long enough for another attach to supersede it. */
+const staleLinkedAttach = (isLinked: boolean, flight: number, current: number) =>
+  isLinked && flight !== current
 
 const statusFromLiveSession = (status?: string, running = false) => {
   if (status === 'waiting') {
@@ -130,29 +138,126 @@ export const writeActiveSessionFile = (sessionId: null | string, file = process.
   }
 }
 
-export const liveSessionInflightMessages = (inflight?: null | InflightTurn): Msg[] => {
+/** An accepted mid-turn correction's arrival boundary on a legacy live turn: the rows a
+ *  resume rebuilds (each correction's sealed pre-boundary assistant text, then the
+ *  correction itself, in arrival order) and the post-boundary tail the streaming buffer
+ *  continues from. `correction_offsets` (assistant chars already streamed when each
+ *  correction landed) carry the boundary; when the pairing is not trustworthy (an older
+ *  gateway) the corrections still render as user rows following the prompt — the exact
+ *  boundary is unknowable, but the words stay visible instead of vanishing. */
+export interface InflightCorrectionPlan {
+  rows: Array<{ role: 'assistant' | 'user'; text: string }>
+  tail: string
+}
+
+/** How many LEADING journal corrections already have their durable user row in *messages*.
+ *  Corrections persist in arrival order, so only a prefix of the journal can be on disk; the
+ *  turn's trailing user rows (walk back over the user/assistant rows a live turn appends,
+ *  stop at any other kind) must equal that prefix exactly — text and order — before a
+ *  correction is treated as already painted. A reload that lands after the loop flushed one
+ *  correction therefore shows it once (from history), never twice. */
+export const persistedCorrectionPrefix = (corrections: string[], messages: Msg[] = []): number => {
+  if (!corrections.length || !messages.length) {
+    return 0
+  }
+
+  const run: string[] = []
+
+  for (let index = messages.length - 1; index >= 0 && run.length < corrections.length; index -= 1) {
+    const message = messages[index]!
+
+    if (message.role === 'user') {
+      run.unshift(String(message.text ?? '').trim())
+
+      continue
+    }
+
+    if (message.role === 'assistant') {
+      continue
+    }
+
+    break
+  }
+
+  for (let length = Math.min(corrections.length, run.length); length > 0; length -= 1) {
+    const tail = run.slice(run.length - length)
+
+    if (corrections.slice(0, length).every((text, index) => tail[index] === text)) {
+      return length
+    }
+  }
+
+  return 0
+}
+
+export const planInflightCorrections = (inflight?: null | InflightTurn, messages: Msg[] = []): InflightCorrectionPlan => {
+  const assistant = String(inflight?.assistant ?? '')
+  const all = (inflight?.corrections ?? []).map(text => String(text ?? '').trim()).filter(Boolean)
+  const persisted = persistedCorrectionPrefix(all, messages)
+  const corrections = all.slice(persisted)
+  const rawOffsets = inflight?.correction_offsets
+  const paired =
+    rawOffsets?.length === all.length &&
+    rawOffsets.every(offset => typeof offset === 'number' && offset >= 0)
+
+  if (!corrections.length) {
+    // Everything the journal carries is already on disk: history alone rebuilds the turn.
+    return { rows: [], tail: assistant }
+  }
+
+  if (!paired) {
+    return { rows: corrections.map(text => ({ role: 'user' as const, text })), tail: assistant }
+  }
+
+  // The persisted prefix's own boundary is where this projection starts: the assistant text
+  // before it is durable history too, so it must not be painted again from the tail.
+  const shift = persisted > 0 ? rawOffsets![persisted - 1]! : 0
+  const offsets = rawOffsets!.slice(persisted).map(offset => offset - shift)
+  const remaining = assistant.slice(shift)
+  const rows: InflightCorrectionPlan['rows'] = []
+  let cursor = 0
+
+  for (const [index, text] of corrections.entries()) {
+    // Clamp like the desktop projection: offsets never move backwards past content
+    // already sealed, nor beyond the snapshot's own text.
+    const boundary = Math.min(Math.max(offsets[index]!, cursor), remaining.length)
+    const segment = remaining.slice(cursor, boundary)
+
+    if (segment.trim()) {
+      rows.push({ role: 'assistant', text: segment })
+    }
+
+    rows.push({ role: 'user', text })
+    cursor = boundary
+  }
+
+  return { rows, tail: remaining.slice(cursor) }
+}
+
+export const liveSessionInflightMessages = (inflight?: null | InflightTurn, messages: Msg[] = []): Msg[] => {
   const user = String(inflight?.user ?? '').trim()
 
-  return user
-    ? toTranscriptMessages([
-        {
+  return toTranscriptMessages([
+    ...(user
+      ? [{
           role: 'user',
           text: user,
           ...(inflight?.display_kind ? { display_kind: inflight.display_kind } : {}),
           ...(inflight?.display_metadata ? { display_metadata: inflight.display_metadata } : {})
-        }
-      ])
-    : []
+        }]
+      : []),
+    ...planInflightCorrections(inflight, messages).rows
+  ])
 }
 
-export const hydrateLiveSessionInflight = (inflight?: null | InflightTurn) => {
-  const assistant = String(inflight?.assistant ?? '')
+export const hydrateLiveSessionInflight = (inflight?: null | InflightTurn, messages: Msg[] = []) => {
+  const tail = planInflightCorrections(inflight, messages).tail
 
-  if (!assistant && !inflight?.streaming) {
+  if (!tail && !inflight?.streaming) {
     return
   }
 
-  turnController.hydrateStreamingText(assistant)
+  turnController.hydrateStreamingText(tail)
 }
 
 export const signalFreshSessionBoundary = (
@@ -264,6 +369,11 @@ export function useSessionLifecycle(opts: UseSessionLifecycleOptions) {
   // of splicing into a different session's transcript (out-of-order responses never win).
   const linkedHistoryGeneration = useRef(0)
   const anchorTimers = useRef(new Set<ReturnType<typeof setTimeout>>())
+  const keepLinkedHistory = (opened: null | { window: LinkedHistoryWindow }, sessionId: string) => {
+    if (opened) {
+      linkedHistory.current = { sessionId, window: opened.window, loading: false }
+    }
+  }
   const pendingAttachments = useRef(new Set<number>())
   const canonicalSubscriptions = useRef(new Map<string, string>())
   const canonicalDetachFlights = useRef(new Map<string, Promise<void>>())
@@ -384,7 +494,7 @@ export function useSessionLifecycle(opts: UseSessionLifecycleOptions) {
 
     for (const result of stale) {
       if (canonicalSubscriptions.current.get(result.session_id) !== result.subscription_id) {
-        detachCanonical(result.session_id, result.subscription_id)
+        void detachCanonical(result.session_id, result.subscription_id)
       }
     }
   }, [detachCanonical])
@@ -429,7 +539,7 @@ export function useSessionLifecycle(opts: UseSessionLifecycleOptions) {
         previousSubscription &&
         (previousSid !== result.session_id || previousSubscription !== result.subscription_id)
       ) {
-        detachCanonical(previousSid, previousSubscription, closePrevious && previousSid !== result.session_id ? 'tui_close' : undefined)
+        void detachCanonical(previousSid, previousSubscription, closePrevious && previousSid !== result.session_id ? 'tui_close' : undefined)
       }
     },
     [detachCanonical, gw.isCanonical]
@@ -467,7 +577,9 @@ export function useSessionLifecycle(opts: UseSessionLifecycleOptions) {
     (active: NonNullable<typeof linkedHistory.current>, generation: number, scroll: ScrollBoxHandle | null, oldHeight: number) => {
       const current = () => linkedHistoryGeneration.current === generation &&
         linkedHistory.current === active && getUiState().sid === active.sessionId
-      if (!current()) return
+      if (!current()) {
+        return
+      }
 
       const messages = toLinkedHistoryMessages(active.window.rows)
       setHistoryItems(previous =>
@@ -478,7 +590,9 @@ export function useSessionLifecycle(opts: UseSessionLifecycleOptions) {
       // After Ink measures the spliced rows, move the viewport by exactly the height the prepend
       // added: the currently visible content stays put instead of jumping.
       const anchor = setTimeout(() => {
-        if (!current() || scrollRef.current !== scroll || !scroll || scroll.isSticky()) return
+        if (!current() || scrollRef.current !== scroll || !scroll || scroll.isSticky()) {
+          return
+        }
         scroll.adjustScrollTop(Math.max(0, scroll.getScrollHeight() - oldHeight))
       }, 50)
       anchorTimers.current.add(anchor)
@@ -492,9 +606,13 @@ export function useSessionLifecycle(opts: UseSessionLifecycleOptions) {
     if (!active || active.loading || getUiState().sid !== active.sessionId) {
       return
     }
-    if (direction === 'older' && !active.window.cursor) return
+    if (direction === 'older' && !active.window.cursor) {
+      return
+    }
     if (direction === 'newer' && !active.window.hasNewer) {
-      if (active.window.newerLost) sys(t('session.linked.reopen'))
+      if (active.window.newerLost) {
+        sys(t('session.linked.reopen'))
+      }
       return
     }
 
@@ -507,8 +625,12 @@ export function useSessionLifecycle(opts: UseSessionLifecycleOptions) {
     const oldHeight = scroll?.getScrollHeight() ?? 0
 
     try {
-      if (direction === 'older') await active.window.loadOlder()
-      else await active.window.loadNewer()
+      if (direction === 'older') {
+        await active.window.loadOlder()
+      }
+      else {
+        await active.window.loadNewer()
+      }
       spliceLinkedPage(active, generation, scroll, oldHeight)
     } catch (error) {
       if (linkedHistory.current === active && linkedHistoryGeneration.current === generation) {
@@ -780,7 +902,7 @@ export function useSessionLifecycle(opts: UseSessionLifecycleOptions) {
           // resetSession dropped the previous session's controls; the snapshot's
           // still-pending approval/clarify prompts are the only way they come back.
           gw.hydrateSharedPrompts?.(r)
-          hydrateLiveSessionInflight(r.inflight)
+          hydrateLiveSessionInflight(r.inflight, toTranscriptMessages(r.messages))
           gw.settleAttach?.(hold, r)
 
           if (r.pending_connection) {
@@ -893,7 +1015,7 @@ export function useSessionLifecycle(opts: UseSessionLifecycleOptions) {
               const isLinked = (r as { linked_codex?: boolean }).linked_codex === true
               const opened = isLinked ? await openLinkedWindow(requestHistory, id) : null
 
-              if (isLinked && flight !== attachmentFlight.current) {
+              if (staleLinkedAttach(isLinked, flight, attachmentFlight.current)) {
                 discardStaleAttachment(r)
                 return
               }
@@ -903,9 +1025,7 @@ export function useSessionLifecycle(opts: UseSessionLifecycleOptions) {
               migratePendingInputs(destination, r.session_id, info?.stored_session_id)
               resetSession()
               setLinkedHistoryMode?.(isLinked)
-              if (opened) {
-                linkedHistory.current = { sessionId: r.session_id, window: opened.window, loading: false }
-              }
+              keepLinkedHistory(opened, r.session_id)
               setSessionStartedAt(r.started_at ? r.started_at * 1000 : Date.now())
 
               const resumed = attachedTranscript(r, opened, isLinked)
@@ -927,7 +1047,7 @@ export function useSessionLifecycle(opts: UseSessionLifecycleOptions) {
                 usage: usageFrom(info)
               })
               gw.hydrateSharedPrompts?.(r)
-              hydrateLiveSessionInflight(r.inflight)
+              hydrateLiveSessionInflight(r.inflight, toTranscriptMessages(r.messages))
               gw.settleAttach?.(hold, r)
 
               if (r.pending_connection) {

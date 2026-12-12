@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import os
-from typing import Any
+from typing import Any, TypeGuard
 
 from tui_gateway import git_probe
 
@@ -159,7 +159,7 @@ def _is_container_path(raw: str) -> bool:
     return raw.startswith("/") and not raw.startswith("//")
 
 
-def _is_absolute_host_path(raw: str, path_api=None) -> bool:
+def _is_absolute_host_path(raw: object, path_api=None) -> TypeGuard[str]:
     """Whether *raw* is absolute according to the gateway host's filesystem syntax.
 
     Linked Codex workspaces are local to the gateway. On Windows, that includes drive paths;
@@ -618,7 +618,7 @@ def _workdir_row_model_config(session: dict) -> tuple[str, dict]:
     if isinstance(composer_profile := session.get("composer_override_profile"), dict):
         model_config["composer_override_profile"] = composer_profile
     from approval.yolo import with_session_yolo  # a /yolo toggled before the row existed
-    return row_model, with_session_yolo(model_config, session.get("session_key") or "")
+    return row_model, with_session_yolo(model_config, session.get("session_key") or "") or model_config
 
 
 def _ensure_session_db_row(session: dict) -> bool:
@@ -634,7 +634,7 @@ def _ensure_session_db_row(session: dict) -> bool:
     See #98924.
     """
     if not (key := session.get("session_key")):
-        return
+        return True
     # Persist into the session's own profile db (global remote mode), not the launch profile's — otherwise the unified
     # list mis-tags the row and resume 404s ("session not found").
     profile_home = session.get("profile_home")
@@ -717,7 +717,7 @@ def _workdir_reraise_disk_full(exc: BaseException, log_msg: str) -> None:
     from storage_errors import is_disk_full_error
     if is_disk_full_error(exc):
         raise exc
-    logger.debug(log_msg, exc_info=True)
+    logger.debug(log_msg, exc_info=exc)
 
 
 # Seed row fields copied from the parent transcript. display_kind/metadata: timeline markers ride as role=user;
@@ -773,6 +773,8 @@ def _persist_branch_seed(session: dict) -> None:
             # Bounded-chunk transactions (see #23254): a branch seed can be hundreds of rows; chunking keeps
             # each BEGIN IMMEDIATE short so concurrent writers aren't starved.
             batch = persistence.messages.append_batch(key, [_new_message(row) for row in seed], chunk_rows=500)
+            if session.get("parent_session_id") and (patch_cfg := getattr(persistence.sessions, "patch_model_config", None)):
+                patch_cfg(key, {"_fork_after_row_id": max((int(o.id) for o in batch.outcomes if o.id is not None), default=0)})
             for row, outcome in zip(seed, batch.outcomes):  # the row state the write gave each seed row
                 row.update({k: v for k, v in outcome.as_row_annotation().items() if v is not None})
             with session["history_lock"]:
@@ -1056,7 +1058,7 @@ def _install_session_cwd(session: dict, cwd: str) -> None:
     session.update(cwd=cwd, explicit_cwd=True, cwd_pinned=True, cwd_from_settle=False)
     _register_session_cwd(session)
     with contextlib.suppress(Exception):
-        from tools.terminal_tool_lifecycle import cleanup_vm
+        from terminal_backends.lifecycle import cleanup_vm
         cleanup_vm(session["session_key"])
 
 
@@ -1064,7 +1066,7 @@ def _install_session_cwd(session: dict, cwd: str) -> None:
 def _linked_codex_resume(thread_id: str, cwd: str, profile_home, *, override: bool, accept_native: bool = False):
     """Hold Codex's per-thread writer lock for one same-ID resume and its caller's durable work."""
     scope = {"profile_home": str(profile_home) if profile_home else None}
-    with _session_profile_runtime_scope(scope):
+    with _session_profile_runtime_scope(scope):  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
         from agent.transports.codex_app_server import CodexAppServerError
         from agent.transports.codex_app_server_session import CodexAppServerSession, CodexThreadResumeError
         from hermes_cli.codex_runtime_switch import get_configured_codex_binary
@@ -1230,7 +1232,7 @@ def _linked_codex_workspace_operation_lock(db, thread_id: str):
                 handle.flush()
             handle.seek(0)
             try:
-                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)  # ty: ignore[missing-attribute]  # Windows-only msvcrt lock API
             except OSError as exc:
                 handle.close()
                 if exc.errno in (errno.EACCES, errno.EDEADLK, errno.EAGAIN,
@@ -1255,7 +1257,7 @@ def _linked_codex_workspace_operation_lock(db, thread_id: str):
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
             elif msvcrt is not None:
                 handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)  # ty: ignore[missing-attribute]  # Windows-only msvcrt lock API
         except OSError:
             pass
         finally:

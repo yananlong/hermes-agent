@@ -70,6 +70,20 @@ def test_every_agent_reports_a_missing_store_without_failing_the_others(homes):
         assert row["continue_status"]["reason_code"] == cap.REASON_STORE_MISSING
 
 
+def test_corrupt_profile_config_does_not_break_host_capability_status(homes, monkeypatch):
+    from hermes_cli import config as config_module
+
+    def unreadable_config():
+        raise config_module.InvalidUserConfigError("bad user YAML")
+
+    monkeypatch.setattr(config_module, "load_config", unreadable_config)
+    result = cap.host_capabilities(host="gw.example")
+
+    assert [row["agent"] for row in result["agents"]] == ["codex", "claude", "mistral"]
+    assert all(row["store"]["reason_code"] == cap.REASON_STORE_MISSING
+               for row in result["agents"])
+
+
 def test_present_store_is_available_and_enumerable(installed):
     store = cap.store_capability("claude", host="gw.example")
     assert store == {"available": True, "readable": True, "reason_code": None, "reason": None}

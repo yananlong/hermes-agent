@@ -103,7 +103,7 @@ The kanban tools are gated by `HERMES_KANBAN_TASK` env var the dispatcher sets �
 
 ### Cron jobs
 
-**Not specifically tested.** Cron jobs run via `cronjob` → `AIAgent.run_conversation`, the same code path as the CLI. If the cron job's config has `openai_runtime: codex_app_server` it'll run on codex. The same tool-availability rules apply — codex built-ins + plugins + MCP callback work, agent-loop tools (delegate_task, memory, session_search, todo) don't. If your cron job relies on those, scope the cron to a profile that uses the default runtime.
+**Not specifically tested.** Cron jobs run via `cronjob` → `AIAgent.run_conversation`, the same code path as the CLI. If the cron job's config has `openai_runtime: codex_app_server` it'll run on codex. The same tool-availability rules apply — codex built-ins + plugins + MCP callback work, agent-loop tools (delegate_task, memory, session_search, todo) don't. If your cron job relies on those, scope the cron to an agent that uses the default runtime.
 
 ## Trade-offs
 
@@ -369,18 +369,18 @@ hermes -p work codex-runtime migrate    # a named profile's mcp_servers
 
 This is the same migration `/model --runtime codex_app_server` runs; it is idempotent, writes atomically, and exits non-zero when the report contains errors. It writes `$CODEX_HOME/config.toml` when `CODEX_HOME` is set (see below), otherwise `~/.codex/config.toml`.
 
-## Multi-profile / multi-tenant setups
+## Multi-agent / multi-tenant setups {#multi-profile--multi-tenant-setups}
 
-When Hermes runs in its launch profile, the Codex subprocess uses `~/.codex/` unless `CODEX_HOME` is set. A routed secondary profile must set its own `CODEX_HOME`; Hermes refuses to start Codex for that profile without one because the shared home can contain account-wide Codex history. This keeps native Codex threads and credentials scoped to the profile being served.
+When Hermes runs in its launch agent, the Codex subprocess uses `~/.codex/` unless `CODEX_HOME` is set. A routed secondary agent must set its own `CODEX_HOME`; Hermes refuses to start Codex for that agent without one because the shared home can contain account-wide Codex history. This keeps native Codex threads and credentials scoped to the agent being served.
 
-Set `CODEX_HOME` explicitly for each secondary profile, ideally to a directory under that profile's `HERMES_HOME`:
+Set `CODEX_HOME` explicitly for each secondary agent, ideally to a directory under that agent's `HERMES_HOME`:
 
 ```bash
 # Put this in the work profile's .env:
 CODEX_HOME=~/.hermes/profiles/work/codex
 ```
 
-You'll need to run `codex login` once with that `CODEX_HOME` set so OAuth tokens land in the profile-scoped location. After that, Hermes can safely use that profile's Codex state.
+You'll need to run `codex login` once with that `CODEX_HOME` set so OAuth tokens land in the agent-scoped location. After that, Hermes can safely use that agent's Codex state.
 
 Hermes does not create a new Codex home or move existing auth automatically. The launch profile keeps the existing `~/.codex/` behavior; routed profiles require an explicit path so one profile cannot read another profile's Codex threads.
 

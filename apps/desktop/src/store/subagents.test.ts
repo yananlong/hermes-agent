@@ -190,6 +190,54 @@ describe('subagent store', () => {
     expect(item?.stream.find(e => e.kind === 'summary')?.text).toBe('search complete')
   })
 
+  it('keeps verbatim reasoning per child, separate from reply preview, and bounds retained text', () => {
+    upsertSubagent('s1', { goal: 'first', status: 'running', subagent_id: 'a', task_index: 0 }, true, 'subagent.start')
+    upsertSubagent('s1', { goal: 'second', status: 'running', subagent_id: 'b', task_index: 1 }, true, 'subagent.start')
+    upsertSubagent('s1', { subagent_id: 'a', task_index: 0, text: '  first line\n' }, false, 'subagent.reasoning')
+    upsertSubagent('s1', { subagent_id: 'a', task_index: 0, text: ' reply preview ' }, false, 'subagent.thinking')
+    upsertSubagent('s1', { subagent_id: 'b', task_index: 1, text: 'other child' }, false, 'subagent.reasoning')
+    upsertSubagent('s1', { subagent_id: 'a', task_index: 0, text: '\tsecond line  ' }, false, 'subagent.reasoning')
+
+    const first = listFor('s1').find(item => item.id === 'a')
+    const second = listFor('s1').find(item => item.id === 'b')
+    expect(first?.reasoning).toBe('  first line\n\tsecond line  ')
+    expect(first?.stream.find(entry => entry.kind === 'thinking')?.text).toBe('reply preview')
+    expect(first?.stream.some(entry => entry.text.includes('first line'))).toBe(false)
+    expect(second?.reasoning).toBe('other child')
+
+    upsertSubagent('s1', { subagent_id: 'a', task_index: 0, text: 'x'.repeat(9000) }, false, 'subagent.reasoning')
+    const bounded = listFor('s1').find(item => item.id === 'a')
+    expect(bounded?.reasoning).toHaveLength(8 * 1024)
+    expect(bounded?.reasoning?.endsWith('x'.repeat(8 * 1024))).toBe(true)
+    expect(bounded?.reasoningTruncated).toBe(true)
+  })
+
+  it('renders a tool call as a readable label and keeps the structured arguments out of the row', () => {
+    upsertSubagent('s1', { goal: 'inspect', status: 'running', subagent_id: 'a', task_index: 0 }, true, 'subagent.start')
+    upsertSubagent(
+      's1',
+      {
+        subagent_id: 'a',
+        task_index: 0,
+        tool_args: { path: 'src/app.ts', pattern: 'subagent' },
+        tool_call_id: 'c1',
+        tool_name: 'search_files',
+        tool_preview: 'subagent in src/app.ts'
+      },
+      false,
+      'subagent.tool'
+    )
+
+    const row = listFor('s1').find(item => item.id === 'a')
+    const line = row?.stream.at(-1)
+    expect(line?.kind).toBe('tool')
+    // One readable label line — the argument object itself never reaches the view.
+    expect(line?.text).toBe('Search Files("subagent in src/app.ts")')
+    expect(line?.text).not.toContain('{')
+    expect(JSON.stringify(row)).not.toContain('tool_args')
+    expect(JSON.stringify(row)).not.toContain('[object Object]')
+  })
+
   it('prunes delegate fallback rows once native events arrive', () => {
     upsertSubagent('s1', { goal: 'fallback', status: 'running', subagent_id: 'delegate-tool:abc:0', task_index: 0 })
     upsertSubagent('s1', { goal: 'native', status: 'running', subagent_id: 'sa-0-xyz', task_index: 0 })

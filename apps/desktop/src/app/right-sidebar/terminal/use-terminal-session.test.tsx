@@ -94,7 +94,12 @@ vi.mock('@xterm/addon-webgl', () => ({
 vi.mock('./links', () => ({ terminalLinkHandler: {}, terminalWebLinksAddon: () => ({}) }))
 vi.mock('./buffer', () => ({ makeTerminalReader: () => () => '', registerTerminalReader: () => () => {} }))
 vi.mock('./terminal-context-menu', () => ({ registerTerminalContextMenu: () => () => {} }))
-vi.mock('./terminal-font', () => ({ prepareTerminalFontFamily: () => emulator.prepare() }))
+vi.mock('./terminal-font', () => ({
+  // The merged hook/mount paths call scaledTerminalFontSize() for the zoom-
+  // scaled size; the emulator's size ref stands in for the configured size.
+  prepareTerminalFontFamily: () => emulator.prepare(),
+  scaledTerminalFontSize: () => emulator.latestFontSizeRef.current
+}))
 vi.mock('./use-terminal-font', () => ({ useTerminalFontController: () => emulator }))
 vi.mock('@/themes/context', () => ({ useTheme: () => ({ renderedMode: 'dark', theme: {}, themeName: 'test' }) }))
 

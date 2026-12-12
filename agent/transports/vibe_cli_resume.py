@@ -21,7 +21,7 @@ and never writes its own copy of the turn:
   refuses surfaces as a ``Tool call denied: …`` warning instead of being approved from here.
 * subprocess hygiene — argv list only (never ``shell=True``), an absolute binary path resolved like
   ``hermes_cli.codex_runtime_switch.get_configured_codex_binary``, an explicit timeout, the whole
-  process group killed on timeout/cancel, stderr captured, and a missing or broken binary degraded to
+  process tree killed on timeout/cancel, stderr captured, and a missing or broken binary degraded to
   a typed :class:`VibeBinaryMissing` / :class:`VibeRunFailed` — never a crash and never a phantom
   session.
 
@@ -135,11 +135,11 @@ class VibeApprovalRequired(VibeRunFailed):
 
 
 class VibeRunTimeout(VibeResumeError):
-    """The turn exceeded the caller's timeout and the process group was killed."""
+    """The turn exceeded the caller's timeout and its owned process tree was killed."""
 
 
 class VibeRunCancelled(VibeResumeError):
-    """The caller cancelled the turn and the process group was killed."""
+    """The caller cancelled the turn and its owned process tree was killed."""
 
 
 class VibeOutputUnreadable(VibeResumeError):
@@ -296,7 +296,7 @@ def run_vibe_resume(*, binary: str, prompt: str, session_id: str, workdir: str |
                     env: Mapping[str, str] | None = None,
                     cancel_event: Any = None,
                     extra_args: Sequence[str] = ()) -> VibeRun:
-    """Spawn the resume turn and wait for it, killing the whole process group on timeout/cancel.
+    """Spawn the resume turn and wait for it, killing its whole process tree on timeout/cancel.
 
     Returns the :class:`VibeRun` for *any* exit code — :func:`raise_for_vibe_failure` turns a
     non-zero one into a typed refusal. Raises :class:`VibeBinaryMissing` when the binary cannot be
@@ -320,14 +320,17 @@ def run_vibe_resume(*, binary: str, prompt: str, session_id: str, workdir: str |
     spawn_kwargs.update(_spawn_isolation_kwargs())
     started = time.monotonic()
     try:
-        proc = subprocess.Popen(argv, **spawn_kwargs)  # argv list only: never shell=True
+        proc, job = _spawn_vibe(argv, spawn_kwargs)  # argv list only: never shell=True
     except FileNotFoundError as exc:
         raise VibeBinaryMissing(
             f"The Vibe CLI at {binary!r} could not be executed") from exc
     except OSError as exc:
         raise VibeResumeError(f"Could not start the Vibe CLI at {binary!r}: {exc}") from exc
 
-    stdout, stderr, timed_out, cancelled = _wait_for(proc, timeout, cancel_event)
+    try:
+        stdout, stderr, timed_out, cancelled = _wait_for(proc, timeout, cancel_event, job=job)
+    finally:
+        _close_job(job)
     duration = time.monotonic() - started
     if cancelled:
         raise VibeRunCancelled("The linked Vibe turn was cancelled",
@@ -341,16 +344,25 @@ def run_vibe_resume(*, binary: str, prompt: str, session_id: str, workdir: str |
                    pid=proc.pid)
 
 
-def _wait_for(proc: subprocess.Popen, timeout: float, cancel_event: Any):
+def _spawn_vibe(argv: Sequence[str], kwargs: dict[str, Any]) -> tuple[subprocess.Popen, Any]:
+    """Start Vibe in an owned tree, using a Windows Job Object where process groups do not exist."""
+    if os.name == "nt":
+        from hermes_cli.local_runtime.processes import spawn_server
+
+        return spawn_server(argv, owned=True, **kwargs)
+    return subprocess.Popen(argv, **kwargs), None
+
+
+def _wait_for(proc: subprocess.Popen, timeout: float, cancel_event: Any, *, job: Any = None):
     """Poll ``communicate`` in slices so cancellation is honored while the child runs."""
     deadline = time.monotonic() + float(timeout)
     while True:
         if cancel_event is not None and getattr(cancel_event, "is_set", None) is not None \
                 and cancel_event.is_set():
-            return (*_terminate(proc), False, True)
+            return (*_terminate(proc, job=job), False, True)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return (*_terminate(proc), True, False)
+            return (*_terminate(proc, job=job), True, False)
         try:
             stdout, stderr = proc.communicate(timeout=min(_POLL_SLICE_SECONDS, remaining))
             return stdout, stderr, False, False
@@ -358,12 +370,31 @@ def _wait_for(proc: subprocess.Popen, timeout: float, cancel_event: Any):
             continue
 
 
-def _terminate(proc: subprocess.Popen) -> tuple[str, str]:
-    """SIGTERM the child's process group, escalate to SIGKILL, and reap it."""
+def _terminate(proc: subprocess.Popen, *, job: Any = None) -> tuple[str, str]:
+    """Terminate the owned child tree and drain its pipes within bounded waits."""
+    if job is not None:
+        # Windows taskkill cannot walk descendants after the leader exits. The run-owned job
+        # reaches every descendant regardless of PPID and closes duplicated pipe handles too.
+        job.close()
+        try:
+            stdout, stderr = proc.communicate(timeout=_TERM_GRACE_SECONDS)
+            return stdout or "", stderr or ""
+        except subprocess.TimeoutExpired:
+            _signal_group(proc, getattr(signal, "SIGKILL", signal.SIGTERM))
+            try:
+                return proc.communicate(timeout=_TERM_GRACE_SECONDS)
+            except subprocess.TimeoutExpired:  # pragma: no cover - unkillable child
+                return "", ""
     if proc.poll() is not None:
-        stdout, stderr = proc.communicate()
-        return stdout or "", stderr or ""
-    _signal_group(proc, getattr(signal, "SIGTERM", signal.SIGINT))
+        try:
+            stdout, stderr = proc.communicate(timeout=_TERM_GRACE_SECONDS)
+            return stdout or "", stderr or ""
+        except subprocess.TimeoutExpired:
+            # The leader may have exited while a grandchild still holds its pipes. Its
+            # process group is still ours, so signal it even though poll() reaped the leader.
+            _signal_group(proc, getattr(signal, "SIGTERM", signal.SIGINT))
+    else:
+        _signal_group(proc, getattr(signal, "SIGTERM", signal.SIGINT))
     try:
         return proc.communicate(timeout=_TERM_GRACE_SECONDS)
     except subprocess.TimeoutExpired:
@@ -374,19 +405,37 @@ def _terminate(proc: subprocess.Popen) -> tuple[str, str]:
             return "", ""
 
 
+def _close_job(job: Any) -> None:
+    """Close the per-run Windows job, terminating any descendant still inside it."""
+    if job is not None:
+        job.close()
+
+
 def _signal_group(proc: subprocess.Popen, sig: int) -> None:
-    with suppress(ProcessLookupError, PermissionError, OSError, AttributeError):
-        if os.name == "posix":
-            os.killpg(os.getpgid(proc.pid), sig)
-        elif sig == getattr(signal, "SIGKILL", None):  # pragma: no cover - windows
-            proc.kill()
-        else:  # pragma: no cover - windows
-            proc.terminate()
+    """Signal the child's whole tree portably: ``kill_process_tree`` covers both platforms
+    (an unkillable-after-SIGKILL child is left to the caller's bounded ``communicate``).
+
+    On POSIX the child starts a new session, so its process group is its PID. If the leader
+    has already exited, signal that owned group directly: the process-tree helper can no longer
+    discover reparented children through it, and looking up a reaped PID risks targeting a later
+    process if the number has been reused.
+    """
+    from agent.deadline import kill_process_tree
+
+    if os.name == "posix" and proc.returncode is not None:
+        with suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(proc.pid, sig)  # windows-footgun: ok — guarded by os.name == "posix"
+        return
+    with suppress(ProcessLookupError, PermissionError, OSError):
+        signalled = kill_process_tree(proc.pid, sig=sig)
+        if os.name == "posix" and not signalled:
+            os.killpg(proc.pid, sig)  # windows-footgun: ok — guarded by os.name == "posix"
 
 
 def _spawn_isolation_kwargs() -> dict[str, Any]:
-    """Own process group on POSIX (so a kill takes the tree) / hidden console on Windows."""
+    """Use a private POSIX session or hide the Windows console; Windows tree ownership is a job."""
     if os.name == "posix":
+        # detached-spawn: ok — awaited child; a timeout/cancel kills its whole process group (_signal_group)
         return {"start_new_session": True}
     return {"creationflags": _hide_flags().get("creationflags", 0)}  # pragma: no cover - windows
 
@@ -395,7 +444,7 @@ def _hide_flags() -> dict[str, Any]:
     try:
         from hermes_cli._subprocess_compat import windows_hide_flags
         return {"creationflags": windows_hide_flags()}
-    except Exception:  # pragma: no cover - optional nicety
+    except ImportError:  # pragma: no cover - the compat module is part of every install
         return {}
 
 
@@ -518,7 +567,7 @@ def parse_vibe_output(stdout: str) -> VibeTurnOutput:
     if not entries:
         raise VibeOutputUnreadable("Vibe returned no message entries")
     if all(entry.created_at is not None for entry in entries):
-        entries.sort(key=lambda entry: entry.created_at)
+        entries.sort(key=lambda entry: entry.created_at if entry.created_at is not None else 0)
     turn_ids = [entry.turn_id for entry in entries if entry.turn_id]
     return VibeTurnOutput(entries=tuple(entries), session_ids=tuple(dict.fromkeys(session_ids)),
                           turn_id=turn_ids[-1] if turn_ids else None, shape=shape)

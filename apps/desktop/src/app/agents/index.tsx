@@ -41,7 +41,7 @@ function statusGlyph(status: SubagentStatus, a: Translations['agents']): ReactNo
     return <AlertCircle aria-label={a.failed} className="size-3.5 shrink-0 text-destructive" />
   }
 
-  return <CheckCircle2 aria-label={a.done} className="size-3.5 shrink-0 text-emerald-600/85 dark:text-emerald-400/85" />
+  return <CheckCircle2 aria-label={a.done} className="size-3.5 shrink-0 text-ds-success" />
 }
 
 const STREAM_TONE: Record<SubagentStreamEntry['kind'], string> = {
@@ -63,7 +63,7 @@ function streamGlyph(entry: SubagentStreamEntry): ReactNode {
   }
 
   if (entry.kind === 'summary') {
-    return <CheckCircle2 aria-hidden className="mt-0.5 size-3 shrink-0 text-emerald-600/85 dark:text-emerald-400/85" />
+    return <CheckCircle2 aria-hidden className="mt-0.5 size-3 shrink-0 text-ds-success" />
   }
 
   if (entry.kind === 'thinking') {
@@ -98,11 +98,11 @@ export function AgentsView({ onClose }: AgentsViewProps) {
 
   return (
     <Panel closeLabel={t.agents.close} onClose={onClose}>
+      <PanelHeader hideInClassic={!tree.length} subtitle={t.agents.subtitle} title={t.agents.title} />
       {tree.length === 0 ? (
         <PanelEmpty description={t.agents.emptyDesc} icon="hubot" title={t.agents.emptyTitle} />
       ) : (
         <>
-          <PanelHeader subtitle={t.agents.subtitle} title={t.agents.title} />
           <SubagentTree tree={tree} />
         </>
       )}
@@ -405,6 +405,20 @@ export function SubagentRow({ node, depth = 0, nowMs }: { node: SubagentNode; de
               rowKey={`${node.id}:${entry.kind}:${entry.at}`}
             />
           ))}
+        </div>
+      ) : null}
+
+      {open && node.reasoning ? (
+        <div className="grid min-w-0 gap-1 pl-6" data-selectable-text="true" data-slot="subagent-reasoning">
+          <p className="text-[0.58rem] font-medium tracking-wider text-muted-foreground/60 uppercase">
+            {t.settings.model.reasoning}
+          </p>
+          {node.reasoningTruncated ? (
+            <p className="text-[0.62rem] text-muted-foreground/65">{t.agents.transcriptTruncated}</p>
+          ) : null}
+          <pre className="max-h-[20vh] overflow-auto overscroll-y-auto whitespace-pre-wrap break-words font-mono text-[0.68rem] leading-relaxed text-muted-foreground/85">
+            {node.reasoning}
+          </pre>
         </div>
       ) : null}
 

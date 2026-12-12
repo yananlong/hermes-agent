@@ -417,7 +417,7 @@ def _compress_live_with_feedback(sid: str, session: dict, agent, arg: str, *, sn
         AGGRESSIVE_UNSUPPORTED, compress_now, parse_compress_args, render_compress_result)
     from agent.manual_compression_feedback import describe_compression_lock_skip, summarize_manual_compression
     from agent.model_metadata import estimate_request_tokens_rough
-    linked_kind = _session_linked_foreign_agent(session)
+    linked_kind = _session_linked_foreign_agent(session)  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
     linked = linked_kind is not None
     if linked:
         # Only a Codex thread exposes a compaction Hermes can drive; a linked Claude Code / Mistral

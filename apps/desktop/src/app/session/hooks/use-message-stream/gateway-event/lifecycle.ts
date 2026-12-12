@@ -1,10 +1,12 @@
-import type { GatewayEvent } from '@hermes/shared'
+import type { GatewayEvent, ProjectsChangedPayload, SessionsChangedPayload } from '@hermes/shared'
 import type { HermesSkin } from '@hermes/shared/skin'
 
 import { invalidateContextBreakdown } from '@/app/shell/hooks/use-context-breakdown'
 import { eventSourceMatchesOwner, gatewayEventSource } from '@/lib/replay-gap-owner'
 import { clearClarifyRequest } from '@/store/clarify'
+import { activeGatewayConnectionId } from '@/store/gateway'
 import {
+  noteChangeNoticeConnectionReady,
   noteGatewayReady,
   notifyCronChanged,
   notifyPairingChanged,
@@ -20,23 +22,88 @@ import { clearAllPrompts, clearApprovalRequest } from '@/store/prompts'
 import { markRuntimeGone } from '@/store/runtime-gone'
 import { getSessionOwnerHint, knownSessionOwner, ownerLookupSessionRows, requestSessionResume } from '@/store/session'
 import type { SessionOwnerScope } from '@/store/session-request-router'
-import { $sessionTiles, dropSessionState, sessionTileDelegate, unbindTileRuntime } from '@/store/session-states'
+import {
+  $sessionTiles,
+  dropSessionState,
+  patchSessionTile,
+  sessionTileDelegate,
+  unbindTileRuntime
+} from '@/store/session-states'
 // Leaf import (not the `@/themes` barrel) to avoid pulling the ThemeProvider
 // module graph into the gateway event hot path.
 import { ingestBackendSkin } from '@/themes/backend-sync'
 
 import type { GatewayEventContext } from './types'
 
-function onGatewayReady(ready: GatewayEvent<'gateway.ready'>['payload'], activeSource: boolean): void {
+function onGatewayReady(
+  ready: GatewayEvent<'gateway.ready'>['payload'],
+  activeSource: boolean,
+  connectionId: null | string
+): void {
   // Seed the active skin into the desktop theme registry without applying,
   // so a fresh connect never overrides the user's persisted desktop theme.
   ingestBackendSkin(ready?.skin, { apply: false })
   // Backends with the change watcher broadcast pet/cron/sessions change
   // events; consumers demote their legacy polls to slow backstops.
   setChangeEventsAvailable(Boolean(ready?.change_events))
+  noteChangeNoticeConnectionReady(connectionId, ready?.replay_epoch)
 
   if (activeSource) {
     noteGatewayReady() // the onboarding due check counts its way-out budget from here
+  }
+}
+
+function hasScopedNoticePayload(payload: unknown): boolean {
+  if (!payload || typeof payload !== 'object') {
+    return false
+  }
+
+  const record = payload as { changes?: unknown; profiles?: unknown }
+
+  return (
+    (Array.isArray(record.profiles) && record.profiles.length > 0) ||
+    (Array.isArray(record.changes) && record.changes.length > 0)
+  )
+}
+
+function routeScopedChangeNotice(
+  kind: 'projects.changed' | 'sessions.changed',
+  event: GatewayEvent,
+  payload: unknown,
+  activeSource: boolean
+): void {
+  const scoped = hasScopedNoticePayload(payload)
+  const eventConn = event.connectionId?.trim() || null
+
+  // Preserve legacy drop semantics for untagged non-active empty notices.
+  if (!activeSource && !eventConn && !scoped) {
+    return
+  }
+
+  const originConnectionId = eventConn ?? (activeSource ? activeGatewayConnectionId() : null)
+  const origin = {
+    connectionId: originConnectionId,
+    replayEpoch: event.replayEpoch ?? event.replay_epoch
+  }
+
+  if (!scoped && !activeSource && eventConn) {
+    // Secondary connection emitted a legacy empty `{}` notice: scope it to that
+    // connection/profile so it never triggers refreshes on the active connection.
+    const fallbackProfiles = event.profile?.trim() ? [event.profile.trim()] : null
+
+    if (kind === 'projects.changed') {
+      notifyProjectsChanged({ full_refresh: true, profiles: fallbackProfiles }, origin)
+    } else {
+      notifySessionsChanged({ full_refresh: true, profiles: fallbackProfiles }, origin)
+    }
+
+    return
+  }
+
+  if (kind === 'projects.changed') {
+    notifyProjectsChanged(payload as ProjectsChangedPayload | undefined, origin)
+  } else {
+    notifySessionsChanged(payload as SessionsChangedPayload | undefined, origin)
   }
 }
 
@@ -45,7 +112,9 @@ export function handleLifecycleEvent(ctx: GatewayEventContext): boolean {
   const { deps, event, payload, fromActiveSource } = ctx
 
   if (event.type === 'gateway.ready') {
-    onGatewayReady((event as GatewayEvent<'gateway.ready'>).payload, fromActiveSource())
+    const active = fromActiveSource()
+    const connId = event.connectionId?.trim() || (active ? activeGatewayConnectionId() : null)
+    onGatewayReady((event as GatewayEvent<'gateway.ready'>).payload, active, connId)
 
     return true
   }
@@ -74,11 +143,15 @@ export function handleLifecycleEvent(ctx: GatewayEventContext): boolean {
     return true
   }
 
+  if (event.type === 'sessions.changed' || event.type === 'projects.changed') {
+    routeScopedChangeNotice(event.type, event, payload, fromActiveSource())
+
+    return true
+  }
+
   if (
     event.type === 'pet.changed' ||
     event.type === 'cron.changed' ||
-    event.type === 'sessions.changed' ||
-    event.type === 'projects.changed' ||
     event.type === 'platforms.changed' ||
     event.type === 'pairing.changed'
   ) {
@@ -92,14 +165,10 @@ export function handleLifecycleEvent(ctx: GatewayEventContext): boolean {
         notifyPetChanged(payload as PetChangeMeta | undefined)
       } else if (event.type === 'cron.changed') {
         notifyCronChanged()
-      } else if (event.type === 'projects.changed') {
-        notifyProjectsChanged()
       } else if (event.type === 'platforms.changed') {
         notifyPlatformsChanged()
-      } else if (event.type === 'pairing.changed') {
-        notifyPairingChanged()
       } else {
-        notifySessionsChanged()
+        notifyPairingChanged()
       }
     }
 
@@ -217,9 +286,22 @@ function handleReplayGapEvent(ctx: GatewayEventContext): boolean {
   })
 
   if (tile) {
-    void sessionTileDelegate()
-      ?.resumeTile(tile.storedSessionId, { authoritativeSnapshot: true })
-      .catch(() => undefined)
+    const delegate = sessionTileDelegate()
+
+    void delegate?.resumeTile(tile.storedSessionId, { authoritativeSnapshot: true }).catch(error => {
+      const current = $sessionTiles.get().find(candidate => candidate.storedSessionId === tile.storedSessionId)
+
+      // A later route or reconnect may have rebound the tile while the
+      // snapshot was in flight. Only surface the failure on the binding that
+      // requested this recovery; stale failures must not mask newer history.
+      if (current?.runtimeId !== tile.runtimeId) {
+        return
+      }
+
+      patchSessionTile(tile.storedSessionId, {
+        error: error instanceof Error ? error.message : String(error)
+      })
+    })
   }
 
   return true

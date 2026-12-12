@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- the file sat at 1997 lines before the linked-turn boundary; the 19-line dispatch is its smallest correct form and splitting the turn loop is a separate refactor
 """The agent conversation loop — extracted from ``run_agent.AIAgent``.
 
 ``run_conversation(agent, ...)`` drives one user turn (model call, tool dispatch,
@@ -1007,6 +1008,9 @@ def _stored_prompt_matches_runtime(agent, prompt: str) -> bool:
     # prompt — so TERMINAL_CWD sessions are not falsely rejected.
     stored_cwd = runtime_host_value(prompt, "Current working directory")
     if stored_cwd and stored_cwd != str(resolve_agent_cwd()):
+        return False
+    from agent.user_device_prompt import stored_prompt_matches_device
+    if not stored_prompt_matches_device(agent, prompt):  # the user's computer was turned on/off or changed
         return False
     # Platform is deliberately NOT an identity field: a surface switch does not invalidate the
     # stored bytes, it only makes their interface section out of date, and that is corrected by

@@ -110,7 +110,9 @@ def _tool_summary(name: str, result: str, duration_s: float | None) -> str | Non
     if warning:
         return f"{warning}{suffix}"
     entry = _SUMMARY_COUNTERS.get(name)
-    n = entry[0](data) if entry else None
+    if entry is None:
+        return None
+    n = entry[0](data)
     return f"{entry[1]} {n} {entry[2] if n == 1 else entry[3]}{suffix}" if n is not None else None
 
 
@@ -468,8 +470,10 @@ _SUBAGENT_FIELDS = (
     ("toolsets", bool, _str_list), ("input_tokens", _not_none, _int_or_skip), ("output_tokens", _not_none, _int_or_skip),
     ("reasoning_tokens", _not_none, _int_or_skip), ("api_calls", _not_none, _int_or_skip),
     ("files_read", bool, _str_list), ("files_written", bool, _str_list), ("output_tail", bool, list),
-    ("tool_name", bool, str), ("text", bool, str), ("status", bool, str), ("summary", bool, str),
+    ("tool_name", bool, str), ("tool_call_id", bool, str), ("tool_args", bool, dict),
+    ("text", bool, str), ("status", bool, str), ("summary", bool, str),
     ("duration_seconds", _not_none, float),
+    ("is_error", _not_none, bool),
 )
 
 
@@ -478,11 +482,11 @@ def _subagent_payload(event_type: str, name: str | None, preview, kw: dict, *, s
     source = {**kw, "tool_name": name, "text": preview}
     for key, present, coerce in _SUBAGENT_FIELDS:
         if present(source.get(key)):
-            val = coerce(source[key])
+            val = coerce(source[key])  # ty: ignore[no-matching-overload]  # field coercer table, one constructor per row
             if val is not None:
                 payload[key] = val
-    # subagent.thinking's text is the child's chain of thought: with reasoning hidden the
-    # delegate card must not leak it, same policy as the child-mirror's reasoning.delta.
+    # ``subagent.thinking`` is the legacy activity-preview lane. Its text remains hidden
+    # with reasoning off for compatibility; real provider reasoning uses its own event.
     if event_type == "subagent.thinking" and not show_reasoning:
         payload.pop("text", None)
     if preview and event_type == "subagent.tool":
@@ -491,11 +495,26 @@ def _subagent_payload(event_type: str, name: str | None, preview, kw: dict, *, s
     return payload
 
 
-def _progress_subagent(sid: str, name: str, preview, kw, event_type):
-    payload = _subagent_payload(event_type, name, preview, kw, show_reasoning=bool(_session_show_reasoning(sid)))
-    # subagent.text is the child's per-token reply, relayed solely to feed a watch window's live mirror
-    # (keyed off the child sid); on the parent it's hundreds of ignored frames, so skip it.
-    if event_type != "subagent.text":
+def _progress_subagent(sid: str, name: str, preview, kw, event_type, args=None):
+    show_reasoning = bool(_session_show_reasoning(sid))  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
+    payload_kw = dict(kw)
+    if event_type == "subagent.tool" and isinstance(args, dict):
+        # tool_progress_callback receives the executor's already-redacted display args positionally.
+        payload_kw.setdefault("tool_args", args)
+    if event_type == "subagent.tool.completed" and "duration_seconds" not in payload_kw:
+        if payload_kw.get("duration") is not None:
+            payload_kw["duration_seconds"] = payload_kw["duration"]
+    payload = _subagent_payload(event_type, name, preview, payload_kw, show_reasoning=show_reasoning)
+    # The parent `/agents` and Desktop/Webapp panels consume real reasoning deltas as a
+    # child-scoped stream. Each frame keeps its original payload and order; visibility is
+    # checked per delta so a mid-turn display toggle applies immediately. Reply deltas stay
+    # exclusive to the child watch window.
+    if event_type == "subagent.reasoning":
+        if show_reasoning:
+            _emit(event_type, sid, payload)  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
+    elif event_type == "subagent.tool.completed":
+        _emit("subagent.tool.completed", sid, payload)  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
+    else:
         _emit(event_type, sid, payload)
     # The child runs under the PARENT's profile: the mirror and its liveness registry are scoped to
     # that home. A parent record already gone (close / WS orphan reap mid-turn) cannot be attributed
@@ -527,7 +546,7 @@ def _on_tool_progress(
     # Subagent lifecycle is application state (Desktop status stack, TUI spawn tree), not
     # tool-progress chrome: it must survive display.tool_progress=off like todo.updated does.
     if event_type.startswith("subagent."):
-        return _progress_subagent(sid, name, preview, _kwargs, event_type)
+        return _progress_subagent(sid, name, preview, _kwargs, event_type, _args)
     # No blanket tool_progress gate here: reasoning.available and moa.* are reasoning
     # content that follow display.show_reasoning in their own handlers.
     handler, requires = _PROGRESS_HANDLERS.get(event_type, (None, None))

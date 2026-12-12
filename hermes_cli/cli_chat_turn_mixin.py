@@ -350,7 +350,7 @@ class CLIChatTurnMixin:
             _img_provider = (_split_model_config_default(self.provider)[1]
                              if isinstance(self.provider, dict) else str(self.provider or ""))
             _img_mode = decide_image_input_mode_for_agent(
-                self.agent, _img_provider.strip(), _img_model.strip(), load_config(),
+                self.agent, _img_provider.strip(), _img_model.strip(), load_config(),  # ty: ignore[missing-attribute]  # attribute on the composed CLI class
                 requested_provider=(self.requested_provider or "").strip(),
             )
         except Exception as _img_exc:
@@ -751,6 +751,8 @@ class CLIChatTurnMixin:
         if _show_interrupt_marker:
             with _suspend_output_history():
                 _cprint(f"\n{_DIM}{t('cli.chat.interrupted_marker')}{_RST}")
+        if turn.result and turn.result.get("storage_warning"):
+            _cprint(f"\n⚠ {turn.result['storage_warning']}")
         # Focus view: "⋯ N tool lines hidden" after the answer; resets the counter.
         try:
             self._emit_focus_recovery_line()

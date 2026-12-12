@@ -54,8 +54,9 @@ _CURSOR_MAX_CHARS = 1024
 _INT_MAX = 2 ** 63
 # Reads retried while a page's read transaction ends early (each attempt is one bounded page).
 _STABLE_READS = 4
+_CODEX_NATIVE_ROW_ID_MAX_CHARS = 128
 TRANSCRIPT_FIELDS = frozenset({'session_id', 'profile', 'subagent_id', 'codex_subagent_thread_id',
-                               'cursor', 'limit', 'order', 'inline_images'})
+                               'cursor', 'limit', 'order', 'inline_images', 'include_tool_results'})
 
 
 def handlers(connection):
@@ -139,9 +140,9 @@ def _decode_cursor(cursor, binding):
 def _lineage_window(store, target, latest, after, count, lineage):
     """A rotated lineage: the one display dedupe over every segment (``messages.display_generations``, as a
     resume shows it), keyed by first durable id. The page starts next to the row the cursor names,
-    wherever a compaction since moved it. The last part is the rows before the window."""
+    wherever a compaction since moved it. The last part is the row ids before the window. Only the window's
+    ``PagedMessage``s are converted back with ``as_openai_message``."""
     generations = store.messages.display_generations(target, lineage)
-    rows = [paged.message.as_openai_message() for paged in generations]
     keys = [(int(paged.durable_id),) * 2 for paged in generations]
     durable = [key[1] for key in keys]
     exact = None if after is None else next((index for index, key in enumerate(durable) if key == after[1]), None)
@@ -153,11 +154,21 @@ def _lineage_window(store, target, latest, after, count, lineage):
             (index for index, key in enumerate(durable) if key >= after[1]), len(keys))
         start = max(0, end - count)
         window = keys[start:end]
-        return rows[start:end], window, start > 0, window[0] if window else None, rows[:start]
+        return _messages(generations[start:end]), window, start > 0, window[0] if window else None, _row_ids(generations[:start])
     start = 0 if after is None else exact + 1 if exact is not None else next(
         (index for index, key in enumerate(durable) if key > after[1]), len(keys))
     window = keys[start:start + count]
-    return rows[start:start + count], window, start + count < len(rows), window[-1] if window else None, rows[:start]
+    return (_messages(generations[start:start + count]), window, start + count < len(keys),
+            window[-1] if window else None, _row_ids(generations[:start]))
+
+
+def _messages(generations):
+    return [paged.message.as_openai_message() for paged in generations]
+
+
+def _row_ids(generations):
+    """The ``_row_id`` each message's dict would carry (``as_openai_message`` writes it only when set)."""
+    return [int(paged.message.row_id) for paged in generations if paged.message.row_id]
 
 
 def _segment_window(store, segment, latest, after, count):
@@ -217,8 +228,7 @@ def _window(store, target, latest, after, count, lineage, whole=None):
     if whole is None:
         whole = _whole_lineage(store, target, lineage)
     if whole:
-        *window, prior = _lineage_window(store, target, latest, after, count, lineage)
-        ids = [row['_row_id'] for row in prior if type(row.get('_row_id')) is int]
+        *window, ids = _lineage_window(store, target, latest, after, count, lineage)
         return (*window, lineage, lambda candidates: shown_occurrences(
             message for messages in handoff_rows(store, ids, lineage).values() for message in messages))
     *window, start = _segment_window(store, target, latest, after, count)
@@ -284,6 +294,12 @@ def _bounded(message, budget):
     marked ``truncated``. Every other field (reasoning, tool arguments, metadata) is dropped."""
     text = next((message[key] for key in ('text', 'content') if isinstance(message.get(key), str)), '')
     kept = {key: message[key] for key in _BOUNDED_KEYS if message.get(key) is not None}
+    native_row_id = message.get('codex_native_row_id')
+    if (isinstance(native_row_id, str) and native_row_id.startswith('codex:')
+            and 6 < len(native_row_id) <= _CODEX_NATIVE_ROW_ID_MAX_CHARS):
+        # Native transcript readers use this opaque key to reconcile page rows. Require its prefix
+        # and a short value so malformed stored data cannot defeat the page byte bound.
+        kept['codex_native_row_id'] = native_row_id
     kept['truncated'] = True
     chars = len(text)
     while True:
@@ -367,7 +383,8 @@ def _entries(rows, handoffs, chosen):
             for index, slot in sorted(chosen)]
 
 
-def read_page(store, target, order, after, limit, *, profile_home, inline_images=False, lineage=None, whole=None):
+def read_page(store, target, order, after, limit, *, profile_home, inline_images=False,
+              include_tool_results=False, lineage=None, whole=None):
     """``(projected rows, next key, through)`` of one page, the rows in display order either way;
     *through* is the highest stored row id the page read. At most *limit* rows, handoff rows included,
     plus the tool results that stay with their call. A window whose rows all project to nothing (hidden
@@ -389,7 +406,8 @@ def read_page(store, target, order, after, limit, *, profile_home, inline_images
             entries = _entries(rows, handoffs, items[:taken])
             shown = [row for kind, row in entries if kind == ROW_KIND_MESSAGE]
             return project_entries(entries, lambda marked: display_projection(
-                _call_context(store, shown, segments) + marked, profile_home, image_urls=inline_images))
+                _call_context(store, shown, segments) + marked, profile_home, image_urls=inline_images,
+                include_tool_results=include_tool_results))
         projected, taken = _fit(project, roles, latest, _take(roles, latest, limit))
         through = max([through, *(rows[index]['_row_id'] for index, _ in items[:taken]
                                   if isinstance(rows[index].get('_row_id'), int))])
@@ -474,38 +492,44 @@ def _unproven(store, target, lineage, order, limit, result, whole, page):
     return rows, key, (target, through, _UNPROVEN_STATE), True, whole
 
 
-def read_transcript(store, target, lineage, binding, held, limit, *, profile_home, inline_images):
+def read_transcript(store, target, lineage, binding, held, limit, *, profile_home, inline_images,
+                    include_tool_results=False):
     """The reply fields ``rows``, ``next_cursor`` and ``reset`` of one page of physical *target*."""
     rows, key, poll, reset, whole = _poll(store, target, lineage, binding[2], held, limit,
-                                          profile_home=profile_home, inline_images=inline_images)
+                                          profile_home=profile_home, inline_images=inline_images,
+                                          include_tool_results=include_tool_results)
     next_cursor = _encode_cursor(binding, key, poll, whole) if key is not None or binding[2] == 'oldest' else None
     return {'rows': rows, 'next_cursor': next_cursor, 'reset': reset}
 
 
 def _transcript_params(params):
-    """``(limit, order, inline_images, subagent_id, codex_child_id, cursor)`` of a valid request."""
+    """``(limit, order, inline_images, subagent_id, codex_child_id, cursor, full_tool_results)`` of a valid request."""
     if set(params) - TRANSCRIPT_FIELDS or not isinstance(params.get('session_id'), str) or not params['session_id']:
         raise AuthorityRefusal('invalid_params')
     limit, cursor = params.get('limit', 100), params.get('cursor')
     subagent_id, codex_child_id = params.get('subagent_id'), params.get('codex_subagent_thread_id')
     order, inline_images = params.get('order', 'oldest'), params.get('inline_images', False)
+    include_tool_results = params.get('include_tool_results', False)
     if (type(limit) is not int or not 1 <= limit <= MAX_PAGE_ROWS or not isinstance(cursor, (str, type(None)))
             or order not in ('oldest', 'latest') or type(inline_images) is not bool
+            or type(include_tool_results) is not bool
             or not (subagent_id is None or (isinstance(subagent_id, str) and subagent_id))
             or not (codex_child_id is None or (isinstance(codex_child_id, str) and 0 < len(codex_child_id) <= 64))
-            or (subagent_id is not None and codex_child_id is not None)):
+            or (subagent_id is not None and codex_child_id is not None)
+            or (include_tool_results and subagent_id is None)):
         raise AuthorityRefusal('invalid_params')
-    return limit, order, inline_images, subagent_id, codex_child_id, cursor
+    return limit, order, inline_images, subagent_id, codex_child_id, cursor, include_tool_results
 
 
 async def transcript(connection, ref, params):
-    limit, order, inline_images, subagent_id, codex_child_id, cursor = _transcript_params(params)
+    limit, order, inline_images, subagent_id, codex_child_id, cursor, include_tool_results = _transcript_params(params)
     bound_child = f'codex:{codex_child_id}' if codex_child_id is not None else subagent_id
     binding = (ref.session_id, bound_child, order)
     if subagent_id is not None:
         held = None if cursor is None else _decode_cursor(cursor, binding)
         from gateway.session_transcript_subagent import subagent_transcript
-        return await subagent_transcript(connection, ref, params, binding, held, limit, inline_images)
+        return await subagent_transcript(connection, ref, params, binding, held, limit, inline_images,
+                                         include_tool_results)
     target = _readable_target(connection, ref, params)
     authority = connection.authority
 

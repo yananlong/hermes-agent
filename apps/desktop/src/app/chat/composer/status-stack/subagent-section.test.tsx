@@ -31,7 +31,7 @@ it('shows live work only from the composer session and keeps it hidden after col
   upsertSubagent('owner', { subagent_id: 'child-0', text: 'Reading actual source' }, false, 'subagent.progress')
 
   const view = render(
-    <MemoryRouter>
+    <MemoryRouter initialEntries={['/settings']}>
       <ComposerStatusStack queue={null} sessionId="owner" />
     </MemoryRouter>
   )
@@ -53,7 +53,7 @@ it('shows live work only from the composer session and keeps it hidden after col
   expect(screen.getByText('Task 4')).toBeTruthy()
   expect(screen.getByText('More progress')).toBeTruthy()
   view.rerender(
-    <MemoryRouter>
+    <MemoryRouter initialEntries={['/settings']}>
       <ComposerStatusStack queue={null} sessionId="empty" />
     </MemoryRouter>
   )
@@ -64,7 +64,7 @@ it('collapses a single worker and its selected detail using the caret, preservin
   upsertSubagent('owner', { subagent_id: 'child', goal: 'Single task' })
 
   const view = render(
-    <MemoryRouter>
+    <MemoryRouter initialEntries={['/settings']}>
       <ComposerStatusStack queue={null} sessionId="owner" />
     </MemoryRouter>
   )
@@ -84,10 +84,36 @@ it('collapses a single worker and its selected detail using the caret, preservin
   expect((screen.getByRole('textbox') as HTMLInputElement).value).toBe('Keep this draft')
 })
 
+it('shows the selected child’s exact reasoning progressively in its parent detail view', () => {
+  upsertSubagent('owner', { subagent_id: 'child', goal: 'Inspect source', status: 'running' })
+  upsertSubagent(
+    'owner',
+    { subagent_id: 'child', text: '  first thought\n\nsecond thought ' },
+    false,
+    'subagent.reasoning'
+  )
+
+  const view = render(
+    <MemoryRouter initialEntries={['/settings']}>
+      <ComposerStatusStack queue={null} sessionId="owner" />
+    </MemoryRouter>
+  )
+
+  fireEvent.click(screen.getByRole('button', { name: /1 Subagent/ }))
+  fireEvent.click(screen.getByRole('button', { name: /Inspect source/ }))
+  const reasoning = view.container.querySelector('[data-slot="subagent-reasoning"] pre')
+  expect(reasoning?.textContent).toBe('  first thought\n\nsecond thought ')
+
+  act(() =>
+    upsertSubagent('owner', { subagent_id: 'child', text: 'final delta' }, false, 'subagent.reasoning')
+  )
+  expect(reasoning?.textContent).toBe('  first thought\n\nsecond thought final delta')
+})
+
 it('retires the live frame only after every child settles, without depending on the parent busy state', () => {
   upsertSubagent('owner', { subagent_id: 'child', goal: 'Live task' })
   render(
-    <MemoryRouter>
+    <MemoryRouter initialEntries={['/settings']}>
       <ComposerStatusStack queue={null} sessionId="owner" />
     </MemoryRouter>
   )
@@ -95,4 +121,40 @@ it('retires the live frame only after every child settles, without depending on 
   expect(screen.getByText('Live task')).toBeTruthy()
   act(() => upsertSubagent('owner', { subagent_id: 'child', status: 'completed' }, false, 'subagent.complete'))
   expect(screen.queryByText('Live task')).toBeNull()
+})
+
+it('reveals a truncated subagent goal on hover without disturbing the row', () => {
+  vi.useFakeTimers()
+
+  try {
+    const goal = 'A subagent goal long enough that the composer rail has to ellipsize it'
+
+    upsertSubagent('owner', { goal, status: 'running', subagent_id: 'child-long' })
+
+    render(
+      <MemoryRouter initialEntries={['/settings']}>
+        <ComposerStatusStack queue={null} sessionId="owner" />
+      </MemoryRouter>
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: /1 Subagent/ }))
+
+    const goalEl = screen.getByText(goal)
+
+    Object.defineProperty(goalEl, 'scrollWidth', { configurable: true, value: 520 })
+    Object.defineProperty(goalEl, 'clientWidth', { configurable: true, value: 180 })
+
+    act(() => {
+      fireEvent.pointerEnter(goalEl)
+      vi.advanceTimersByTime(400)
+    })
+
+    expect(screen.getByRole('tooltip').textContent).toContain(goal)
+
+    // The row is still the activation target under the title's tip.
+    fireEvent.click(goalEl)
+    expect(screen.getByRole('textbox')).toBeTruthy()
+  } finally {
+    vi.useRealTimers()
+  }
 })

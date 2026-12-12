@@ -25,6 +25,7 @@ const _chatMessageFieldsExhaustive: {
 
 const COMPARED_FIELDS = [
   'rowId',
+  'nativeRowIds',
   'persistedTurn',
   'durableComplete',
   'recovered',
@@ -41,6 +42,9 @@ const COMPARED_FIELDS = [
   // Safety-refused display block — drives the greyed notice, so attaching or
   // changing it (resume replay) must repaint, like errorSurface.
   'contentRefused',
+  // The inline resend offer and its payload: a refresh that learns or loses it
+  // changes whether the notice is actionable.
+  'failedTurnRetry',
   'hidden',
   'branchGroupId',
   'interim',
@@ -97,6 +101,10 @@ export function chatPartsEquivalent(aPart: ChatMessage['parts'][number], bPart: 
   }
 
   if (aPart.timestamp !== bPart.timestamp || aPart.completedAt !== bPart.completedAt) {
+    return false
+  }
+
+  if (aPart.sourceNativeRowId !== bPart.sourceNativeRowId) {
     return false
   }
 
@@ -162,6 +170,13 @@ export function chatReactionsEquivalent(a: ChatMessage['reactions'], b: ChatMess
   )
 }
 
+function nativeRowIdsEquivalent(a: ChatMessage['nativeRowIds'], b: ChatMessage['nativeRowIds']): boolean {
+  const first = a ?? []
+  const second = b ?? []
+
+  return first.length === second.length && first.every((rowId, index) => rowId === second[index])
+}
+
 // Optional flags, unset meaning false. `interim` gates the action footer, so
 // flipping it must repaint (e.g. a previewed final settling onto a sealed
 // interim bubble restores the bar); `queuedTurnStarted` must reach the view's
@@ -190,6 +205,7 @@ export function chatMessagesEquivalent(a: ChatMessage, b: ChatMessage): boolean 
   if (
     a.id !== b.id ||
     a.rowId !== b.rowId ||
+    !nativeRowIdsEquivalent(a.nativeRowIds, b.nativeRowIds) ||
     !persistedTurnsEquivalent(a.persistedTurn, b.persistedTurn) ||
     a.role !== b.role ||
     a.durableComplete !== b.durableComplete ||

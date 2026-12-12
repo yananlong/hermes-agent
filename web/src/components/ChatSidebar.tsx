@@ -50,7 +50,13 @@ import {
   isEventsFeedMessage,
   shouldRetryEventsClose
 } from '@/lib/events-reconnect'
-import { credentialWarning, sidecarErrorMessage } from '@/lib/chat-sidebar-banner'
+import {
+  credentialWarning,
+  isSidecarRelayMessage,
+  sidecarErrorMessage,
+  sidecarRelayCloseMessage
+} from '@/lib/chat-sidebar-banner'
+import { sidecarNeedsSession } from '@/lib/chat-sidebar-session'
 import { titleFromSessionInfoPayload } from '@/lib/chat-title'
 
 import { cn } from '@/lib/utils'
@@ -134,6 +140,12 @@ export function sidecarSessionCreateParams(profile?: string): Record<string, unk
     source: 'tool',
     ...(profile ? { profile } : {})
   }
+}
+
+/** The model-picker button's tooltip: a linked row's model is owned by the native tool. */
+function modelButtonTitle(readOnly: boolean, modelName: string, linkedLabel: string): string {
+  if (readOnly) return linkedLabel
+  return modelName === '—' ? 'switch model' : modelName
 }
 
 export function ChatSidebar({
@@ -240,7 +252,9 @@ export function ChatSidebar({
     queueMicrotask(() => {
       if (cancelled) return
       setInfo({})
-      setError(null)
+      // An automatic redial keeps the relay's reconnect explanation up until
+      // the socket opens or the budget runs out; any other banner is cleared.
+      setError(current => (isSidecarRelayMessage(current) ? current : null))
     })
     const offState = gw.onState(setState)
 
@@ -290,6 +304,9 @@ export function ChatSidebar({
           clearTimeout(redialTimer);
           redialTimer = null;
         }
+        setError((current: string | null) =>
+          isSidecarRelayMessage(current) ? null : current,
+        );
         if (healthyOpenTimer) {
           clearTimeout(healthyOpenTimer);
         }
@@ -318,6 +335,10 @@ export function ChatSidebar({
       if (cancelled || redialTimer) {
         return;
       }
+      const relayMessage = sidecarRelayCloseMessage(
+        gw.lastSocketClose?.code,
+        gw.lastSocketClose?.reason,
+      );
       // The attempt counter lives in a ref: each redial rebuilds the client
       // and re-runs this effect, so a closure-local counter would reset and
       // the budget would never exhaust (#95951).
@@ -328,9 +349,18 @@ export function ChatSidebar({
         // within-budget drop).
         if (!sidecarGaveUpRef.current) {
           sidecarGaveUpRef.current = true;
-          setError((current) => current ?? SIDE_CAR_GAVE_UP_MESSAGE);
+          setError((current) =>
+            !current || isSidecarRelayMessage(current)
+              ? SIDE_CAR_GAVE_UP_MESSAGE
+              : current,
+          );
         }
         return;
+      }
+      if (relayMessage) {
+        setError((current) =>
+          !current || isSidecarRelayMessage(current) ? relayMessage : current,
+        );
       }
       const attempt = sidecarRedialAttemptRef.current;
       sidecarRedialAttemptRef.current += 1;
@@ -343,13 +373,27 @@ export function ChatSidebar({
       }, delayMs);
     });
 
+    // The first `gateway.ready` names the wire. A session authority (a backend
+    // that pipes this socket to the gateway) refuses the throwaway session below,
+    // and the badge needs only the open socket, so none is created there.
+    // The unsubscribe is kept for cleanup: a connection that fails before its
+    // ready frame must not leave the listener on the reused client.
+    let offReady = (): void => undefined
+    const ready = new Promise<boolean>(resolve => {
+      offReady = gw.on('gateway.ready', ev => {
+        offReady()
+        resolve(sidecarNeedsSession(ev.payload))
+      })
+    })
+
     // Create the sidecar session so the gateway surfaces session-scoped
     // signals (connection state, credential warnings). It's independent of the
     // PTY pane's session by design. The model picker no longer rides this
     // session — it writes config.yaml over REST — so we don't track its id.
     gw.connect()
-      .then(() => {
-        if (cancelled) {
+      .then(() => ready)
+      .then(needsSession => {
+        if (cancelled || !needsSession) {
           return
         }
         // close_on_disconnect: the gateway reaps this sidecar session (and its
@@ -377,6 +421,7 @@ export function ChatSidebar({
       offState()
       offSessionInfo()
       offError()
+      offReady()
       gw.close()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -568,7 +613,7 @@ export function ChatSidebar({
               'self-start normal-case tracking-normal text-sm font-medium',
               'hover:underline disabled:no-underline'
             )}
-            title={readOnly ? t.sessions.linkedResumeDisabled : modelName === '—' ? 'switch model' : modelName}
+            title={modelButtonTitle(readOnly, modelName, t.sessions.linkedResumeDisabled)}
           >
             <span className="flex min-w-0 max-w-full items-center gap-1">
               <span className="truncate">{modelLabel}</span>

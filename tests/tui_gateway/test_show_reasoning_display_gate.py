@@ -70,10 +70,26 @@ def test_child_mirror_skips_reasoning_delta_when_hidden(monkeypatch):
     )
 
     server._mirror_subagent_to_child(
-        "subagent.thinking", {"child_session_id": "child-key", "text": "delegated thought"}, None
+        "subagent.reasoning", {"child_session_id": "child-key", "text": "delegated reasoning"}, None
     )
 
     assert not any(event[0] == "reasoning.delta" for event in events)
+
+
+def test_child_mirror_keeps_reasoning_delta_when_shown(monkeypatch):
+    events = _capture(monkeypatch)
+    _session(monkeypatch, "child-sid", show_reasoning=True)
+    monkeypatch.setattr(
+        server, "_find_live_session_by_key", lambda key, _home: ("child-sid", {"agent": None, "show_reasoning": True})
+    )
+
+    server._mirror_subagent_to_child(
+        "subagent.reasoning", {"child_session_id": "child-key", "text": "delegated reasoning"}, None
+    )
+
+    assert [(e, p) for e, s, p in events if s == "child-sid"] == [
+        ("message.start", None), ("reasoning.delta", {"text": "delegated reasoning"}),
+    ]
 
 
 def test_hidden_reasoning_drops_completed_reasoning_block(monkeypatch):
@@ -201,7 +217,7 @@ def test_hidden_reasoning_drops_moa_status_lines_but_keeps_aggregating(monkeypat
     assert [event[0] for event in events] == ["moa.aggregating"]
 
 
-def test_hidden_reasoning_drops_subagent_thinking_text_on_parent(monkeypatch):
+def test_hidden_reasoning_drops_subagent_activity_preview_text_on_parent(monkeypatch):
     events = _capture(monkeypatch)
     _session(monkeypatch, "hide-sub", show_reasoning=False)
 
@@ -209,16 +225,42 @@ def test_hidden_reasoning_drops_subagent_thinking_text_on_parent(monkeypatch):
         "hide-sub",
         "subagent.thinking",
         "tool",
-        "the child's private chain of thought",
+        "the child's activity preview",
         None,
         child_session_id="child-key",
     )
 
     # The lifecycle frame still reaches the parent (the delegate card renders
-    # progress), but the child's reasoning text must not ride along.
+    # progress), while the activity-preview text follows the parent's display setting.
     assert [event[0] for event in events] == ["subagent.thinking"]
     assert "text" not in events[0][2]
     assert events[0][2]["child_session_id"] == "child-key"
+
+
+def test_parent_subagent_reasoning_stream_follows_its_display_gate(monkeypatch):
+    """The parent's subagent panel receives each real reasoning delta only while its own
+    display is enabled; text, whitespace, identity, and order survive unchanged."""
+    hidden = _capture(monkeypatch)
+    _session(monkeypatch, "parent-hidden", show_reasoning=False)
+    server._on_tool_progress(
+        "parent-hidden", "subagent.reasoning", None, "hidden delta", None,
+        child_session_id="child-key", subagent_id="child-id",
+    )
+    assert hidden == []
+
+    shown = _capture(monkeypatch)
+    _session(monkeypatch, "parent-shown", show_reasoning=True)
+    for delta in ("Check 12.18/2 ", "= 6.09 ✓\n"):
+        server._on_tool_progress(
+            "parent-shown", "subagent.reasoning", None, delta, None,
+            child_session_id="child-key", subagent_id="child-id",
+        )
+    assert [(event, sid) for event, sid, _ in shown] == [
+        ("subagent.reasoning", "parent-shown"), ("subagent.reasoning", "parent-shown"),
+    ]
+    assert [payload["text"] for _, _, payload in shown] == ["Check 12.18/2 ", "= 6.09 ✓\n"]
+    assert all(payload["child_session_id"] == "child-key" for _, _, payload in shown)
+    assert all(payload["subagent_id"] == "child-id" for _, _, payload in shown)
 
 
 def test_shown_reasoning_keeps_subagent_thinking_text(monkeypatch):

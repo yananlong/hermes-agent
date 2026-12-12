@@ -16,6 +16,7 @@ function view(): SessionView {
     kind: 'primary',
     $runtimeId: atom<string | null>(PARENT),
     $storedId: atom<string | null>(PARENT),
+    $transcriptStoredId: atom<string | null>(PARENT),
     $messages: atom<ChatMessage[]>([]),
     $busy: atom(false),
     $awaitingResponse: atom(false),

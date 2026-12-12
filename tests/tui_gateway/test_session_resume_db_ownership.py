@@ -32,6 +32,7 @@ import types
 
 import pytest
 
+from persistence.conversation.sessions import is_corrupt_model_config, parse_model_config
 from tui_gateway import server
 
 
@@ -63,8 +64,14 @@ class _RecordingDB:
         row = self.rows.get(target)
         if row is None:
             return None
-        return types.SimpleNamespace(**{"git_branch": None, "git_repo_root": None, **row},
-                                     as_session_row=lambda: dict(row))
+        record = types.SimpleNamespace(**{"git_branch": None, "git_repo_root": None, **row},
+                                       as_session_row=lambda: dict(row))
+        # The record shape a real store answers with: the row cell keeps its text while the record's
+        # ``model_config`` is the parsed mapping the resume's linked-thread reads dereference.
+        record.model_config = parse_model_config(row.get("model_config"))
+        record.model_config_json = row.get("model_config") if isinstance(row.get("model_config"), str) else None
+        record.model_config_corrupt = is_corrupt_model_config(row.get("model_config"))
+        return record
 
     def _read_resume_conversations(self, _target):
         if self.read_error is not None:

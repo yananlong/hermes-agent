@@ -287,7 +287,7 @@ def _create_session(rid, params: dict, *, copy_parent_history: bool = False) -> 
             # would mint a second Hermes conversation beside the native thread.
             from hermes_cli.foreign_linked_store import linked_foreign_kind, linked_foreign_label
             if kind := linked_foreign_kind(persistence, parent_session_id):
-                return _err(rid, 4008, f"Branching a linked {linked_foreign_label(kind)} thread is not supported")
+                return _err(rid, 4008, f"Branching a linked {linked_foreign_label(kind)} thread is not supported")  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
             try:
                 display_history = [m.as_openai_message() for m in
                                    persistence.messages.read_resume_conversations(parent_session_id).display]
@@ -315,7 +315,7 @@ def _create_session(rid, params: dict, *, copy_parent_history: bool = False) -> 
     now = time.time()
     with _sessions_lock:
         _sessions[sid] = {
-            "agent": None, "agent_error": None, "agent_ready": threading.Event(), "attached_images": [],
+            "agent": None, "agent_error": None, "agent_error_surface": None, "agent_ready": threading.Event(), "attached_images": [],
             "close_on_disconnect": _flag(params, "close_on_disconnect"),
             "active_session_lease": None,  # claimed lazily on the first turn (_ensure_active_session_slot)
             "cols": int(params.get("cols", 80)), "created_at": now, "edit_snapshots": {},
@@ -581,7 +581,7 @@ class _Resume:
             display, profile_home=self.profile_home, image_urls=self.inline_images)
 
     def read_history(self) -> tuple:
-        return read_resume_history(self, _session_profile_runtime_scope)
+        return read_resume_history(self, _session_profile_runtime_scope)  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
 
     def display_prefix(self) -> list:
         """Ancestor display rows (model-fed history drops a dangling tool-call tail — display keeps it)."""
@@ -856,8 +856,8 @@ def _resume_cold(ctx: _Resume) -> dict:
     sid, source, cwd = ctx.mint()
     try:
         history, display_history, raw_history = ctx.restore()
-    except Exception as e:
-        return _err(ctx.rid, 5000, resume_failed_message(e))
+    except Exception as e:  # health: allow BLE001 -- _resume_read_failure re-raises the typed refusal, else reports e
+        return _resume_read_failure(ctx, e)  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
     with _profile_build_scope(ctx.profile_home):
         overrides = _stored_session_runtime_overrides(ctx.found)
     record = ctx.record(source, cwd, history, overrides, display_history_prefix=ctx.display_prefix(),
@@ -887,8 +887,8 @@ def _resume_eager(ctx: _Resume) -> dict:
                 cwd_override=ctx.profile_resume_cwd or None,
                 context_cwd_is_launch_artifact=(source in _LAUNCH_CWD_NOT_A_WORKSPACE and not ctx.profile_resume_cwd),
                 auth_user_id=_transport_auth_user_id(current_transport()), **stored_runtime_overrides)
-        except Exception as e:
-            return _err(ctx.rid, 5000, resume_failed_message(e))
+        except Exception as e:  # health: allow BLE001 -- _resume_read_failure re-raises the typed refusal, else reports e
+            return _resume_read_failure(ctx, e)  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
     with _session_resume_lock:
         live = _find_live_session_by_key(ctx.target, ctx.profile_home)
         if live is not None:
@@ -919,7 +919,7 @@ def _resume_eager(ctx: _Resume) -> dict:
                 if ctx.profile_home is not None:
                     session["profile_home"] = str(ctx.profile_home)
                 session.update(display_history_prefix=display_history_prefix, active_session_lease=None)
-        except Exception as e:
+        except Exception as e:  # health: allow BLE001 -- drops the half-built session, then reports e to the client
             # _init_session registers _sessions[sid] BEFORE its first db read; left in place the fast path
             # would serve that dead session forever.
             if ctx.owns_db:
@@ -967,8 +967,8 @@ def _(rid, params: dict) -> dict:
         # A pointer row whose configuration cannot be read is a typed 4xxx refusal (the same one
         # session.history answers), not a -32603 internal error: nothing is broken server-side, and
         # what the user has to do is re-link the session.
-        logger.warning("session.resume: %s has an unreadable linked configuration", target)
-        return _linked_config_unreadable_error(rid)
+        logger.warning("session.resume: %s has an unreadable linked configuration", target)  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
+        return _linked_config_unreadable_error(rid)  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
     finally:
         # A dedicated profile store this resume still owns is released here; its handle beside it with it.
         if ctx.owns_db and ctx.db is not None:
@@ -983,34 +983,34 @@ def _(rid, params: dict, session: dict) -> dict:
         return _err(rid, 4009, "session busy")
     if not (raw := _str_param(params, "cwd")):
         return _err(rid, 4016, "cwd required")
-    if _session_is_codex_linked(session):
+    if _session_is_codex_linked(session):  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
         from tui_gateway.session_workdir import (
             LinkedCodexWorkspaceBusy, LinkedCodexWorkspaceError, LinkedCodexWorkspacePersistError,
         )
 
         lock = session.get("history_lock")
         if lock is None:
-            return _err(rid, 5000, "session lock unavailable")
+            return _err(rid, 5000, "session lock unavailable")  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
         with lock:
             if session.get("running"):
-                return _err(rid, 4009, "session busy")
-            with _session_db(session) as db:
+                return _err(rid, 4009, "session busy")  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
+            with _session_db(session) as db:  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
                 if db is None:
-                    return _db_unavailable_error(rid, code=5000)
+                    return _db_unavailable_error(rid, code=5000)  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
                 try:
-                    moved = _move_linked_codex_workspace(
+                    moved = _move_linked_codex_workspace(  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
                         db, session.get("session_key") or "", raw, session.get("profile_home"),
                         live_session=session,
                     )
                 except LinkedCodexWorkspaceBusy as e:
-                    return _err(rid, 4009, str(e))
+                    return _err(rid, 4009, str(e))  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
                 except LinkedCodexWorkspacePersistError as e:
-                    return _err(rid, 5007, str(e))
+                    return _err(rid, 5007, str(e))  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
                 except (LinkedCodexWorkspaceError, ValueError) as e:
                     return _err(rid, 4017, str(e))
         info = _cwd_info(session, moved["cwd"], branch=moved["branch"])
-        _emit("session.info", params.get("session_id", ""), info)
-        return _ok(rid, info)
+        _emit("session.info", params.get("session_id", ""), info)  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
+        return _ok(rid, info)  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
     try:
         cwd = _set_session_cwd(session, raw)
     except ValueError as e:
@@ -1866,7 +1866,7 @@ def _(rid, params: dict, session: dict) -> dict:
 
 @_session_method("session.history")
 def _(rid, params: dict, session: dict) -> dict:
-    return _session_history_result(rid, session)
+    return _session_history_result(rid, session)  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
 
 
 @_session_method("session.undo", live=True)
@@ -1939,8 +1939,8 @@ def _compress_live(rid, sid: str, session: dict, focus_topic: str) -> dict:
         after_tokens = _tokens(messages)
         agent = session["agent"]
         _sync_session_key_after_compress(sid, session)
-        if _session_is_codex_linked(session):
-            return _linked_compression_result(rid, session, agent, usage)
+        if _session_is_codex_linked(session):  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
+            return _linked_compression_result(rid, session, agent, usage)  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
         summary = summarize_manual_compression(before_messages, messages, before_tokens, after_tokens,
                                                compression_state=getattr(agent, "context_compressor", None))
         info = _session_info(agent, session)
@@ -1998,7 +1998,7 @@ def _(rid, params: dict, session: dict) -> dict:
     except ExportTooLarge as e:
         return _err(rid, 4131, str(e))
     except LinkedCodexExportUnavailable as e:
-        return _err(rid, 4133, str(e))
+        return _err(rid, 4133, str(e))  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
     except Exception:
         logger.warning("session.save: stored-session read failed; saving the in-memory history", exc_info=True)
         data = None

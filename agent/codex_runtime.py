@@ -682,7 +682,7 @@ def make_codex_app_server_event_bridge(agent) -> Callable[[dict], None]:
 
     # The session uses this hook after its poll loop exits, including timeout, cancellation and
     # transport failure paths that do not produce ``turn/completed``.
-    on_event.finish = finish  # type: ignore[attr-defined]
+    on_event.finish = finish  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]  # hook attached to the closure for the session poll loop
     return on_event
 
 
@@ -784,6 +784,7 @@ def _sync_linked_codex_model(agent, thread_id: str) -> None:
             if store is not None:
                 store.sessions.update_model(session_id, model)
             else:
+                assert callable(worker_update)
                 worker_update(session_id, model, thread_id)
             updated = reader(session_id)
         except Exception as exc:
@@ -882,7 +883,7 @@ def _codex_turn_service_tier(agent) -> str | None:
 def _request_codex_gateway_approval(command: str, description: str, *, allow_permanent: bool = False) -> str:
     """Forward one Codex approval to the session's existing interactive approval queue."""
     from agent.redact import redact_approval_display
-    from tools.approval_prompt import request_elicitation_consent
+    from approval.prompt import request_elicitation_consent
 
     verdict = request_elicitation_consent(
         redact_approval_display(command), redact_approval_display(description),
@@ -1563,7 +1564,7 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
     active_client = client or agent._ensure_primary_openai_client(reason="codex_stream_direct")
     max_stream_retries, model = 1, api_kwargs.get("model")
     # Accumulate streamed text so callers / compat shims can read it.
-    agent._codex_streamed_text_parts: list = []
+    agent._codex_streamed_text_parts = []
     # Retirement token for THIS request (installed by ``interruptible_api_call``). A watchdog that kills the
     # connection clears the agent-level token, so a worker still draining frames can tell it was retired.
     # ``None`` = no watchdog; every check passes.
@@ -1576,7 +1577,7 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
     # Delta-sink claim for the CURRENT physical attempt (None until the stream opens). A newer attempt that
     # claims the sink supersedes this token; that only silences OUR live callbacks — consumption continues,
     # because stopping here handed the gateway a "completed" response missing its tail (#69486).
-    writer_token = {"value": None, "raw_stream": None, "superseded_logged": False}
+    writer_token: dict[str, Any] = {"value": None, "raw_stream": None, "superseded_logged": False}
 
     def _request_is_current() -> bool:
         return request_token is None or getattr(agent, "_active_codex_stream_request_token", None) is request_token
@@ -1776,7 +1777,7 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
                     dict(api_kwargs), _open_codex_stream,
                     session_id=str(getattr(agent, "session_id", "") or ""),
                     name=str(getattr(agent, "provider", "") or "codex"), model_name=str(model or ""),
-                    finalizer=lambda: _consume_codex_event_stream(list(intercepted_events), model=model),
+                    finalizer=lambda: _consume_codex_event_stream(list(intercepted_events), model=str(model or "")),
                     on_stream_created=_codex_stream_created, on_chunk=intercepted_events.append,
                     chunk_adapter=lambda chunk: chunk,
                     completed_response_predicate=lambda r: bool(hasattr(r, "output") and not hasattr(r, "__iter__")),
@@ -1785,7 +1786,7 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
                     defer_logical_completion=True,
                 )
                 final = _consume_codex_event_stream(
-                    event_stream, model=model, on_text_delta=_fenced(_on_text_delta),
+                    event_stream, model=str(model or ""), on_text_delta=_fenced(_on_text_delta),
                     on_reasoning_delta=_live(agent._fire_reasoning_delta), on_commentary_message=on_commentary_message,
                     on_first_delta=_live(on_first_delta) if on_first_delta is not None else None,
                     on_event=_fenced(_on_event), interrupt_check=_interrupt_or_superseded,

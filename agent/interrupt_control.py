@@ -232,6 +232,12 @@ class InterruptControlMixin:
             _fence_cancel_before_commit(
                 _fence(), when_in_flight=False, failure_log="Compression hard-cancel fence admission failed"
             )
+            # A pending redirect is not a Stop: the correction is marked dropped so the
+            # authority's journal settles it (undelivered → back to the FIFO) instead of
+            # the words vanishing after their acknowledgement.
+            for ticket in vars(self).pop("_pending_redirect_tickets", []):
+                if ticket is not None:
+                    _steer_fates(self)[ticket] = False
             self._pending_redirect = None
 
         # Codex watches a private interrupt event rather than Hermes' per-thread flag.
@@ -291,6 +297,9 @@ class InterruptControlMixin:
             self._interrupt_message = self._tool_interrupt_reason = None
             getattr(self, "_hard_interrupt_requested", threading.Event()).clear()
             if not preserve_redirect:
+                for ticket in vars(self).pop("_pending_redirect_tickets", []):
+                    if ticket is not None:
+                        _steer_fates(self)[ticket] = False
                 self._pending_redirect = None
         self._interrupt_thread_signal_pending = False
         if self._execution_thread_id is not None:
@@ -320,11 +329,14 @@ class InterruptControlMixin:
         self._turn_user_intervened = True
         return True
 
-    def redirect(self, text: str) -> bool:
+    def redirect(self, text: str, *, ticket=None) -> bool:
         """Redirect the active turn without converting it into a new task: during a model request only that
         request is cancelled (completed messages kept, partial reasoning becomes assistant context, the
         correction is appended as a real user message, the loop retries); during tool execution it degrades
-        to ``steer()``; Codex app-server uses native ``turn/steer``. False when no live turn / empty text."""
+        to ``steer()``; Codex app-server uses native ``turn/steer``. False when no live turn / empty text.
+        ``ticket`` names a journaled correction (the authority's settlement seam): the buffer's
+        tickets are consumed by the iteration-start drain and marked dropped when a Stop or the
+        turn's end clears the buffer unread."""
         if not text or not text.strip():
             return False
         cleaned = text.strip()
@@ -338,6 +350,10 @@ class InterruptControlMixin:
                 accepted = bool(_native_steer(cleaned))
                 if accepted:
                     self._turn_user_intervened = True
+                    if ticket is not None:
+                        # The native steer was handed to the provider: its journal entry settles
+                        # as delivered, never requeued as a second prompt.
+                        _steer_fates(self)[ticket] = True
                 return accepted
             except Exception:
                 logger.debug("Codex app-server turn/steer failed", exc_info=True)
@@ -348,7 +364,7 @@ class InterruptControlMixin:
         # `sleep` poller, a build), so ask the tool workers to YIELD: terminal hands the live
         # process to the background registry and returns; tools that don't yield are unaffected.
         if getattr(self, "_executing_tools", False):
-            accepted = self.steer(cleaned)
+            accepted = self.steer(cleaned, ticket=ticket)
             if accepted:
                 tracker = getattr(self, "_tool_worker_threads", None)
                 tracker_lock = getattr(self, "_tool_worker_threads_lock", None)
@@ -369,6 +385,10 @@ class InterruptControlMixin:
             self._pending_redirect = (
                 f"{existing}\n\n[Additional user correction]\n{cleaned}" if existing else cleaned
             )
+            if ticket is not None:
+                tickets = vars(self).setdefault("_pending_redirect_tickets", [])
+                if ticket not in tickets:
+                    tickets.append(ticket)
             self._interrupt_requested = True
             self._interrupt_message = None
             self._turn_user_intervened = True
@@ -388,12 +408,44 @@ class InterruptControlMixin:
         with _ic_lock(self, "_pending_redirect_lock"):
             return bool(_ic_slot(self, "_pending_redirect_lock", "_pending_redirect"))
 
-    def _drain_pending_redirect(self) -> Optional[str]:
-        """Return and clear pending active-turn correction text."""
+    def _drain_pending_redirect(self, mark_consumed: bool = True) -> Optional[str]:
+        """Return and clear pending active-turn correction text. ``mark_consumed`` records every
+        buffered ticket as delivered (the caller applies the text to this turn); the one caller
+        that hands the text to a LATER seam (``apply_retry_restarts``'s redirect-cap hand-back)
+        passes False so the journaled correction still settles as undelivered."""
         with _ic_lock(self, "_pending_redirect_lock"):
             text = _ic_slot(self, "_pending_redirect_lock", "_pending_redirect")
             self._pending_redirect = None
+            tickets = vars(self).pop("_pending_redirect_tickets", [])
+        if mark_consumed:
+            for ticket in tickets:
+                if ticket is not None:
+                    _steer_fates(self)[ticket] = True
         return text
+
+    def withdraw_redirect(self, ticket) -> bool:
+        """Settle one journaled redirect by identity at the claim's settlement: True when the
+        buffer still held it (cleared now — the turn that would have applied it is over) or a
+        Stop dropped it unread; False once a drain consumed it, or for an unknown one."""
+        if ticket is None:
+            return False
+        with _ic_lock(self, "_pending_redirect_lock"):
+            tickets = vars(self).get("_pending_redirect_tickets") or []
+            if ticket in tickets:
+                vars(self).pop("_pending_redirect_tickets", None)
+                self._pending_redirect = None
+                _steer_fates(self)[ticket] = False
+                return True
+        consumed = _steer_fates(self).pop(ticket, True)
+        return consumed is False
+
+    def correction_consumed(self, ticket) -> Optional[bool]:
+        """Whether a drain handed this ticket's correction to the turn: True/False once its
+        fate is recorded, None when no drain ever saw it (never delivered, or an unjournaled
+        caller's ticket). Read-only: the settling consumer withdraws separately."""
+        if ticket is None:
+            return None
+        return vars(self).get("_steer_ticket_fates", {}).get(ticket)
 
     def _drain_pending_steer(self) -> Optional[str]:
         """Return the pending steer text (if any) and clear the slot; None when nothing is pending."""

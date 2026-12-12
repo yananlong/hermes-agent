@@ -155,6 +155,7 @@ def _restart_completed_failed_agent_build(sid: str, session: dict, failed_ready:
                 resume_overrides.pop("provider_override", None)
             session["resume_runtime_overrides"] = resume_overrides
         session["agent_error"] = None
+        session["agent_error_surface"] = None
         session["agent_ready"] = threading.Event()
         session.pop("agent_build_started", None)
         session.pop("_agent_build_thread", None)
@@ -288,7 +289,7 @@ def _apply_model_switch(
     persist_override: bool | None = None, count_switch: bool = True) -> dict:
     """``count_switch=False``: an internal swap (config adoption, MoA one-shot and its restore), not a
     user's /model pick, so it stays out of the shared-metrics switch count."""
-    _refuse_linked_model_switch(session)
+    _refuse_linked_model_switch(session)  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
     from hermes_cli.model_switch import parse_model_switch_args, switch_model
     if parsed_flags is None:
         parsed_flags = parse_model_switch_args(raw_input)

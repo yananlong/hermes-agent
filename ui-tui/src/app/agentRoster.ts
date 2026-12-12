@@ -22,6 +22,60 @@ export function applyAgentSnapshot(sid: string | null, data: SubagentListRespons
   }
 }
 
+const KNOWN_STATUSES: ReadonlySet<string> = new Set([
+  'completed',
+  'error',
+  'failed',
+  'interrupted',
+  'queued',
+  'running',
+  'timeout'
+])
+
+/** A stored row's wire status into the roster vocabulary; an unknown or missing
+ * value still names a child that stopped, so it reads `completed`. */
+const storedStatus = (raw: string | null | undefined): SubagentProgress['status'] =>
+  typeof raw === 'string' && KNOWN_STATUSES.has(raw) ? (raw as SubagentProgress['status']) : 'completed'
+
+/** One `subagent.list` `stored` row as a roster row: identity, nesting, label, model
+ * and the root-to-tip duration the durable markers give it. */
+const storedRow = (s: NonNullable<SubagentListResponse['stored']>[number], index: number): SubagentProgress => {
+  const started = typeof s.started_at === 'number' ? s.started_at : undefined
+  const ended = typeof s.ended_at === 'number' ? s.ended_at : undefined
+
+  return {
+    depth: s.depth ?? 0,
+    delegationId: s.delegation_id ?? undefined,
+    durationSeconds: started != null && ended != null ? Math.max(0, ended - started) : undefined,
+    goal: s.goal || 'subagent',
+    id: s.subagent_id,
+    index,
+    model: s.model ?? undefined,
+    notes: [],
+    parentId: s.parent_id ?? null,
+    startedAt: started != null ? started * 1000 : undefined,
+    status: storedStatus(s.status),
+    summary: undefined,
+    taskCount: 1,
+    thinking: [],
+    toolCount: 0,
+    tools: []
+  }
+}
+
+/** Merge the durable `stored` rows beside the live ones; a child the live roster or the
+ * turn events already name keeps that richer row and is never repeated. */
+const mergeStoredRows = (
+  merged: Map<string, SubagentProgress>,
+  stored: SubagentListResponse['stored']
+): void => {
+  for (const [index, s] of stored?.entries() ?? []) {
+    if (!merged.has(s.subagent_id)) {
+      merged.set(s.subagent_id, storedRow(s, index))
+    }
+  }
+}
+
 export function mergeAgentRoster(events: SubagentProgress[], data: SubagentListResponse): SubagentProgress[] {
   const merged = new Map(events.map(s => [s.id, s]))
 
@@ -46,6 +100,13 @@ export function mergeAgentRoster(events: SubagentProgress[], data: SubagentListR
       tools: previous?.tools.length ? previous.tools : s.last_tool ? [s.last_tool] : []
     })
   }
+
+  // Stored rows: the durable roster of children this conversation already ran
+  // (gateway/subagent_stored_roster.py). After a restart or renderer reload the
+  // live registry and the in-process turn events are empty, so these rows are
+  // the only way a reopened parent can still find and reopen a finished child
+  // — Enter opens the same authorized `session.transcript(subagent_id)` chat.
+  mergeStoredRows(merged, data.stored)
 
   // Async records are completion units, not agents. Independent completions can
   // give them different IDs from the actual children; never invent extra rows.

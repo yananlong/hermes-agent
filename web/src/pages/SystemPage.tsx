@@ -60,8 +60,6 @@ import {
 } from "@/lib/shared-gateway";
 import type {
   StatusResponse,
-  MemoryStatus,
-  MemoryProviderInfo,
   CredentialPoolProvider,
   CheckpointsResponse,
   HooksResponse,
@@ -73,6 +71,7 @@ import type {
   DebugShareResponse,
   GatewayMigratePlan,
 } from "@/lib/api";
+import type { MemoryProviderInfo, MemoryStatus } from "@/lib/api-memory";
 import { apiErrorFromResponse, errorMessage } from "@/lib/api-error";
 
 function formatBytes(n: number): string {

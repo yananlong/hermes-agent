@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -28,6 +29,7 @@ SESSION_ID = "2c3d4e5f-6a7b-4c8d-9e0f-1a2b3c4d5e6f"
 _STUB_BODY = r'''
 import json
 import os
+import subprocess
 import sys
 import time
 
@@ -43,6 +45,20 @@ def main():
     mode = os.environ.get("FAKE_MODE", "ok")
     if mode == "sleep":
         time.sleep(float(os.environ.get("FAKE_SLEEP", "30")))
+        return 0
+    if mode in ("orphan", "tree"):
+        child_code = (
+            "import os,sys,time\n"
+            "open(sys.argv[1], 'w', encoding='utf-8').write(str(os.getpid()))\n"
+            "time.sleep(30)\n"
+            "open(sys.argv[2], 'w', encoding='utf-8').write('survived')\n"
+        )
+        subprocess.Popen([sys.executable, "-c", child_code,
+                          os.environ["FAKE_GRANDCHILD_PID_FILE"],
+                          os.environ["FAKE_GRANDCHILD_SURVIVED_FILE"]],
+                         start_new_session=mode == "tree")
+        if mode == "tree":
+            time.sleep(30)
         return 0
     if mode == "fail":
         sys.stderr.write(os.environ.get("FAKE_STDERR", "boom"))
@@ -119,6 +135,20 @@ def _wait_for_pid(path, timeout: float = 15.0):
                 return int(text)
         time.sleep(0.02)
     pytest.fail("the stub CLI never recorded its pid")
+
+
+def _wait_for_pid_stopped(pid: int, what: str) -> None:
+    import psutil
+
+    def gone_or_zombie() -> bool:
+        try:
+            process = psutil.Process(pid)
+            return not process.is_running() or process.status() == psutil.STATUS_ZOMBIE
+        except psutil.NoSuchProcess:
+            return True
+
+    from tests.waiting import wait_until
+    wait_until(gone_or_zombie, timeout=15, what=what)
 
 
 @pytest.fixture
@@ -337,6 +367,137 @@ def test_run_vibe_resume_kills_the_process_group_on_timeout(tmp_path, workdir):
     assert time.monotonic() - started < 20
     pid = _wait_for_pid(pid_file)
     assert _wait_pid_gone(pid), "the timed-out Vibe child was left running"
+
+
+@pytest.mark.platforms("linux")
+def test_timeout_kills_pipe_holding_grandchild_after_leader_exits(tmp_path, workdir):
+    """A reaped CLI leader must not leave a descendant holding its output pipes alive."""
+    pytest.importorskip("psutil")
+    child_pid_file = tmp_path / "grandchild.pid"
+    survived_file = tmp_path / "grandchild-survived"
+    with pytest.raises(vibe.VibeRunTimeout):
+        vibe.run_vibe_resume(
+            binary=_stub_cli(tmp_path), prompt="hi", session_id=SESSION_ID, workdir=workdir,
+            env={"FAKE_MODE": "orphan", "FAKE_GRANDCHILD_PID_FILE": str(child_pid_file),
+                 "FAKE_GRANDCHILD_SURVIVED_FILE": str(survived_file)},
+            timeout=1.5)
+
+    child_pid = int(child_pid_file.read_text(encoding="utf-8"))
+    _wait_for_pid_stopped(child_pid, "the pipe-holding Vibe grandchild to exit")
+    assert not survived_file.exists()
+
+
+@pytest.mark.platforms("linux")
+def test_timeout_kills_a_grandchild_that_created_its_own_session(tmp_path, workdir):
+    """The shared process-tree killer reaches descendants outside the CLI process group."""
+    pytest.importorskip("psutil")
+    parent_pid_file = tmp_path / "parent.pid"
+    child_pid_file = tmp_path / "grandchild.pid"
+    survived_file = tmp_path / "grandchild-survived"
+    with pytest.raises(vibe.VibeRunTimeout):
+        vibe.run_vibe_resume(
+            binary=_stub_cli(tmp_path), prompt="hi", session_id=SESSION_ID, workdir=workdir,
+            env={"FAKE_MODE": "tree", "FAKE_PID_FILE": str(parent_pid_file),
+                 "FAKE_GRANDCHILD_PID_FILE": str(child_pid_file),
+                 "FAKE_GRANDCHILD_SURVIVED_FILE": str(survived_file)},
+            timeout=1.5)
+
+    parent_pid = _wait_for_pid(parent_pid_file)
+    child_pid = int(child_pid_file.read_text(encoding="utf-8"))
+    _wait_for_pid_stopped(parent_pid, "the timed-out Vibe CLI to exit")
+    _wait_for_pid_stopped(child_pid, "the Vibe grandchild in its own session to exit")
+    assert not survived_file.exists()
+
+
+@pytest.mark.platforms("windows")
+def test_windows_vibe_spawn_requests_an_owned_job(monkeypatch):
+    """The Vibe launcher must ask spawn_server for owned Windows tree containment."""
+    from hermes_cli.local_runtime import processes
+
+    sentinel_proc = object()
+    sentinel_job = object()
+    calls = []
+
+    def fake_spawn_server(argv, *, owned=False, **kwargs):
+        calls.append((argv, owned, kwargs))
+        return sentinel_proc, sentinel_job
+
+    monkeypatch.setattr(processes, "spawn_server", fake_spawn_server)
+    proc, job = vibe._spawn_vibe(["vibe"], {"stdout": None})
+
+    assert proc is sentinel_proc
+    assert job is sentinel_job
+    assert calls == [(["vibe"], True, {"stdout": None})]
+
+
+@pytest.mark.platforms("windows")
+def test_windows_timeout_kills_pipe_holding_grandchild_after_leader_exits(tmp_path, workdir, monkeypatch):
+    """A per-run Job Object must kill descendants after taskkill can no longer find their leader."""
+    import ctypes
+    from ctypes import wintypes
+
+    pid_file = tmp_path / "grandchild.pid"
+    survived_file = tmp_path / "grandchild-survived"
+    child_code = (
+        "from pathlib import Path\n"
+        "import os,sys,time\n"
+        "Path(sys.argv[1]).write_text(str(os.getpid()), encoding='utf-8')\n"
+        "time.sleep(30)\n"
+        "Path(sys.argv[2]).write_text('survived', encoding='utf-8')\n"
+    )
+    leader = tmp_path / "vibe-leader.py"
+    leader.write_text(
+        "import subprocess,sys\n"
+        f"subprocess.Popen([sys.executable, '-c', {child_code!r}, {str(pid_file)!r}, "
+        f"{str(survived_file)!r}], creationflags=subprocess.CREATE_NO_WINDOW)\n",
+        encoding="utf-8")
+    monkeypatch.setattr(vibe, "build_resume_argv", lambda **_kwargs: [sys.executable, str(leader)])
+
+    outcome = []
+
+    def run_until_timeout():
+        try:
+            vibe.run_vibe_resume(binary=sys.executable, prompt="hi", session_id=SESSION_ID,
+                                 workdir=workdir, env=dict(os.environ), timeout=5)
+        except BaseException as exc:
+            outcome.append(exc)
+
+    worker = threading.Thread(target=run_until_timeout)
+    process = None
+    child_pid = None
+    worker.start()
+    try:
+        from tests.waiting import wait_until
+        wait_until(pid_file.exists, timeout=15, what="the Vibe grandchild to publish its PID")
+        child_pid = int(pid_file.read_text(encoding="utf-8"))
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel32.WaitForSingleObject.restype = wintypes.DWORD
+        kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        process = kernel32.OpenProcess(0x00100001, False, child_pid)  # SYNCHRONIZE | PROCESS_TERMINATE
+        assert process, f"could not open the live Vibe grandchild (winerror={ctypes.get_last_error()})"
+
+        worker.join(timeout=20)
+        assert not worker.is_alive(), "the timed-out Vibe call did not finish its bounded drain"
+        assert len(outcome) == 1 and isinstance(outcome[0], vibe.VibeRunTimeout), outcome
+        assert kernel32.WaitForSingleObject(process, 10_000) == 0, (
+            "the pipe-holding grandchild survived after its leader exited")
+        assert not survived_file.exists()
+    finally:
+        if worker.is_alive():
+            worker.join(timeout=20)
+        if process:
+            if kernel32.WaitForSingleObject(process, 0) != 0:
+                kernel32.TerminateProcess(process, 1)
+            kernel32.CloseHandle(process)
+        elif child_pid is not None:
+            subprocess.run(["taskkill", "/F", "/PID", str(child_pid)],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, check=False)
 
 
 def test_run_vibe_resume_kills_the_child_on_cancel(tmp_path, workdir):

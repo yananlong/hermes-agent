@@ -39,7 +39,7 @@ def _isolate_inventory(monkeypatch, *, providers=None, codex_models=None):
     monkeypatch.setattr(inventory, "_apply_pricing", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(inventory, "_apply_capabilities", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(inventory, "_apply_featured", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(inventory, "_apply_custom_aliases", lambda _rows: None)
+    monkeypatch.setattr(inventory, "_apply_row_aliases", lambda _rows: None)
     monkeypatch.setattr(inventory, "_apply_limits", lambda _rows: None)
     monkeypatch.setattr(inventory, "_apply_usage", lambda _rows: None)
     monkeypatch.setattr(inventory, "_prewarm_pricing_async", lambda *_args, **_kwargs: None)
@@ -242,7 +242,6 @@ def test_picking_openai_keeps_the_codex_route_and_validates_as_codex(monkeypatch
     monkeypatch.setattr(model_switch, "get_model_capabilities", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(model_switch, "get_model_info", lambda *_args, **_kwargs: None)
     monkeypatch.setattr("agent.native_compaction.resolve_native_compaction_capabilities", lambda **_kwargs: {})
-    monkeypatch.setattr("hermes_cli.model_picker_usage.large_model_notice", lambda *_args, **_kwargs: None)
 
     result = model_switch.switch_model(
         raw_input="gpt-6.1-terra", current_provider="anthropic", current_model="claude-sonnet",
