@@ -812,7 +812,8 @@ fetch_release_provenance() {
     fi
     while IFS=' ' read -r sha ref; do
         [ -n "$ref" ] || continue
-        git -C "$dir" cat-file -e "$sha^{commit}" 2>/dev/null || continue
+        # A partial clone must answer from its own objects, not lazy-fetch each candidate.
+        GIT_NO_LAZY_FETCH=1 git -C "$dir" cat-file -e "$sha^{commit}" 2>/dev/null || continue
         git -C "$dir" show-ref --verify --quiet "$ref" && continue
         refs+=("+$ref:$ref")
     done <<< "$tags"
