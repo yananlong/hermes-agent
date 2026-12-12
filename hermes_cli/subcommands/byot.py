@@ -51,8 +51,13 @@ def build_byot_parser(subparsers) -> None:
         help="Display name for this terminal in the web UI (default: hostname:pid)",
     )
     parser.add_argument(
-        "command",
+        "byot_command",
+        metavar="command",
         nargs=argparse.REMAINDER,
+        # NOTE: dest must NOT be "command" — main.py's startup path reads
+        # args.command as the top-level subcommand name (here: "byot"), and a
+        # list there makes `args.command in {None, "chat"}` raise TypeError
+        # before the bridge is ever reached (same trap as approvals' test).
         help="Command to run in the bridged terminal (after `--`); default: $SHELL",
     )
     parser.set_defaults(func=cmd_byot)
@@ -65,5 +70,5 @@ def cmd_byot(args) -> int:
         url=args.url,
         token=args.token or "",
         name=args.name or "",
-        command=list(args.command) or None,
+        command=list(args.byot_command) or None,
     )
