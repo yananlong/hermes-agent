@@ -207,15 +207,15 @@ function settleControlReply(
   item.settle?.(accepted)
 
   if (focused()) {
-    // The authority's answer paints the words on THIS client; it also publishes an
-    // `accepted` correction frame to every attached viewer, this socket included, so the
-    // journal ticket is recorded and the fanout skips the bubble this reply already painted
-    // (gateway/session_corrections.py, app/correctionFanout.ts). Placement first: seal the
-    // streamed output the user already watched into the transcript, so the correction lands
-    // after it and the model's next words stream below (the desktop sealAcceptedCorrection
-    // contract). This paint is the client's own row, not a durability claim — the authority's
-    // durable rows are what a resume replays, and until they exist this bubble and the
-    // journaled correction are the only places the words appear.
+    // The authority publishes an `accepted` correction frame to every attached viewer, this
+    // socket included, before it answers this RPC; whichever of the two lands first paints and
+    // the journal ticket makes the other a no-op (gateway/session_corrections.py,
+    // app/correctionFanout.ts). Placement first: seal the streamed output the user already
+    // watched into the transcript, so the correction lands after it and the model's next words
+    // stream below (the desktop sealAcceptedCorrection contract). This paint is the client's
+    // own row, not a durability claim — the authority's durable rows are what a resume
+    // replays, and until they exist this bubble and the journaled correction are the only
+    // places the words appear.
     if (accepted && show) {
       // The authority publishes the accepted frame BEFORE it answers this RPC, and both
       // travel the same socket, so the fanout usually painted these words already — never
