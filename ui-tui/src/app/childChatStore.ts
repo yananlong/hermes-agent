@@ -313,7 +313,10 @@ export const applyChildChatPage = (subagentId: string, page: ChildChatPage) => {
       liveTextTruncated,
       liveTools: running === false ? [] : liveTools,
       running,
-      status: !available ? 'unavailable' : 'ready'
+      // An unavailable read is only a dead end once the child stopped: a child the roster
+      // knows but whose own session does not exist yet (queued behind the concurrency cap)
+      // answers unavailable WHILE RUNNING, and the view must keep polling it into existence.
+      status: !available ? (running === false ? 'unavailable' : 'loading') : 'ready'
     }
   })
 }
