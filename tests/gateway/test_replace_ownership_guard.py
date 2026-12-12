@@ -13,7 +13,8 @@ Pinned surfaces:
   foreign records refuse;
 * argv consistency — token-exact: ``--profile timothy`` must NOT read as
   ``tim`` (the substring heuristic's false-allow), while an exact different
-  profile flag contradicts and refuses;
+  profile flag contradicts and refuses; ``--profile default`` is the root
+  home's own sentinel, so it contradicts a named-profile home and nothing else;
 * signal boundary — ``start_gateway(replace=True)`` on unprovable ownership
   refuses without calling ``terminate_pid`` or writing a takeover marker; the
   legitimate bound same-home target still reaches the replace flow;
@@ -268,7 +269,12 @@ class TestArgvConsistencyCheck:
         root = Path("/home/x/.hermes")
         assert conflict("python -m x --profile sam run", root) is True
         assert conflict("python -m x -p sam run", root) is True
+        assert conflict("python -m x --profile default run", root) is False
+        assert conflict("python -m x -p default run", root) is False
         assert conflict("python -m x run", root) is False
+
+        named = root / "profiles" / "sam"
+        assert conflict("python -m x --profile default run", named) is True
 
     def test_consistency_contradiction_refuses_even_with_agreeing_record(
         self, profile_env
