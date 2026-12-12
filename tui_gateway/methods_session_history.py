@@ -28,6 +28,19 @@ def _linked_config_unreadable_error(rid) -> dict:
     )
 
 
+def _resume_read_failure(ctx, exc) -> dict:
+    """The response for a cold/eager resume whose history read failed: the typed 4095 for an unreadable
+    linked configuration, else the generic "its transcript could not be read" 5000.
+
+    The generic wrap used to swallow the refusal too, so a row the USER repairs by re-linking reached the
+    client as a transcript read failure — of a read that never happened.
+    """
+    from hermes_cli.foreign_linked_store import LinkedConfigUnreadable
+    if isinstance(exc, LinkedConfigUnreadable):
+        raise exc  # session.resume's typed catch answers LINKED_CONFIG_UNREADABLE for it
+    return _err(ctx.rid, 5000, resume_failed_message(exc))  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
+
+
 def _linked_foreign_target(store, key: str):
     """``(agent, native_id)`` when the row is a linked foreign thread pointer, else ``None``.
 
