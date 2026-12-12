@@ -66,6 +66,20 @@ export interface CanonicalClarifyPrompt extends CanonicalSharedPrompt {
   questions?: Array<{ choices?: null | string[]; multi_select?: boolean; qid: string; question: string }>
 }
 
+/** The authority's live fanout for an accepted mid-turn correction
+ *  (`gateway/session_corrections.py::publish_accepted` / `settle`): every attached viewer paints
+ *  `text` as the user's row; the submitting client dedupes by `correction_id`. A `requeued`
+ *  frame says the turn ended before delivering the words, which now run as the named queued
+ *  admission instead. */
+export interface CanonicalCorrection {
+  admission_id?: null | string
+  correction_id: string
+  execution_generation: number
+  status: 'accepted' | 'requeued'
+  text: string
+  verb: 'redirect' | 'steer'
+}
+
 /** Events the canonical gateway publishes that the generated `tui_gateway` contract does not
  *  declare (it has no server→client prompt frames; controls ride the event stream). */
 export interface CanonicalGatewayEventMap {
@@ -73,6 +87,7 @@ export interface CanonicalGatewayEventMap {
   'approval.settled': Pick<CanonicalSharedPrompt, 'execution_generation' | 'prompt_id'>
   'clarify.request': CanonicalClarifyPrompt
   'clarify.settled': Pick<CanonicalSharedPrompt, 'execution_generation' | 'prompt_id'>
+  'correction': CanonicalCorrection
 }
 
 export type AnyGatewayEventMap = CanonicalGatewayEventMap & GatewayEventMap

@@ -39,6 +39,7 @@ import {
   noteSubagentToolStart
 } from './childChatEvents.js'
 import { applyConnectionRequest, applyConnectionUpdate } from './connectionOperationStore.js'
+import { applyCorrectionFanout } from './correctionFanout.js'
 import { applyDelegationStatus, getDelegationState } from './delegationStore.js'
 import { createBillingVerificationPresenter, createFreeTierChallengePresenter } from './gatewayBrowserLinks.js'
 import {
@@ -1456,6 +1457,28 @@ export function createGatewayEventHandler(ctx: GatewayEventHandlerContext): (ev:
         applyControlSnapshot(sid, ev.payload?.control)
 
         return
+
+      case 'correction': {
+        // An accepted mid-turn correction another attached client submitted: the authority's
+        // journaled fanout. The submitter painted its own reply already (recorded by
+        // settleControlReply), so the ticket dedupes; a stale generation's frame settled into
+        // the FIFO/history already and must never paint into the turn on screen.
+        const p = ev.payload
+        const current = getUiState().info
+
+        if (
+          p &&
+          typeof p.execution_generation === 'number' &&
+          typeof current?.execution_generation === 'number' &&
+          p.execution_generation < current.execution_generation
+        ) {
+          return
+        }
+
+        applyCorrectionFanout(p, appendMessage)
+
+        return
+      }
 
       case 'message.start':
         resetAgentsNudgeTurnState()
