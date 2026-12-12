@@ -16,7 +16,7 @@ The plugin is not bundled with Hermes and is not affiliated with Mistral. It dep
 
 ## Requirements
 
-- Hermes v1. The provider needs the generic `ACPClient.initialize_params` capability hook (`agent/acp_client.py`) and refuses to start without it.
+- Hermes v1. The provider needs the generic `ACPClient.initialize_params` capability hook (`agent/acp_client.py`) and the `ProviderProfile.requires_mistral_tool_ids` route declaration (`providers/base.py`).
 - Linux or macOS.
 - The Vibe 3.2.1 Python tool: `uv tool install mistral-vibe==3.2.1`, followed by `vibe --setup`.
 
@@ -57,6 +57,8 @@ hermes chat --provider mistral-vibe-acp --model mistral-large-4-0
 
 `hermes model` also lists it as **Mistral Vibe (structured ACP)**, and the model picker reads the model list Vibe itself offers over ACP. The provider accepts text messages, JSON Schema function definitions, `tool_choice`, temperature, output-token limits, reasoning effort and streaming; images, audio, redacted reasoning and malformed tool calls are rejected before inference instead of being silently dropped.
 
+Vibe's extension only completes on its Mistral backend, so every alias this route offers — including `deepseek-…` and `zai-…` ids — is executed through Mistral's API. Mistral accepts only a nine-character alphanumeric tool-call id, so the profile declares the backend (`requires_mistral_tool_ids`) and Hermes rewrites the id on the outgoing copy while keeping each call paired with its tool result. Hermes still executes every call; the id a model returns is the id Hermes records and replays.
+
 Context windows for the route's model ids resolve from Hermes's built-in catalog when no endpoint metadata is available: `mistral-large-4-0` and `mistral-large-4` at 1,048,576, `mistral-medium-latest` at 262,144, and the capped `zai-glm-5-3-flash-vibe-free` tier at 262,144 (the `zai-glm-5-3` family stays at 1,048,576). That keeps compaction inside the window Vibe's own catalog declares.
 
 ## Isolation
@@ -92,6 +94,7 @@ scripts/run_tests.sh /path/to/hermes-mistral-vibe-acp/tests/test_mistral_vibe_st
 ## Troubleshooting
 
 - **"Hermes ACP transport lacks the initialize_params capability hook"** — update Hermes to v1; the plugin withholds ACP client capabilities through that hook.
+- **`Unexpected tool call id` from Mistral after a tool runs** — the request left Hermes without the nine-character rewrite, which means the installed Hermes predates `ProviderProfile.requires_mistral_tool_ids`. Update Hermes; do not shorten ids by hand.
 - **Launcher not found** — install `mistral-vibe==3.2.1`, or point `VIBE_ACP_BINARY` at the `vibe-acp` entrypoint.
 - **Wrong interpreter / missing native packages** — set `VIBE_ACP_PYTHON` to Vibe's Python executable; Vibe's native packages must not be installed into Hermes's environment.
 - **Sign-in failures** — run `vibe --setup` with the same `VIBE_HOME` Hermes uses; the plugin does not read Vibe's credential files.

@@ -355,9 +355,14 @@ _MISTRAL_MODEL_MARKERS = (
 )
 
 
-def _route_requires_mistral_tool_ids(provider: str | None, model: str | None, base_url: str | None) -> bool:
+def _route_requires_mistral_tool_ids(
+    provider: str | None, model: str | None, base_url: str | None, *, profile: Any = None,
+) -> bool:
     from utils import base_url_host_matches
 
+    # A process route declares its backend: the alias says nothing about who serves it.
+    if getattr(profile, "requires_mistral_tool_ids", False):
+        return True
     if (provider or "").strip().lower() == "mistral" or base_url_host_matches(str(base_url or ""), "mistral.ai"):
         return True
     model_lower = (model or "").lower()
@@ -475,7 +480,8 @@ class ChatCompletionsTransport(ProviderTransport):
             # A profile declaring a native carrier type consumes replayed details by contract.
             carriers = carriers | {"reasoning_details"}
         strip_reasoning = frozenset({"reasoning_content", "reasoning", "reasoning_details"}) - carriers
-        mistral_ids = _route_requires_mistral_tool_ids(provider, kwargs.get("model"), kwargs.get("base_url"))
+        mistral_ids = _route_requires_mistral_tool_ids(
+            provider, kwargs.get("model"), kwargs.get("base_url"), profile=profile)
         sanitized_pairs = [(m, _sanitize_message(m, strip_extra_content, strip_reasoning, native_type,
                                                  mistral_tool_ids=mistral_ids))
                            for m in messages]
