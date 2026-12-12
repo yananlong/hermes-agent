@@ -12,7 +12,18 @@ from tests.fixtures.storage_seed import seed_messages, seed_session
 from tui_gateway import server
 
 
-def test_linked_submit_truncation_is_rejected_before_any_write(tmp_path, monkeypatch):
+@pytest.mark.parametrize("truncation", [
+    {},
+    {"truncate_before_user_ordinal": 0},
+    {"truncate_before_user_ordinal": 0, "confirm_truncate": True},
+])
+def test_linked_submit_truncation_is_rejected_before_any_write(truncation, tmp_path, monkeypatch):
+    """A pointer row refuses a rewind whatever consent shape the request carries.
+
+    The linked refusal outranks the truncation-consent gate: telling the client to retry with
+    ``confirm_truncate=true`` would suggest a cut the row can never allow. Every shape must
+    answer the linked refusal and leave both the live history and the durable row untouched.
+    """
     db = open_persistence(profile_scope(home=tmp_path))
     seed_session(db, "linked", "desktop", model_config={
         "codex_linked_thread": True, "codex_thread_id": "01a1c4a4-7a29-7011-8493-04445af16d6e"})
@@ -26,7 +37,7 @@ def test_linked_submit_truncation_is_rejected_before_any_write(tmp_path, monkeyp
     session = {"session_key": "linked", "history": [{"role": "user", "content": "keep"}],
                "history_lock": threading.Lock()}
     try:
-        error, fields = server._truncate_history_for_submit("request", "sid", session, {}, None)
+        error, fields = server._truncate_history_for_submit("request", "sid", session, truncation, None)
         assert "error" in error
         assert "linked Codex" in error["error"]["message"]
         assert fields == {}
