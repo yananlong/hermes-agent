@@ -302,6 +302,7 @@ def _turn_lock(lock_dir: Path | None, lease_key: str, wait_seconds: float) -> It
 def _native_lease_owner_info(store_root: Path, lease_key: str) -> dict:
     path = Path(store_root) / "active" / f"{lease_key}.lock.json"
     try:
+        # utf-8-sig: Windows tooling BOMs files it touches; json.loads on a BOM fails.
         data = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return {}
@@ -519,7 +520,7 @@ def _record_turns(record: Mapping[str, Any]) -> list[tuple[str, str]]:
     Delegates to the linked-history projection so the write path confirms exactly the rows the
     display path would read back: one set of rules for ``projection_delta`` payloads and plain rows.
     """
-    return mistral_linked_history._record_turns(dict(record))
+    return mistral_linked_history._record_turns(record)
 
 
 # --------------------------------------------------------------------------------------------------

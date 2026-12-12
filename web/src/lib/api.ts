@@ -79,6 +79,19 @@ import type {
   ManagedFilesResponse,
   ManagedFileWriteResponse,
 } from "./api-files";
+import type {
+  MemoryProviderConfig,
+  MemoryProviderSetupResponse,
+  MemoryStatus,
+} from "./api-memory";
+import type {
+  AgentPluginInstallRequest,
+  AgentPluginInstallResponse,
+  DashboardFontResponse,
+  DashboardThemesResponse,
+  PluginManifestResponse,
+  PluginsHubResponse,
+} from "./api-dashboard";
 import { dashboardServingProfile } from "./profile-bootstrap";
 import { PROFILE_SCOPED_PREFIXES, sameOriginRequestUrl as resolveSameOrigin } from "./api-request-scope";
 
@@ -101,7 +114,6 @@ function readBasePath(): string {
 export const HERMES_BASE_PATH = readBasePath();
 const BASE = HERMES_BASE_PATH;
 
-import type { DashboardTheme } from "@/themes/types";
 import {
   attemptDashboardTokenReloadOnce,
   clearDashboardTokenReloadAttempt,
@@ -1661,82 +1673,6 @@ export interface CredentialPoolProvider {
   entries: CredentialPoolEntry[];
 }
 
-export interface MemoryProviderInfo {
-  name: string;
-  description: string;
-  available: boolean;
-  configured: boolean;
-  status: "ready" | "needs_config" | "unavailable" | "missing";
-  setup?: MemoryProviderSetupInfo;
-}
-
-export interface MemoryStatus {
-  active: string;
-  providers: MemoryProviderInfo[];
-  builtin_files: { memory: number; user: number };
-}
-
-export interface MemoryProviderExternalDependency {
-  name: string;
-  install: string;
-  check: string;
-}
-
-export interface MemoryProviderSetupInfo {
-  pip_dependencies: string[];
-  python_dependencies_declared?: boolean;
-  external_dependencies: MemoryProviderExternalDependency[];
-  required_env: string[];
-  dependencies_installed: boolean;
-}
-
-export interface MemoryProviderSetupResult {
-  kind: string;
-  name: string;
-  status: string;
-  command: string;
-  returncode: number | null;
-  stdout: string;
-  stderr: string;
-}
-
-export interface MemoryProviderSetupResponse {
-  ok: boolean;
-  provider: string;
-  results: MemoryProviderSetupResult[];
-  status?: MemoryProviderInfo | null;
-}
-
-export interface MemoryProviderFieldOption {
-  value: string;
-  label: string;
-  description?: string;
-}
-
-export interface MemoryProviderField {
-  key: string;
-  label: string;
-  kind: "text" | "secret" | "select" | "boolean" | "integer" | "number";
-  description: string;
-  placeholder: string;
-  required: boolean;
-  value: string | boolean | number;
-  is_set: boolean;
-  options: MemoryProviderFieldOption[];
-  url: string;
-  minimum?: number | null;
-  maximum?: number | null;
-  step?: number | null;
-  when?: Record<string, string | boolean | number> | null;
-}
-
-export interface MemoryProviderConfig {
-  name: string;
-  label: string;
-  fields: MemoryProviderField[];
-  setup?: MemoryProviderSetupInfo;
-}
-
 export interface HookEntry {
   event: string;
   matcher: string | null;
@@ -2416,95 +2352,4 @@ export interface OAuthPollResponse {
   status: "pending" | "approved" | "denied" | "expired" | "error";
   error_message?: string | null;
   expires_at?: number | null;
-}
-
-// ── Dashboard theme types ──────────────────────────────────────────────
-
-export interface DashboardThemeSummary {
-  description: string;
-  label: string;
-  name: string;
-  /** Full theme definition for user themes; undefined for built-ins
-   *  (which the frontend already has locally). */
-  definition?: DashboardTheme;
-}
-
-export interface DashboardThemesResponse {
-  active: string;
-  themes: DashboardThemeSummary[];
-}
-
-export interface DashboardFontResponse {
-  /** Active font-override id, or "theme" when no override is set. */
-  font: string;
-}
-
-// ── Dashboard plugin types ─────────────────────────────────────────────
-
-export interface PluginManifestResponse {
-  name: string;
-  label: string;
-  description: string;
-  icon: string;
-  version: string;
-  tab: {
-    path: string;
-    position?: string;
-    override?: string;
-    hidden?: boolean;
-  };
-  slots?: string[];
-  entry: string;
-  css?: string | null;
-  has_api: boolean;
-  source: string;
-}
-
-export interface HubAgentPluginRow {
-  name: string;
-  version: string;
-  description: string;
-  source: string;
-  runtime_status: "disabled" | "enabled" | "inactive";
-  has_dashboard_manifest: boolean;
-  dashboard_manifest: PluginManifestResponse | null;
-  path: string;
-  can_remove: boolean;
-  can_update_git: boolean;
-  auth_required: boolean;
-  auth_command: string;
-  user_hidden: boolean;
-  /** Reason string when this plugin is on the catalog removed blocklist. */
-  removed_reason?: string | null;
-}
-
-export interface PluginsHubProviders {
-  memory_provider: string;
-  memory_options: MemoryProviderInfo[];
-  context_engine: string;
-  context_options: Array<{ name: string; description: string }>;
-}
-
-export interface PluginsHubResponse {
-  plugins: HubAgentPluginRow[];
-  orphan_dashboard_plugins: PluginManifestResponse[];
-  providers: PluginsHubProviders;
-}
-
-export interface AgentPluginInstallRequest {
-  identifier: string;
-  force?: boolean;
-  enable?: boolean;
-  /** Install by curated-catalog name (resolves repo + pinned SHA server-side). */
-  catalog_name?: string;
-}
-
-export interface AgentPluginInstallResponse {
-  ok: boolean;
-  plugin_name?: string;
-  warnings?: string[];
-  missing_env?: string[];
-  after_install_path?: string | null;
-  enabled?: boolean;
-  error?: string;
 }

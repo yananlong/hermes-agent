@@ -20,8 +20,8 @@ import json
 import os
 import shutil
 import sys
-import time
 from pathlib import Path
+from types import MappingProxyType
 
 import pytest
 
@@ -37,6 +37,17 @@ OTHER_SESSION = "9f8e7d6c-5b4a-4392-8170-6f5e4d3c2b1a"
 LEGACY_SHORT = "ab12cd34"
 LEGACY_FULL = "7a6b5c4d-3e2f-4a1b-8c9d-0e1f2a3b4c5d"
 BASELINE = [("user", "fix the flaky test"), ("assistant", "Which one?")]
+
+
+def test_record_turns_accepts_a_readonly_mapping():
+    record = MappingProxyType({
+        "payload": MappingProxyType({
+            "delta": [MappingProxyType({
+                "entry": MappingProxyType({"role": "assistant", "content": "continued"}),
+            })],
+        }),
+    })
+    assert resume._record_turns(record) == [("assistant", "continued")]
 
 
 # --------------------------------------------------------------------------------------------------
@@ -592,15 +603,18 @@ def test_a_timeout_kills_the_child_and_appends_nothing(db, linked, store_root, c
                                     base_env=base_env, timeout=1.5)
     assert len(_journal_records(session_dir)) == before
     pid = int(pid_file.read_text(encoding="utf-8").strip())
+    try:
+        wait_until(lambda: _pid_gone(pid), timeout=15, what="the timed-out Vibe child to be reaped")
+    except AssertionError:  # pragma: no cover - would mean we leaked a child
+        pytest.fail("the timed-out Vibe child was left running")
 
-    def exited() -> bool:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return True
-        return False
 
-    wait_until(exited, timeout=15, what="the timed-out Vibe child to exit")
+def _pid_gone(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
 
 
 def test_a_blank_prompt_is_refused_before_any_spawn(db, linked, config, call_log, tmp_path):

@@ -11,7 +11,9 @@ Two on-disk shapes are supported: the unified layout (``journal/*.jsonl`` event 
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
 from hermes_cli.foreign_linked_store import read_jsonl_bounded, safe_native_text
 from hermes_cli.foreign_sessions import _flatten_blocks
@@ -22,7 +24,7 @@ _MAX_PAGE_BYTES = 8 * 1024 * 1024
 
 def _entry_turn(entry) -> tuple[str, str] | None:
     """Normalize one Vibe message entry (or legacy record) into a ``(role, text)`` turn."""
-    if not isinstance(entry, dict):
+    if not isinstance(entry, Mapping):
         return None
     role = entry.get("role")
     if role not in ("user", "assistant"):
@@ -47,13 +49,13 @@ def _iter_records(session_dir: Path):
         yield from read_jsonl_bounded(messages)
 
 
-def _record_turns(obj: dict) -> list[tuple[str, str]]:
+def _record_turns(obj: Mapping[str, Any]) -> list[tuple[str, str]]:
     """Extract conversation turns from one journal record or legacy message line."""
     payload = obj.get("payload")
-    if isinstance(payload, dict) and isinstance(payload.get("delta"), list):
+    if isinstance(payload, Mapping) and isinstance(payload.get("delta"), list):
         turns = []
         for delta in payload["delta"]:
-            if not isinstance(delta, dict):
+            if not isinstance(delta, Mapping):
                 continue
             turn = _entry_turn(delta.get("entry"))
             if turn is not None:

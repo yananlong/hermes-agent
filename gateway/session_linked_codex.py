@@ -226,35 +226,40 @@ def read_display_history(thread_id: str, *, session_id: str, model: str | None =
     return rows[offset:] if limit is None else rows[offset:offset + limit]
 
 
-def _bounded_turn_record(turn, *, thread_id, max_bytes, total_bytes, collected, have_records, latest):
-    """Project one native turn under the byte budget.
+def _page_records(turns, *, thread_id: str, collected: int, total_bytes: int,
+                  max_bytes: int, latest: bool) -> tuple[list, int, bool]:
+    """Project one native page under the request byte budget.
 
-    Returns ``(record, size, budget_hit)``. A first turn bigger than the whole budget keeps its
-    tail (latest) or head (oldest) instead of blanking the window; a mid-list one stops the walk
-    with fewer rows rather than truncating.
+    A first turn larger than the budget keeps its tail (latest) or head (oldest) instead of
+    blanking the window. A later oversized turn stops the walk without truncating earlier rows.
+    Native records retain their thread identity for projection and authorization.
     """
     from hermes_cli.codex_linked_history import native_turn_record, truncate_record_tail
 
-    if not isinstance(turn, dict) or not isinstance(turn.get("items", []), list):
-        raise ValueError("Codex returned an invalid history turn")
-    turn_id = turn.get("id")
-    if not isinstance(turn_id, str) or not turn_id or len(turn_id) > 256:
-        raise ValueError("Codex returned a native turn without a stable ID")
-    record = native_turn_record(turn, thread_id=thread_id)
-    try:
-        size = len(json.dumps(record, ensure_ascii=False, default=str).encode("utf-8"))
-    except (TypeError, ValueError):
-        raise ValueError("Codex returned an invalid history turn") from None
-    if total_bytes + size <= max_bytes:
-        return record, size, False
-    if collected == 0 and not have_records:
-        record = truncate_record_tail(record, max_bytes - total_bytes,
-                                      keep="tail" if latest else "head")
-        if record.get("rows"):
-            return record, len(json.dumps(record, ensure_ascii=False, default=str).encode("utf-8")), True
-    # A stub (budget below record overhead) projects to no rows; stop so the window fails soft
-    # to empty instead of raising.
-    return None, 0, True
+    records: list = []
+    for turn in turns:
+        if not isinstance(turn, dict) or not isinstance(turn.get("items", []), list):
+            raise ValueError("Codex returned an invalid history turn")
+        turn_id = turn.get("id")
+        if not isinstance(turn_id, str) or not turn_id or len(turn_id) > 256:
+            raise ValueError("Codex returned a native turn without a stable ID")
+        record = native_turn_record(turn, thread_id=thread_id)
+        try:
+            size = len(json.dumps(record, ensure_ascii=False, default=str).encode("utf-8"))
+        except (TypeError, ValueError):
+            raise ValueError("Codex returned an invalid history turn") from None
+        if total_bytes + size > max_bytes:
+            if collected == 0 and not records:
+                record = truncate_record_tail(record, max_bytes - total_bytes,
+                                              keep="tail" if latest else "head")
+                if record.get("rows"):
+                    size = len(json.dumps(record, ensure_ascii=False, default=str).encode("utf-8"))
+                    total_bytes += size
+                    records.append(record)
+            return records, total_bytes, True
+        total_bytes += size
+        records.append(record)
+    return records, total_bytes, False
 
 
 def read_display_history_window(thread_id: str, *, session_id: str, model: str | None = None,
@@ -272,8 +277,7 @@ def read_display_history_window(thread_id: str, *, session_id: str, model: str |
     otherwise) instead of yielding an empty window.
     """
     from agent.transports.codex_app_server import CodexAppServerError
-    from hermes_cli.codex_linked_history import (display_native_turns, linked_turn_display_overlays,
-                                                 native_turn_record, truncate_record_tail, _next_cursor)
+    from hermes_cli.codex_linked_history import display_native_turns, linked_turn_display_overlays, _next_cursor
     from hermes_cli.codex_linked_threads import _codex_client, read_codex_history
     from hermes_constants import get_hermes_home
 
@@ -308,16 +312,9 @@ def read_display_history_window(thread_id: str, *, session_id: str, model: str |
                 if not isinstance(turns, list):
                     raise ValueError("Codex returned an invalid history page")
                 turns_seen += len(turns)
-                records = []
-                for turn in turns:
-                    record, size, budget_hit = _bounded_turn_record(
-                        turn, thread_id=thread_id, max_bytes=max_bytes, total_bytes=total_bytes,
-                        collected=collected, have_records=bool(records), latest=latest)
-                    if record is not None:
-                        total_bytes += size
-                        records.append(record)
-                    if budget_hit:
-                        break
+                records, total_bytes, budget_hit = _page_records(
+                    turns, thread_id=thread_id, collected=collected, total_bytes=total_bytes,
+                    max_bytes=max_bytes, latest=latest)
                 if records:
                     if direction == "desc":
                         records.reverse()  # keep rows ascending within each page

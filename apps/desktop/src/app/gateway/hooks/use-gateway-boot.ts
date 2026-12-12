@@ -61,11 +61,11 @@ import {
   liveSecondaryGatewayScopes,
   pruneSecondaryGateways,
   reconnectSecondaryGateways,
-  reportPrimaryGatewayState,
   type ScopedServerRequest,
   setPrimaryGateway,
   setPrimaryGatewayConnection
 } from '@/store/gateway'
+import { reportPrimaryGatewayState } from '@/store/gateway-connection-report'
 import { $primaryGatewayRoute } from '@/store/gateway-primary-route'
 import {
   type GatewayReconnectOptions,

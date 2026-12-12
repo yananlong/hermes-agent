@@ -1,6 +1,5 @@
 // health: allow FILE_LINES -- the 2307-line gateway store only gained the host-capability cache reset (two statements); splitting the store is a separate refactor
 import {
-  type ConnectionState,
   decideLivenessForceClose,
   type GatewayEvent,
   isGatewayReauthRequired,
@@ -25,6 +24,7 @@ import { cloudDialFailure } from '@/store/cloud-dial-failure'
 import { assertCloudMachineAwake, cloudMachineAsleep } from '@/store/cloud-machine-sleep'
 import { recordSecondaryWire } from '@/store/connection-wire'
 import { $gatewayActivationEpoch } from '@/store/gateway-activation-epoch'
+import { reportGatewayState } from '@/store/gateway-connection-report'
 import {
   backgroundDialCoolingDown,
   connectionDialCoolingDown,
@@ -65,9 +65,7 @@ import {
   type Secondary,
   wakingDial
 } from '@/store/gateway-socket-entry'
-import { resetHostCapabilityCache } from '@/store/host-capability-cache'
 import { notifyError, RECOVERY_ACTIONS } from '@/store/notifications'
-import { markNativeNotifyBaseline } from '@/store/notify-baseline'
 import { refreshServedAgent } from '@/store/served-agent-refresh'
 import { setConnection, setGatewayState } from '@/store/session'
 import { stampSecondaryProfileOwner } from '@/store/session-event-provenance'
@@ -446,30 +444,6 @@ export function liveSecondaryConnectionIds(): Set<string> {
 /** Open secondary gateway scopes (`entry.scope`) spared when the primary socket reconciles. */
 export function liveSecondaryGatewayScopes(): Set<string> {
   return new Set([...g.secondaries.values()].filter(e => isOpen(e.gateway)).map(e => e.scope))
-}
-
-// Mirror a backend's connection state into the composer state only for the backend the user is
-// looking at, so a background reconnect never flips the foreground enabled/disabled state.
-function reportGatewayState(profile: string, state: ConnectionState): void {
-  // Any socket opening replays parked prompts; hold OS notifications so a
-  // launch/reconnect doesn't alert about state that already existed.
-  if (state === 'open') {
-    markNativeNotifyBaseline()
-    // A socket that just opened may be a NEW gateway build: the backend restarted
-    // (upgrade, profile switch, new remote) and may well now serve
-    // `session.foreign.status`. Drop the `-32601` verdicts cached against the
-    // previous build so the next probe asks instead of assuming "unknown" until
-    // the window is relaunched.
-    resetHostCapabilityCache()
-  }
-
-  if (normKey(profile) === g.activeKey) {
-    setGatewayState(state)
-  }
-}
-
-export function reportPrimaryGatewayState(state: ConnectionState): void {
-  reportGatewayState(g.primaryProfile, state)
 }
 
 function setActive(profile: string): void {
