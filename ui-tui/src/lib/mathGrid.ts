@@ -20,10 +20,11 @@
  * every accented column.
  *
  * Feeding this from KaTeX MathML instead of `mathTex.ts` is a front-end swap;
- * see `fromMathml` at the bottom of the file for the seam.
+ * the painter consumes the `Node` union and has no TeX knowledge.
  */
 
 import type { Node } from './mathTex.js'
+import { BOX_CLOSE, BOX_OPEN } from './mathUnicode.js'
 
 export interface Box {
   w: number
@@ -35,9 +36,15 @@ export interface Box {
 const WIDE = /[\u1100-\u115F\u2E80-\uA4CF\uAC00-\uD7A3\uF900-\uFAFF\uFE30-\uFE6F\uFF00-\uFF60\uFFE0-\uFFE6]/
 const ASTRAL = /[\u{1F300}-\u{1FAFF}]/u
 const MARK = /[\p{Mn}\p{Me}]/u
+// The `\boxed` highlight sentinels are zero-width: they are stripped by the
+// markdown renderer before anything reaches the terminal, so counting them as
+// cells would misalign every grid row that contains a boxed region.
+// eslint-disable-next-line no-control-regex -- intentional sentinel control chars
+const SENTINEL = /[\u0001\u0002]/
 
 /** Display width of one character, in terminal cells. */
-export const charWidth = (ch: string): number => (MARK.test(ch) ? 0 : ASTRAL.test(ch) || WIDE.test(ch) ? 2 : 1)
+export const charWidth = (ch: string): number =>
+  SENTINEL.test(ch) ? 0 : MARK.test(ch) ? 0 : ASTRAL.test(ch) || WIDE.test(ch) ? 2 : 1
 
 /** Display width of a string, in terminal cells. */
 export const stringWidth = (s: string): number => {
@@ -546,6 +553,19 @@ export function renderNode(node: Node): Box {
     case 'over':
       return overBox(renderNode(node.body))
 
+    case 'box': {
+      // Same highlight contract as `mathUnicode.ts`: wrap the painted rows in
+      // the non-printing sentinels and let the React layer split them. Each
+      // row is wrapped separately so a multi-row body (a fraction) highlights
+      // every row instead of only the first and last.
+      const body = renderNode(node.body)
+
+      return box(
+        body.rows.map(r => `${BOX_OPEN}${r}${BOX_CLOSE}`),
+        body.h
+      )
+    }
+
     case 'matrix':
       return matrixBox(
         node.rows.map(r => r.map(renderNode)),
@@ -554,5 +574,3 @@ export function renderNode(node: Node): Box {
       )
   }
 }
-
-/** Does the pair `(left, right)` want a separating cell? */
