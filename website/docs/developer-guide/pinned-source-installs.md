@@ -375,7 +375,7 @@ diff and the actual bytes of every untracked file:
 ```bash
 git -C <current> diff --binary > /srv/hermes-backups/pre-switch/source-tracked.patch
 git -C <current> ls-files --others --exclude-standard -z \
-  | tar --null -T - -C <current> -czf /srv/hermes-backups/pre-switch/source-untracked.tgz
+  | tar -C <current> --null -T - -czf /srv/hermes-backups/pre-switch/source-untracked.tgz
 git -C <current> rev-parse HEAD > /srv/hermes-backups/pre-switch/commit.txt
 cp -p <current>/install-stamp.json /srv/hermes-backups/pre-switch/
 ```
