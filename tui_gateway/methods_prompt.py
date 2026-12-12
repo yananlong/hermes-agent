@@ -487,18 +487,63 @@ def _archived_user_turns(session, sid, history, cut_index, survivor_ids) -> int:
     return archived
 
 
+def _proven_linked_kind(store, session_id: str) -> str | None:
+    """The linked agent when the stored row PROVABLY carries a pointer marker, else ``None``.
+
+    ``row_model_config`` answers ``{}`` when no row reader is available, which proves nothing
+    either way; only a readable row's markers may short-circuit the truncation-consent gate. A
+    row it refuses as unreadable is handled by the caller's fail-closed re-check.
+    """
+    from hermes_cli.foreign_linked_store import LinkedConfigUnreadable, linked_foreign_kind, row_model_config
+
+    try:
+        row_model_config(store, session_id)
+    except LinkedConfigUnreadable:
+        return None
+    return linked_foreign_kind(store, session_id)
+
+
+def _linked_truncation_refusal(rid, kind: str) -> dict:
+    """The one refusal for any truncation-shaped request on a pointer row."""
+    from hermes_cli.foreign_linked_store import linked_foreign_label
+
+    return _err(rid, 4008, f"Editing or regenerating a linked {linked_foreign_label(kind)} thread is not supported")  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
+
+
+def _truncation_admission(rid, sid, session, params, history):
+    """Refuse a linked pointer or an unconfirmed/malformed cut before row-id resolution.
+
+    A rewind/regenerate on a pointer row would rewrite a transcript the native tool owns and
+    leave the two copies disagreeing: refuse for EVERY linked agent, not just Codex. That verdict
+    outranks the consent gate — a client told to retry with ``confirm_truncate=true`` would
+    resubmit a cut the row can never allow. Only a PROVABLE pointer short-circuits first: a store
+    that cannot answer is not proof either way, so an unconfirmed (leaked-state) request still
+    refuses without resolving row ids or healing live history with row stamps. A confirmed cut
+    then re-checks through the fail-closed reader.
+    """
+    from hermes_cli.foreign_linked_store import linked_foreign_kind
+
+    session_key = session.get("session_key") or sid
+    with _session_db(session) as db, _persistence_for(db) as store:  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
+        if store is None:
+            return _err(rid, 5008, "session database is unavailable")  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
+        if kind := _proven_linked_kind(store, session_key):
+            return _linked_truncation_refusal(rid, kind)
+        _, _, admission_error = _parse_truncation_params(rid, sid, session, params, history)
+        if admission_error is not None:
+            return admission_error
+        if kind := linked_foreign_kind(store, session_key):
+            return _linked_truncation_refusal(rid, kind)
+    return None
+
+
 def _truncate_history_for_submit(rid, sid, session, params, requested_rebind_ids):
     """Rewind/regenerate cut under ``history_lock``: ``(err, survivor_fields)``; the fields
     are the client rowId-rebind payload."""
-    # A rewind/regenerate on a pointer row would rewrite a transcript the native tool owns and
-    # leave the two copies disagreeing: refuse for EVERY linked agent, not just Codex.
-    from hermes_cli.foreign_linked_store import linked_foreign_kind, linked_foreign_label
-    with _session_db(session) as db, _persistence_for(db) as store:  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
-        if store is None:
-            return _err(rid, 5008, "session database is unavailable"), {}  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
-        if kind := linked_foreign_kind(store, session.get("session_key") or sid):
-            return _err(rid, 4008, f"Editing or regenerating a linked {linked_foreign_label(kind)} thread is not supported"), {}  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
     history = _history_without_ephemeral_scaffolding(session.get("history", []))
+    history = _history_without_ephemeral_scaffolding(session.get("history", []))
+    if (admission_error := _truncation_admission(rid, sid, session, params, history)) is not None:
+        return admission_error, {}
     resolved = _resolve_truncation_ordinal(rid, sid, session, params, history)
     ordinal, cut_index, err = resolved[0], resolved[1], resolved[2]
     if err is not None:
