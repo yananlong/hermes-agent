@@ -246,6 +246,8 @@ export const en: Translations = {
       `This host can append to ${label} threads, so new turns from here continue the same one.`,
     linkedHostUnnamed: "the gateway host",
     newChat: "New chat",
+    loadOlder: "Load older history",
+    loadOlderFailed: "Could not load older history",
     workspace: "workspace",
     workspaceDefault: "Default",
     workspaceRescan: "Rescan repositories",
