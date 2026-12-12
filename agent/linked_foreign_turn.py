@@ -118,6 +118,25 @@ LINKED_FOREIGN_FIXES = {
     "claude_cancelled": "send again",
     "claude_not_linked": "re-link the session from the foreign session list",
     "claude_linked_store_unavailable": "check the profile's ~/.claude scope on the gateway host",
+    "claude_peer_not_live": "the live Claude session is no longer running — send again",
+    "claude_peer_socket_missing": (
+        "the live Claude session closed its messaging socket — reopen the thread in Claude Code "
+        "and send again"),
+    "claude_peer_connect_failed": (
+        "the live Claude session is not accepting messages right now — send again"),
+    # A held message is a DELIVERABLE state, not a brake the user must fix in Hermes: the
+    # receiving session's own user is asked to approve it there.
+    "claude_peer_held": (
+        "the receiving Claude session is holding the message for its user's approval — approve "
+        "it in Claude Code"),
+    "claude_peer_refused": (
+        "the receiving Claude session refused the message — open it in Claude Code"),
+    "claude_peer_dropped": (
+        "the receiving Claude session's queue was full — send again later"),
+    "claude_peer_no_reply_socket": (
+        "Hermes could not bind its Claude reply socket on this host"),
+    "claude_peer_send_failed": "send again — the peer delivery did not complete",
+    "claude_peer_cancelled": "send again — the peer delivery was cancelled before it was written",
     "vibe_binary_missing": "install the Vibe CLI on the gateway host (or set model.vibe_bin)",
     "vibe_linked_unavailable": "reopen the thread in Vibe — its store or workspace is unavailable",
     "vibe_linked_conflict": "close this thread in the other client and send again",
@@ -297,6 +316,23 @@ def _project_rows(rows: list[dict], *, assistant_text: str) -> list[dict]:
     return projected
 
 
+def _has_assistant_row(rows: list[dict]) -> bool:
+    """True when a projection already carries text a user can read as the answer."""
+    return any(row.get("role") == "assistant" and row.get("content") for row in rows)
+
+
+def _queued_delivery_text(agent_name: str) -> str:
+    """What to show for a live send that reached a native session still finishing another turn.
+
+    The prompt IS delivered (the native record carries our frame id), so this is a success with a
+    deferred answer, not an error the user should retry — retrying would duplicate the prompt in
+    the receiving session's queue.
+    """
+    label = LINKED_FOREIGN_LABELS.get(agent_name, agent_name)
+    return (f"Delivered to the running {label} session. Its reply will appear in that thread "
+            f"when it finishes the turn it is already running.")
+
+
 def _linked_config() -> Any:
     """The profile's merged config, for ``model.claude_bin`` / ``model.vibe_bin``.
 
@@ -363,6 +399,7 @@ def run_linked_foreign_turn(agent: Any, *, user_message: Any, original_user_mess
     prompt = user_message if isinstance(user_message, str) else str(user_message or "")
     session_id = getattr(agent, "session_id", None)
     store = _agent_store(agent)
+    delivery = "complete"
     try:
         if not isinstance(session_id, str) or not session_id or store is None:
             raise _LinkedTurnUnavailable("the linked session has no readable row on this host")
@@ -371,6 +408,7 @@ def run_linked_foreign_turn(agent: Any, *, user_message: Any, original_user_mess
         if agent_name == "claude":
             rows, final_text = list(turn.rows or []), str(turn.final_text or "")
             native_id = turn.native_session_id
+            delivery = str(getattr(turn, "delivery", "complete") or "complete")
         else:
             rows, final_text = list(turn.messages or []), str(turn.assistant_text or "")
             native_id = turn.native_session_id
@@ -383,7 +421,13 @@ def run_linked_foreign_turn(agent: Any, *, user_message: Any, original_user_mess
     # in-memory messages for live display only, and tell every surface the transcript is its own.
     from agent.message_metadata import append_message
 
-    for row in _project_rows(rows, assistant_text=final_text):
+    projected = _project_rows(rows, assistant_text=final_text)
+    if delivery == "queued" and not _has_assistant_row(projected):
+        # A live send that reached a BUSY native session is a success, not an empty answer and not
+        # an error the user would answer by sending the same prompt again. Say where the reply is.
+        final_text = _queued_delivery_text(agent_name)
+        projected = [{"role": "assistant", "content": final_text}]
+    for row in projected:
         append_message(messages, _redact_row(row))
     if not final_text and not rows:
         return _refused(agent, messages, agent_name, f"{agent_name}_empty_result",
