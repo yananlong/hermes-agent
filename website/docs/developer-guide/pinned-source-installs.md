@@ -346,9 +346,9 @@ cat <dir>/install-stamp.json
 ```
 
 `--version` must print the commit with no `.dirty` suffix, and the stamp must
-name the same commit with `"dirty": false`. `baseVersion` must be the release
-the commit descends from — `git -C <dir> describe --tags --long --match
-'v[0-9]*' HEAD` names the same tag — with `distance` the commits since it. A
+name the same commit with `"dirty": false`. `baseVersion` must be the newest
+stable release merged into `HEAD` (`git -C <dir> tag --merged HEAD --list
+'v[0-9]*'` lists the candidates), with `distance` the commits since it. A
 fork or mirror that publishes its own tags reports those; see
 [Version provenance](#version-provenance). Then exercise the surfaces that were
 built:
