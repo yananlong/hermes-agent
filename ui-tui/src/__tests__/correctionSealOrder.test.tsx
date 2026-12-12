@@ -10,6 +10,7 @@ import React from 'react'
 import { expect, it, vi } from 'vitest'
 
 import { createGatewayEventHandler } from '../app/createGatewayEventHandler.js'
+import { markCorrectionShown, wasAdmissionShown } from '../app/pendingBubbles.js'
 import { turnController } from '../app/turnController.js'
 import { getTurnState } from '../app/turnStore.js'
 import { $uiState, patchUiState, resetUiState } from '../app/uiStore.js'
@@ -242,6 +243,116 @@ it('does not repaint the accepted correction from the pending-submissions fanout
     ])
     expect(h.userRows('redirect correction')).toHaveLength(1)
   } finally { h.cleanup() }
+})
+
+// A correction is accepted on ONE client, but every attached viewer must see the words live:
+// the authority journals them and publishes an `accepted` frame (gateway/session_corrections.py).
+// Before the fanout was handled, the other viewers showed the words only after a reconnect.
+it('paints an accepted correction another client submitted, at the same arrival boundary', () => {
+  const h = mount('interrupt')
+
+  try {
+    streamedLiveTurn(h)
+    h.event('correction', {
+      correction_id: 'c-other',
+      execution_generation: 1,
+      status: 'accepted',
+      text: 'steered from the other client',
+      verb: 'steer'
+    })
+
+    expect(h.lines()).toEqual(['assistant:Running the slow probe first.', 'user:steered from the other client'])
+    // The seal archived the streamed narration; the turn itself keeps running below the words.
+    expect(getTurnState().streamSegments).toEqual([])
+    expect($uiState.get()).toMatchObject({ busy: true })
+  } finally {
+    h.cleanup()
+  }
+})
+
+it('paints every accepted correction in arrival order and never twice when a frame replays', () => {
+  const h = mount('interrupt')
+
+  try {
+    streamedLiveTurn(h)
+    const frame = {
+      correction_id: 'c-1',
+      execution_generation: 1,
+      status: 'accepted',
+      text: 'first steer',
+      verb: 'steer'
+    }
+
+    h.event('correction', frame)
+    h.event('correction', { ...frame, correction_id: 'c-2', text: 'second steer' })
+    h.event('correction', frame)
+
+    expect(h.lines().filter(line => line.startsWith('user:'))).toEqual(['user:first steer', 'user:second steer'])
+  } finally {
+    h.cleanup()
+  }
+})
+
+it('does not repaint the correction this client submitted and already painted optimistically', () => {
+  const h = mount('interrupt')
+
+  try {
+    streamedLiveTurn(h)
+    // What settleControlReply records when it paints its own accepted reply.
+    markCorrectionShown('c-own')
+    h.event('correction', {
+      correction_id: 'c-own',
+      execution_generation: 1,
+      status: 'accepted',
+      text: 'my own correction',
+      verb: 'redirect'
+    })
+
+    expect(h.userRows('my own correction')).toHaveLength(0)
+  } finally {
+    h.cleanup()
+  }
+})
+
+it('never paints a requeued correction again — the queued admission owns that row', () => {
+  const h = mount('interrupt')
+
+  try {
+    streamedLiveTurn(h)
+    h.event('correction', {
+      admission_id: 'adm-requeued',
+      correction_id: 'c-lost',
+      execution_generation: 1,
+      status: 'requeued',
+      text: 'undelivered words',
+      verb: 'steer'
+    })
+
+    expect(h.userRows('undelivered words')).toHaveLength(0)
+    // The admission named by the frame is marked so the queue's start paints no second bubble.
+    expect(wasAdmissionShown('adm-requeued')).toBe(true)
+  } finally {
+    h.cleanup()
+  }
+})
+
+it('ignores a correction frame from an older generation (it already settled into the FIFO)', () => {
+  const h = mount('interrupt')
+
+  try {
+    streamedLiveTurn(h)
+    h.event('correction', {
+      correction_id: 'c-stale',
+      execution_generation: 0,
+      status: 'accepted',
+      text: 'stale words',
+      verb: 'steer'
+    })
+
+    expect(h.lines()).toEqual([])
+  } finally {
+    h.cleanup()
+  }
 })
 
 it('does not seal or paint when the correction is refused', async () => {
