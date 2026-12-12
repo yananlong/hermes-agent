@@ -1,0 +1,35 @@
+#!/bin/sh
+set -eu
+
+plugin_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+vibe_binary=${VIBE_ACP_BINARY:-}
+if [ -z "$vibe_binary" ]; then
+    vibe_binary=$(command -v vibe-acp || true)
+fi
+if [ -z "$vibe_binary" ] || [ ! -f "$vibe_binary" ]; then
+    echo "Mistral Vibe ACP launcher: install Vibe 3.2.1 or set VIBE_ACP_BINARY." >&2
+    exit 127
+fi
+
+python_bin=${VIBE_ACP_PYTHON:-}
+if [ -z "$python_bin" ]; then
+    shebang=$(sed -n '1s/^#!//p' "$vibe_binary")
+    # Vibe's uv tool entrypoint normally has an absolute Python shebang. Support
+    # the portable `/usr/bin/env python3` form as well.
+    set -- $shebang
+    if [ "${1:-}" = "/usr/bin/env" ] || [ "${1:-}" = "env" ]; then
+        shift
+        while [ "${1#-}" != "$1" ] && [ "$#" -gt 0 ]; do shift; done
+        python_name=${1:-python3}
+        python_bin=$(command -v "$python_name" || true)
+    else
+        python_bin=${1:-}
+    fi
+fi
+if [ -z "$python_bin" ] || [ ! -x "$python_bin" ]; then
+    echo "Mistral Vibe ACP launcher: could not find the Python interpreter behind $vibe_binary." >&2
+    echo "Set VIBE_ACP_PYTHON to Vibe's Python executable." >&2
+    exit 127
+fi
+
+exec "$python_bin" -I "$plugin_dir/vibe3_acp.py"
