@@ -847,6 +847,7 @@ const sidebars: SidebarsConfig = {
           label: 'Packaging & Releases',
           items: [
             'developer-guide/source-update-completion',
+            'developer-guide/pinned-source-installs',
             'developer-guide/shared-bundle-builds',
             'developer-guide/stable-releases',
             'developer-guide/macos-bundle-updates',
