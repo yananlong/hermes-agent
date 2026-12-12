@@ -50,9 +50,10 @@ scripts/install.sh \
   --non-interactive
 ```
 
-`--commit` detaches `HEAD` at that commit and records it in the install receipt;
-`--dir` and `--hermes-home` keep the install and its data away from any other
-checkout. The pin must be an ancestor of the installed branch on the remote:
+`--commit` detaches `HEAD` at that commit; `--dir` and `--hermes-home` keep the
+install and its data away from any other checkout. The `complete` stage records
+the pin in `.hermes-bootstrap-complete` (`pinnedCommit`, `pinnedBranch`). The
+pin must be an ancestor of the installed branch on the remote:
 
 ```text
 ✗ commit 9d913aad… is not on branch pr/v1-on-main-health
@@ -144,8 +145,9 @@ curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:<port>/assets/<hashed
 HERMES_HOME=<data dir> <dir>/.hermes/bin/hermes gateway stop
 ```
 
-The gateway binds an ephemeral loopback port; `ss -lntp | grep <pid>` or the
-`gateway_state.json` in the data root names it. `GET /` returns the dashboard
+The gateway binds an ephemeral loopback port; `ss -lntp | grep <pid>` names it,
+and the `gateway_state.json` in the data root records that pid and the
+`code_sha` of the checkout it is serving. `GET /` returns the dashboard
 `index.html` with one injected `window.__HERMES_*` bootstrap script, so compare
 the rest of the file with `hermes_cli/web_dist/index.html` and fetch one hashed
 asset to prove the built bundle is what is served.
