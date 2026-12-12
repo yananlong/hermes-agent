@@ -1,3 +1,6 @@
+# health: allow FILE_LINES -- the 10,247-line shared server suite gains only session.resume fixture/regression
+# lines (the stored-record shape its doubles were missing, real-store resumes, the typed unreadable-config
+# refusal); splitting the file is a separate refactor
 import contextlib
 import json
 import logging
@@ -21,7 +24,7 @@ from hermes_cli.browser_connect import ChromeDebugLaunch
 from persistence.conversation.messages import (
     ConversationMessage, ConversationRequest, ReplaceMode, ReplaceResult, ResumeConversations, TranscriptView,
 )
-from persistence.conversation.sessions import TitleSource
+from persistence.conversation.sessions import TitleSource, is_corrupt_model_config, parse_model_config
 from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_read import conversation, transcript_rows
 from tests.fixtures.storage_seed import seed_messages, seed_session
@@ -40,9 +43,24 @@ def _lineage_persistence_for(db):
 
 
 def _stored(row):
-    """A stored session record double: ``row``'s columns as attributes, and ``as_session_row``."""
-    return types.SimpleNamespace(**{"cwd": None, "git_branch": None, "git_repo_root": None, "system_prompt": None,
-                                    **row}, as_session_row=lambda: dict(row))
+    """A stored session record double: ``row``'s columns as ``as_session_row`` returns them, plus the
+    ``model_config`` attributes a real ``SessionRecord`` carries beside them.
+
+    The two shapes differ, and the resume path reads both: ``as_session_row()`` emits the STORED cell
+    (``persistence/sqlite/conversation/sessions.session_record`` passes ``model_config_json`` through),
+    while ``record.model_config`` is already parsed into a mapping — ``row_model_config`` prefers the
+    raw ``model_config_json`` and the linked-thread readers read the mapping. A double with only the
+    row cells made those attribute reads raise ``AttributeError``, which the resume answered as a
+    generic 5000 ("Could not reopen that session").
+    """
+    cells = {"cwd": None, "git_branch": None, "git_repo_root": None, "system_prompt": None,
+             "model_config": None, **row}
+    raw = cells["model_config"]
+    record = types.SimpleNamespace(**cells, as_session_row=lambda: dict(cells))
+    record.model_config = parse_model_config(raw)
+    record.model_config_json = raw if isinstance(raw, str) else None
+    record.model_config_corrupt = is_corrupt_model_config(raw)
+    return record
 
 
 def _listing(rows):
