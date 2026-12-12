@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest'
 import { charWidth, stringWidth } from '../lib/mathGrid.js'
 import { renderMathLine, renderMathLines } from '../lib/mathRender.js'
 import { parseTex } from '../lib/mathTex.js'
+import { BOX_CLOSE, BOX_OPEN } from '../lib/mathUnicode.js'
 
 const rows = (tex: string) => renderMathLines(tex)
 
@@ -166,6 +167,30 @@ describe('renderMathLines — symbols', () => {
   })
 })
 
+describe('renderMathLines — boxed highlighting', () => {
+  it('marks every painted row of a boxed body', () => {
+    // The markdown renderer splits on the sentinels per row, so a multi-row
+    // body has to carry them on every row or a fraction would highlight only
+    // its outer lines.
+    const out = rows('\\boxed{\\frac{1}{2}}')
+
+    expect(out).toHaveLength(3)
+
+    for (const row of out) {
+      expect(row.startsWith(BOX_OPEN)).toBe(true)
+      expect(row.endsWith(BOX_CLOSE)).toBe(true)
+    }
+  })
+
+  it('keeps the sentinels out of the measured width', () => {
+    // Otherwise the grid would reserve two cells for invisible markers and
+    // every row after a boxed region would shift.
+    expect(charWidth(BOX_OPEN)).toBe(0)
+    expect(charWidth(BOX_CLOSE)).toBe(0)
+    expect(stringWidth(`${BOX_OPEN}x${BOX_CLOSE}`)).toBe(stringWidth('x'))
+  })
+})
+
 describe('renderMathLines — totality', () => {
   it('never throws on partial input', () => {
     // Streaming shows half an expression on most tokens; a throw would flash
@@ -203,6 +228,11 @@ describe('parseTex — the AST the painter consumes', () => {
       expect(ast.sub).not.toBeNull()
       expect(ast.sup).not.toBeNull()
     }
+  })
+
+  it('parses boxed into the highlight node', () => {
+    expect(parseTex('\\boxed{x}').kind).toBe('box')
+    expect(parseTex('\\fbox{x}').kind).toBe('box')
   })
 
   it('records an unknown command rather than dropping it', () => {

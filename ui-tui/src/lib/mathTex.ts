@@ -30,6 +30,7 @@ export type Node =
   | { kind: 'fence'; open: string; body: Node; close: string }
   | { kind: 'accent'; accent: string; body: Node }
   | { kind: 'over'; body: Node }
+  | { kind: 'box'; body: Node }
   | { kind: 'matrix'; rows: Node[][]; open: string | null; close: string | null }
   | { kind: 'unknown'; text: string }
 
@@ -572,7 +573,12 @@ const STRUCTURAL = new Map<string, (p: Parser) => Node>([
   ],
   ['overline', p => ({ kind: 'over', body: p.argOrEmpty() })],
   ['bar', p => ({ kind: 'over', body: p.argOrEmpty() })],
-  ['underline', p => p.argOrEmpty()]
+  ['underline', p => p.argOrEmpty()],
+  // `\boxed` / `\fbox` are already supported by `mathUnicode.ts` for inline
+  // math via the U+0001/U+0002 highlight sentinels. The grid parser keeps
+  // that contract so a display block does not regress to leaking `\boxed`.
+  ['boxed', p => ({ kind: 'box', body: p.argOrEmpty() })],
+  ['fbox', p => ({ kind: 'box', body: p.argOrEmpty() })]
 ])
 
 const SIZING = /^(?:big|Big|bigg|Bigg)[lrm]?$/
@@ -759,27 +765,43 @@ class Parser {
   private commandNode(name: string): Node {
     const table = STRUCTURAL.get(name)
 
-    if (table) {return table(this)}
+    if (table) {
+      return table(this)
+    }
 
     const accent = ACCENTS[name]
 
-    if (accent) {return { kind: 'accent', accent, body: this.argOrEmpty() }}
+    if (accent) {
+      return { kind: 'accent', accent, body: this.argOrEmpty() }
+    }
 
-    if (name === 'begin') {return this.readEnvironment()}
+    if (name === 'begin') {
+      return this.readEnvironment()
+    }
 
     const styled = this.styledLetter(name)
 
-    if (styled) {return styled}
+    if (styled) {
+      return styled
+    }
 
     const bigop = BIGOPS[name]
 
-    if (bigop) {return { kind: 'bigop', op: bigop, sub: null, sup: null }}
+    if (bigop) {
+      return { kind: 'bigop', op: bigop, sub: null, sup: null }
+    }
 
-    if (FUNCS.has(name)) {return { kind: 'sym', text: name, italic: false }}
+    if (FUNCS.has(name)) {
+      return { kind: 'sym', text: name, italic: false }
+    }
 
-    if (name in SPACES) {return { kind: 'sym', text: '', italic: false, space: SPACES[name]! }}
+    if (name in SPACES) {
+      return { kind: 'sym', text: '', italic: false, space: SPACES[name]! }
+    }
 
-    if (SIZING.test(name) || STYLE.test(name)) {return { kind: 'row', items: [] }}
+    if (SIZING.test(name) || STYLE.test(name)) {
+      return { kind: 'row', items: [] }
+    }
 
     if (name === 'right') {
       // An unbalanced `\right` — consume its delimiter so it cannot leak.
@@ -788,11 +810,17 @@ class Parser {
       return { kind: 'row', items: [] }
     }
 
-    if (name === 'pmod' || name === 'pod' || name === 'tag') {return this.modifier(name)}
+    if (name === 'pmod' || name === 'pod' || name === 'tag') {
+      return this.modifier(name)
+    }
 
-    if (DELIMS[name]) {return { kind: 'sym', text: DELIMS[name]!, italic: false }}
+    if (DELIMS[name]) {
+      return { kind: 'sym', text: DELIMS[name]!, italic: false }
+    }
 
-    if (SYMBOLS[name] !== undefined) {return { kind: 'sym', text: SYMBOLS[name]!, italic: false }}
+    if (SYMBOLS[name] !== undefined) {
+      return { kind: 'sym', text: SYMBOLS[name]!, italic: false }
+    }
 
     // Unknown: keep the source readable rather than dropping it.
     return { kind: 'unknown', text: '\\' + name }
@@ -804,11 +832,15 @@ class Parser {
       return this.argOrEmpty()
     }
 
-    if (name === 'text' || name === 'textrm') {return flattenUpright(this.argOrEmpty())}
+    if (name === 'text' || name === 'textrm') {
+      return flattenUpright(this.argOrEmpty())
+    }
 
     const map = name === 'mathbb' ? BB : name === 'mathcal' ? CAL : name === 'mathfrak' ? FRAK : null
 
-    if (!map) {return null}
+    if (!map) {
+      return null
+    }
 
     const body = this.argOrEmpty()
     const letter = body.kind === 'sym' ? body.text : ''
@@ -973,6 +1005,9 @@ export function renderSource(node: Node): string {
       return renderSource(node.body) + node.accent
 
     case 'over':
+      return renderSource(node.body)
+
+    case 'box':
       return renderSource(node.body)
 
     case 'matrix':

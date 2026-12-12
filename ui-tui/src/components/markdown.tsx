@@ -23,13 +23,16 @@ const MathGrid = ({ color, tex }: { color: string; tex: string }): ReactNode => 
   <Box flexDirection="column" paddingLeft={2}>
     {renderMathLines(tex).map((row, r) => (
       <Text color={color} key={r}>
-        {row}
+        {renderMath(row, false)}
       </Text>
     ))}
   </Box>
 )
 
-const renderMath = (text: string): ReactNode => {
+// `pad` adds a one-cell margin inside a `\boxed` highlight. Inline math wants
+// it; a grid row already allocates its cells from the painted width, so the
+// extra spaces would shift everything after the boxed region.
+const renderMath = (text: string, pad = true): ReactNode => {
   if (!text.includes(BOX_OPEN)) {
     return text
   }
@@ -61,8 +64,9 @@ const renderMath = (text: string): ReactNode => {
 
     out.push(
       <Text bold inverse key={key++}>
-        {' '}
-        {text.slice(start + 1, end)}{' '}
+        {pad ? ' ' : ''}
+        {text.slice(start + 1, end)}
+        {pad ? ' ' : ''}
       </Text>
     )
 
