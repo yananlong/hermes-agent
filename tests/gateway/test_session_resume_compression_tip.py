@@ -19,6 +19,8 @@ def _attach_snapshot(owner_ref):
         prompts=(),
         replay_epoch='e',
         last_sequence=0,
+        # A history-bearing attach leaves this unset; resume then resolves the physical target itself.
+        transcript_target=None,
         handle=SimpleNamespace(
             ref=owner_ref,
             execution_state='idle',
@@ -54,6 +56,10 @@ async def test_session_resume_still_remaps_legacy_cli_source(monkeypatch):
         sessions={owner_id: SimpleNamespace(source=SimpleNamespace(platform=None), route=f'agent:main:cli:dm:{owner_id}',
                                             event_stream=SessionEvents())},
         authorize=lambda *a, **k: None,
+        # ``transcript_target`` resolves the physical transcript through the authority (the lineage
+        # tip; ``SessionAuthority.physical_target``) for every non-LOCAL live source, so the double
+        # carries the same hook instead of leaving the resume to crash on the attribute.
+        physical_target=lambda ref: tip_id,
         attach=AsyncMock(return_value=_attach_snapshot(owner_ref)),
     )
     connection = AuthorityConnection(
