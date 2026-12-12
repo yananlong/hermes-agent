@@ -789,7 +789,7 @@ release_provenance_source() {
 # when the remote cannot be read at all.
 remote_release_tags() {
     local listing
-    listing="$(git ls-remote --tags "$1" 'refs/tags/v*' 2>/dev/null)" || return 1
+    listing="$(GIT_TERMINAL_PROMPT=0 git ls-remote --tags "$1" 'refs/tags/v*' 2>/dev/null </dev/null)" || return 1
     printf '%s' "$listing" | awk '
         $2 ~ /\^\{\}$/ { ref = $2; sub(/\^\{\}$/, "", ref); peeled[ref] = $1; next }
         NF == 2 { sha[$2] = $1; order[++count] = $2 }
