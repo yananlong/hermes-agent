@@ -33,8 +33,8 @@ nothing.
 
 `installs/<install_key>` derives from the checkout's canonical path, so two
 checkouts never share a Python selection. The tool store is shared, and entries
-are hash-verified, which is why a second installation on the same machine does
-not download Python, Node or ffmpeg again.
+are hash-verified, so a second installation at the same pins does not download
+Python, Node or ffmpeg again.
 
 ## Canonical installer
 
@@ -56,7 +56,7 @@ the pin in `.hermes-bootstrap-complete` (`pinnedCommit`, `pinnedBranch`). The
 pin must be an ancestor of the installed branch on the remote:
 
 ```text
-✗ commit 9d913aad… is not on branch pr/v1-on-main-health
+✗ commit <sha> is not on branch <branch>
 ```
 
 is what a commit outside `origin/$BRANCH` produces (`stage_repository` runs
@@ -181,7 +181,7 @@ and computer-use defaults skipped):
 | Python environment (`all` extra, ~240 distributions) | ~470 MB |
 | `node_modules` (root + TUI + web workspaces) | ~450 MB |
 | Checkout with built frontends (no `.git`, no `node_modules`) | ~470 MB |
-| `.git` | depends on the clone filter; a blobless clone fetches blobs on demand |
+| `.git` | depends on the clone; a blobless clone of this repository measured 329 MB |
 
 The Python environment and the tool store live outside the checkout, so deleting
 a checkout does not orphan them; `hermes pm gc` reclaims the state of checkouts
