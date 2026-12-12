@@ -1,5 +1,6 @@
 """Install-scoped dependency selection is readable before third-party imports."""
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -221,3 +222,29 @@ def test_invalid_selected_environment_never_silently_falls_back(tmp_path, monkey
     }))
     with pytest.raises(RuntimeError, match="environment"):
         runtime_paths.selected_venv(root)
+
+
+def test_store_python_is_refused_when_the_active_home_resolves_another_store(tmp_path, monkeypatch):
+    """The store a launcher execs from is a property of its interpreter, not of the home.
+
+    A home that was never provisioned resolves its own ``tools/``; PM must refuse the store
+    Python there instead of assuming it carries packages, or the entry point dies on the first
+    third-party import (``ModuleNotFoundError: No module named 'ruamel'``).
+    """
+    from pm import environments
+
+    home = tmp_path / "fresh-home"
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    store = tmp_path / "published" / "tools"
+    entry = store / "python-3.14-test"
+    (entry / "bin").mkdir(parents=True)
+    (store / "facts.json").write_text(json.dumps({"packages": {"python": {"entry": entry.name}}}),
+                                      encoding="utf-8")
+    monkeypatch.setattr(sys, "prefix", str(entry))
+    monkeypatch.setattr(sys, "base_prefix", str(entry))
+    root = tmp_path / "repo"
+
+    assert environments.store_root(root).resolve() != store.resolve()
+    with pytest.raises(environments.NoCommittedEnvironment,
+                       match="no dependency environment is committed"):
+        environments.activate_dependencies(root)

@@ -569,6 +569,27 @@ class NoCommittedEnvironment(RuntimeError):
     selected one is built for another Python."""
 
 
+def interpreter_store() -> Path | None:
+    """The PM store whose recorded ``python`` entry this interpreter is, or ``None``.
+
+    A launcher execs a store interpreter in isolated mode, so it owns no application packages
+    and cannot import one. Which store it belongs to is a property of the INTERPRETER: the
+    active home's ``store_root`` can name a different one (a home that was never provisioned
+    resolves its own ``tools/``, and a borrowing home the owner's), and testing against that
+    one keeps the store interpreter for a home whose generation was never built.
+    """
+    import sys
+
+    try:
+        prefix = Path(sys.base_prefix).resolve()
+        facts = json.loads((prefix.parent / "facts.json").read_text(encoding="utf-8-sig"))
+        packages = facts.get("packages") or {}
+        entry = (packages.get("python") or {}).get("entry")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return prefix.parent if entry == prefix.name else None
+
+
 def _require_own_dependencies(project_root: Path,
                               reason: str = "no dependency environment is committed for this install") -> None:
     """With nothing committed it can load, an interpreter keeps the packages it booted with.
@@ -580,7 +601,8 @@ def _require_own_dependencies(project_root: Path,
 
     if sys.prefix != sys.base_prefix:
         return  # a venv interpreter (developer .venv, test env) carries its own packages
-    if Path(sys.base_prefix).resolve().is_relative_to(store_root(project_root).resolve()):
+    if (Path(sys.base_prefix).resolve().is_relative_to(store_root(project_root).resolve())
+            or interpreter_store() is not None):
         raise NoCommittedEnvironment(reason)
 
 
