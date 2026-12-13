@@ -1314,12 +1314,15 @@ function genericDetail(
   resultRecord: Record<string, unknown>
 ): string {
   const detail = fallbackDetailText(argsRecord, resultRecord)
+  // A native result has no key-value records to read when it is a bare block list; filter the
+  // list the same way the payload does so encrypted carriers never become display text.
+  const result = isCodexNativeToolCall(part) ? filteredCodexPayloadValue(part.result) : part.result
 
-  if (detail || !Array.isArray(part.result)) {
+  if (detail || !Array.isArray(result)) {
     return detail
   }
 
-  return formatToolResultSummary(part.result)
+  return formatToolResultSummary(result)
 }
 
 export function toolCopyPayload(part: ToolPart, view: ToolView): { label: string; text: string } {
@@ -1617,9 +1620,31 @@ export function toolPreviewOutcome(part: ToolPart): { previewTarget: string; sta
   }
 }
 
-export function buildToolView(part: ToolPart, inlineDiff: string): ToolView {
+/** Native Codex results may carry encrypted carriers; they are never display text. */
+function filteredNativeRecord(value: unknown): Record<string, unknown> {
+  const filtered = filteredCodexPayloadValue(value)
+
+  return isRecord(filtered) ? filtered : {}
+}
+
+function toolInputRecords(part: ToolPart): {
+  argsRecord: Record<string, unknown>
+  resultRecord: Record<string, unknown>
+} {
   const argsRecord = parseMaybeObject(part.args)
   const resultRecord = toolResultRecord(part)
+
+  if (!isCodexNativeToolCall(part)) {
+    return { argsRecord, resultRecord }
+  }
+
+  // The payload disclosure filters encrypted carriers out of a native row; the readable
+  // detail is built from the same values, so it has to see the same filter.
+  return { argsRecord: filteredNativeRecord(argsRecord), resultRecord: filteredNativeRecord(resultRecord) }
+}
+
+export function buildToolView(part: ToolPart, inlineDiff: string): ToolView {
+  const { argsRecord, resultRecord } = toolInputRecords(part)
   const meta = toolMeta(part.toolName)
   const status = toolStatus(part, resultRecord)
   // Skip residual error-heuristic text once status is success (stale isError
