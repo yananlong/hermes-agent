@@ -12,8 +12,8 @@ from __future__ import annotations
 from types import SimpleNamespace
 from typing import Any
 
-from agent.acp_openai_bridge import validate_stream_reset
 from agent.errors import StreamResetError
+from agent.stream_reset import validate_stream_reset
 from agent.chat_completion_helpers_tool_calls import _ToolCallAccumulator
 from session_rules.turns import flatten_message_text
 from agent.reasoning_summaries import separate_glued_reasoning_blocks
