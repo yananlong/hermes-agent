@@ -388,7 +388,7 @@ def _mistral_tool_id(key: str) -> str:
 
 
 def _mistral_tool_id_map(messages: list[dict[str, Any]]) -> dict[str, str]:
-    """One wire id per distinct assistant call id, assigned in history order.
+    """One wire id per distinct pairing key in this request, assigned in history order.
 
     A digest (or a provider's own id) can land on a legal nine-character id another call in
     the same history already carries: ``call_foo`` hashes to ``Ke3wpZxZr``, and a batch may
@@ -396,8 +396,12 @@ def _mistral_tool_id_map(messages: list[dict[str, Any]]) -> dict[str, str]:
     calls by it, so the first call's name is overwritten and its result is executed as the
     second call. Earlier calls win their id — history is append-only, so a call that
     already exists must keep the id its stored results carry — and a later collision takes
-    the first free salted digest. The map is a pure function of the call ids in the
+    the first free salted digest. The map is a pure function of the pairing keys in the
     request, so a retry and the next turn of the same history send the same ids.
+
+    A result whose call is no longer in the history still gets a key here: a valid id stays
+    itself, and a raw id that would hash onto a live call's id is salted away instead of
+    borrowing that call's name.
     """
     wire: dict[str, str] = {}
     claimed: set[str] = set()
@@ -420,6 +424,22 @@ def _mistral_tool_id_map(messages: list[dict[str, Any]]) -> dict[str, str]:
                 candidate = _mistral_digest(key, salt)
             wire[key] = candidate
             claimed.add(candidate)
+    for msg in messages:
+        if not isinstance(msg, dict) or msg.get("role") != "tool":
+            continue
+        key = coalesce_tool_call_id({"id": msg.get("tool_call_id")})
+        if not key or key in wire:
+            continue
+        if _MISTRAL_TOOL_ID_RE.fullmatch(key):
+            wire[key] = key
+            continue
+        candidate = _mistral_digest(key)
+        salt = 0
+        while candidate in claimed:
+            salt += 1
+            candidate = _mistral_digest(key, salt)
+        wire[key] = candidate
+        claimed.add(candidate)
     return wire
 
 
