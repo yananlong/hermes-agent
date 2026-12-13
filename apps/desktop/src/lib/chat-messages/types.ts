@@ -147,6 +147,14 @@ export type ChatMessage = {
   contentRefused?: { notice?: string }
   /** The original prompt behind a failed-turn notice, offered for inline resend. */
   failedTurnRetry?: FailedTurnRetry
+  /** A mid-turn correction row (a steer / redirect typed while the turn streamed). Its words
+   *  arrived between two stretches of output, so it is a boundary, never the turn's opening
+   *  prompt — the mark a resume uses to tell the two apart when their text is identical. */
+  correction?: true
+  /** The authority's journal identity for that correction (`correction_id`). Absent on this
+   *  view's own optimistic row until its ACK names one, and on older gateways. The ticket the
+   *  correction ledger keys on: one correction paints once, however many frames replay it. */
+  correctionId?: string
 }
 
 export type GatewayEventPayload = {

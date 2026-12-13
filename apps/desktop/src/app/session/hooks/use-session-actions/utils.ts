@@ -57,6 +57,8 @@ import {
 import type { SessionProfileRoute } from '@/store/session-request-router'
 import { $sessionStates, runtimeSessionOwner, sessionTileOwnerRoute } from '@/store/session-states'
 
+import { liveCorrectionEntries, type LiveCorrectionEntry, projectedCorrectionRow, shownCorrection } from './live-corrections'
+
 // Re-exported for the many session-actions/tile call sites that already import
 // it from here; the canonical definition lives in @/store/session.
 export { sessionMatchesStoredId }
@@ -902,7 +904,12 @@ type ReconciledSessionResumeResult = SessionResumeResult & {
   [safelyPersistedInflightUser]?: true
 }
 
-export function appendLiveSessionProjection(messages: ChatMessage[], projection: LiveSessionProjection): ChatMessage[] {
+export function appendLiveSessionProjection(
+  messages: ChatMessage[],
+  projection: LiveSessionProjection,
+  /** The transcript on screen; a correction it already shows is not painted again. */
+  previousMessages: ChatMessage[] = []
+): ChatMessage[] {
   const inflightUser = projection.inflight?.user?.trim() ?? ''
   const inflightAssistant = projection.inflight?.assistant ?? ''
   const inflightStreaming = Boolean(projection.inflight?.streaming)
@@ -912,12 +919,7 @@ export function appendLiveSessionProjection(messages: ChatMessage[], projection:
   // streamed when they were typed, before the output they redirected.
   // `correction_offsets` (assistant-text length at each accepted correction)
   // carries that boundary; older gateways omit it.
-  const rawCorrections = projection.inflight?.corrections ?? []
-  const rawOffsets = projection.inflight?.correction_offsets
-
-  const inflightCorrectionEntries = rawCorrections
-    .map((correction, index) => ({ text: correction?.trim() ?? '', offset: rawOffsets?.[index] }))
-    .filter(entry => entry.text)
+  const inflightCorrectionEntries = liveCorrectionEntries(projection.inflight)
 
   const inflightCorrections = inflightCorrectionEntries.map(entry => entry.text)
 
@@ -957,11 +959,6 @@ export function appendLiveSessionProjection(messages: ChatMessage[], projection:
   // assistant reply ends the turn.
   const latestUserIndex = messages.map(message => message.role).lastIndexOf('user')
   const { latestPromptIndex, latestPromptRun } = latestPromptRunOf(messages, projection.turn_started_at)
-
-  const persistedInLatestRun = (text: string): boolean =>
-    latestPromptRun.some(
-      message => textWithoutReferenceLines(chatMessageText(message)) === textWithoutReferenceLines(text)
-    )
 
   const inflightUserAlreadyPersisted = isInflightUserAlreadyPersisted({
     inflightUser,
@@ -1084,16 +1081,14 @@ export function appendLiveSessionProjection(messages: ChatMessage[], projection:
 
   const foldTarget = turnPartiallyCommitted ? committedPartial : null
 
-  const pushCorrection = (correction: string, index: number): void => {
-    if (persistedInLatestRun(correction)) {
+  // One correction paints once per view: an id this transcript already carries, or the row
+  // already sitting in this correction's ordinal slot of the turn's user run.
+  const pushCorrection = (entry: LiveCorrectionEntry, index: number): void => {
+    if (shownCorrection({ entry, index, inflightUser, messages, previousMessages })) {
       return
     }
 
-    projected.push({
-      id: `user-inflight-correction-${index}-${sessionId}`,
-      role: 'user',
-      parts: [textPart(correction)]
-    })
+    projected.push(projectedCorrectionRow({ correction: entry, index, sessionId }))
   }
 
   // Corrections typed while the turn ran are ordered by ARRIVAL: each lands
@@ -1124,7 +1119,7 @@ export function appendLiveSessionProjection(messages: ChatMessage[], projection:
       }
 
       cursor = boundary
-      pushCorrection(entry.text, index)
+      pushCorrection(entry, index)
     }
 
     const tail = inflightAssistant.slice(cursor)
@@ -1158,8 +1153,8 @@ export function appendLiveSessionProjection(messages: ChatMessage[], projection:
       }
     }
 
-    for (const [index, correction] of inflightCorrections.entries()) {
-      pushCorrection(correction, index)
+    for (const [index, entry] of inflightCorrectionEntries.entries()) {
+      pushCorrection(entry, index)
     }
   }
 
