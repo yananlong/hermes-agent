@@ -4,8 +4,9 @@ This provider uses Vibe 3.2.1 as an inference backend. Hermes sends structured m
 
 ## Requirements
 
-- Hermes v1 with provider plugins enabled and the generic `ACPClient.initialize_params` hook. The
-  provider refuses to start without that hook because it must withhold ACP client tool capabilities.
+- Hermes v1 with the `ACPClient.initialize_params` hook and the `_hermes/v1/stream_reset`
+  withdrawal event. The provider refuses to start without either, because it must withhold ACP
+  client tool capabilities and must be able to withdraw a retried attempt's provisional output.
 - Hermes v1 with the `ProviderProfile.requires_mistral_tool_ids` route declaration (`providers/base.py`).
   Vibe's extension only completes on its Mistral backend, so every alias this route offers — including
   `deepseek-…` and `zai-…` ids — is executed through Mistral's API, whose tool-call ids are nine
@@ -38,6 +39,27 @@ The child supports text messages, assistant function calls and tool results, JSO
 Model and reasoning picks go through ACP's session config options. The child patches Vibe's model-write seam to always send `session_only=True`, then confirms the selected model and effort in the live session and active Unified Harness route before calling the backend. Unsupported model or effort values fail closed. Hermes and Vibe retain separate tool loops: the extension calls Vibe 3's structured `execute_completion` directly, never its agent loop or dispatcher.
 
 The wire request is ACP `_hermes/v1/complete` (the Python agent method receives `hermes/v1/complete`). This is a private extension, not a standard ACP method. Compatibility is gated to exactly Vibe 3.2.1 because the adapter depends on private ACP, runtime-resource, protocol, and Unified Harness APIs.
+
+## Stream withdrawal on a retry
+
+Vibe's provisional emitter streams an attempt before the completion is final and marks the first
+fragment of every attempt `restart=True` (a re-dispatched or recovered completion restates its
+content from the beginning). When a restart follows already-published output, the provider emits
+one ACP extension notification for that message before forwarding the retry's fragments:
+
+```json
+{"jsonrpc": "2.0", "method": "_hermes/v1/stream_reset",
+ "params": {"sessionId": "…", "messageId": "…", "scopes": ["text", "reasoning"]}}
+```
+
+`scopes` is a non-empty subset of `text` and `reasoning`; `messageId` is the completion action id
+the chunk updates carry. Hermes discards the withdrawn attempt's accumulated text/reasoning, keeps
+its own tool-call pairing untouched, and streams the restated attempt into the same message. A
+consumer that cannot withdraw (already emitted a tool call, or a display with no reset handler)
+fails closed with a clear error instead of appending to withdrawn output. A provider or recorded
+session that never emits the event behaves exactly as before; Vibe 3.2.1 cannot withdraw a tool
+call because structured calls are only finalized with the completion, so a reset after a tool-call
+chunk is a protocol anomaly and is refused.
 
 ## Isolation and limitations
 

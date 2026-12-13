@@ -1381,3 +1381,242 @@ def test_usage_buckets_arrive_in_the_buckets_hermes_prices_and_compacts_with():
     assert canonical.cache_write_tokens == 9
     assert canonical.input_tokens == 37 - 4 - 9  # cache reads/writes are not fresh input
     assert canonical.reasoning_tokens == 3
+
+
+# ── Stream withdrawal: Vibe retries an attempt and restates it ───────────────────
+#
+# Vibe's provisional emitter marks the first fragment of every attempt ``restart=True`` and
+# emits a bare restart before a retry. The provider forwards the withdrawal as the versioned
+# ``_hermes/v1/stream_reset`` extension notification; the consumer discards the attempt's text
+# and reasoning and continues from the restated output.
+
+def _stream_reset_parser():
+    from agent import acp_openai_bridge
+
+    parser = getattr(acp_openai_bridge, "stream_reset_from_delta", None)
+    assert callable(parser), "the core checkout under test lacks the stream reset contract"
+    return parser
+
+
+def _consume_with_resets(chunks):
+    """Minimal reset-aware consumer: the same contract the core chat loop implements."""
+    parse = _stream_reset_parser()
+    text: list[str] = []
+    reasoning: list[str] = []
+    resets: list[dict] = []
+    tool_calls: list = []
+    for chunk in chunks:
+        if not getattr(chunk, "choices", None):
+            continue
+        delta = chunk.choices[0].delta
+        reset = parse(delta)
+        if reset is not None:
+            resets.append(reset)
+            if "text" in reset["scopes"]:
+                text.clear()
+            if "reasoning" in reset["scopes"]:
+                reasoning.clear()
+            continue
+        if getattr(delta, "content", None):
+            text.append(delta.content)
+        if getattr(delta, "reasoning_content", None):
+            reasoning.append(delta.reasoning_content)
+        tool_calls.extend(getattr(delta, "tool_calls", None) or [])
+    return "".join(text), "".join(reasoning), resets, tool_calls
+
+
+def _attempt_then_retry(stream, *, resets: int = 1, final_text: str = "The answer is 42"):
+    stream.text("The answer is ")
+    stream.reasoning("reasoning-1 ")
+    stream.text("4")
+    for _ in range(resets):
+        stream.reset(("text", "reasoning"), message_id="message-1")
+    stream.text("The answer is ")
+    stream.reasoning("reasoning-2 ")
+    stream.text("42")
+    return NS(
+        model="mistral-large-4-0",
+        usage=None,
+        choices=[NS(index=0, message=NS(
+            content=final_text, reasoning_content="reasoning-2 ", reasoning=None, tool_calls=None,
+        ), finish_reason="stop")],
+    )
+
+
+def test_live_stream_reset_withdraws_text_and_reasoning():
+    _plugin_package()
+    from hermes_vibe_acp.live_stream import LiveStream
+
+    text, reasoning, resets, _ = _consume_with_resets(
+        list(LiveStream(lambda stream: _attempt_then_retry(stream), "mistral-large-4-0")))
+    assert text == "The answer is 42"
+    assert reasoning == "reasoning-2 "
+    assert resets == [{"messageId": "message-1", "scopes": ("text", "reasoning")}]
+
+
+def test_live_stream_two_resets_in_a_row_stay_empty_until_the_restated_attempt():
+    _plugin_package()
+    from hermes_vibe_acp.live_stream import LiveStream
+
+    text, reasoning, resets, _ = _consume_with_resets(
+        list(LiveStream(lambda stream: _attempt_then_retry(stream, resets=2), "mistral-large-4-0")))
+    assert text == "The answer is 42"
+    assert reasoning == "reasoning-2 "
+    assert len(resets) == 2
+
+
+def test_live_stream_refuses_a_reset_after_the_tool_call_chunk_was_emitted():
+    _plugin_package()
+    import pytest
+
+    from hermes_vibe_acp.live_stream import LiveStream
+
+    call = NS(index=0, id="call-1", type="function",
+              function=NS(name="delegate_task", arguments="{}"))
+
+    def run(stream):
+        stream.text("about to call")
+        return NS(model="mistral-large-4-0", usage=None, choices=[NS(index=0, message=NS(
+            content="about to call", reasoning_content=None, reasoning=None, tool_calls=[call],
+        ), finish_reason="tool_calls")])
+
+    stream = LiveStream(run, "mistral-large-4-0")
+    chunks = list(stream)
+    assert any(getattr(chunk.choices[0].delta, "tool_calls", None)
+               for chunk in chunks if chunk.choices)
+    with pytest.raises(RuntimeError, match="tool call"):
+        stream.reset(("text", "reasoning"), message_id="message-1")
+
+
+def test_delta_publisher_emits_a_reset_only_when_a_restart_retracts_published_output():
+    _plugin_package()
+    import asyncio
+
+    from hermes_vibe_acp.vibe3_extension import STREAM_RESET_UPDATE, _DeltaPublisher
+
+    sent: list[dict] = []
+
+    async def send(update):
+        sent.append(update)
+
+    publisher = _DeltaPublisher(send, "message-1")
+    attempt_1 = [
+        NS(restart=True, text="The answer is ", reasoning=""),
+        NS(restart=False, text="4", reasoning=""),
+        # The bare withdrawal Vibe emits before retrying, then the retry's first fragment
+        # (also marked restart=True because it restates from the beginning).
+        NS(restart=True, text="", reasoning=""),
+        NS(restart=True, text="The answer is 42", reasoning=""),
+    ]
+    for delta in attempt_1:
+        asyncio.run(publisher(delta))
+
+    kinds = [(update["sessionUpdate"], update.get("text")) for update in sent]
+    assert kinds == [
+        ("agent_message_chunk", "The answer is "),
+        ("agent_message_chunk", "4"),
+        (STREAM_RESET_UPDATE, None),
+        ("agent_message_chunk", "The answer is 42"),
+    ]
+    assert sent[2]["messageId"] == "message-1"
+    assert sent[2]["scopes"] == ["text", "reasoning"]
+    # A fresh attempt's first fragment is NOT a withdrawal: an ordinary stream keeps its shape.
+    sent.clear()
+    publisher = _DeltaPublisher(send, "message-2")
+    asyncio.run(publisher(NS(restart=True, text="only attempt", reasoning="")))
+    assert [update["sessionUpdate"] for update in sent] == ["agent_message_chunk"]
+
+
+def test_fake_acp_restart_notification_withdraws_before_the_restated_attempt(tmp_path: Path, monkeypatch):
+    """End to end over the real client: ACP reset notification → sink → LiveStream → consumer."""
+    _plugin_package()
+    from hermes_vibe_acp.client import VibeACPClient
+
+    log_path = tmp_path / "restart-acp-requests.jsonl"
+    completion = json.dumps({
+        "parts": [
+            {"type": "reasoning", "content": [{"type": "text", "text": "reasoning-2 "}]},
+            {"type": "text", "text": "The answer is 42"},
+        ],
+        "finish_reason": "stop",
+        "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+    })
+    script = tmp_path / "fake_restart_acp.py"
+    script.write_text(
+        textwrap.dedent(
+            f"""
+            import json
+            import sys
+            from pathlib import Path
+
+            log_path = Path(sys.argv[1])
+            completion = json.loads({completion!r})
+            config = [
+                {{"id": "model", "category": "model", "currentValue": "mistral-large-4-0",
+                  "options": [{{"value": "mistral-large-4-0"}}]}},
+                {{"id": "thinking", "category": "thinking", "currentValue": "high",
+                  "options": [{{"value": "off"}}, {{"value": "high"}}]}},
+            ]
+            def record(value):
+                with log_path.open("a", encoding="utf-8") as stream:
+                    stream.write(json.dumps(value) + "\\n")
+            def respond(request, result):
+                print(json.dumps({{"jsonrpc": "2.0", "id": request["id"], "result": result}}), flush=True)
+            def update(session_id, payload):
+                print(json.dumps({{"jsonrpc": "2.0", "method": "session/update",
+                    "params": {{"sessionId": session_id, "update": payload}}}}), flush=True)
+            for line in sys.stdin:
+                request = json.loads(line)
+                method = request.get("method")
+                params = request.get("params") or {{}}
+                record({{"method": method, "params": params}})
+                if method == "initialize":
+                    respond(request, {{"protocolVersion": 1}})
+                elif method == "session/new":
+                    respond(request, {{"sessionId": "fake-session", "configOptions": config}})
+                elif method == "session/set_config_option":
+                    option = next(row for row in config if row["id"] == params["configId"])
+                    option["currentValue"] = params["value"]
+                    respond(request, {{"configOptions": config}})
+                elif method == "_hermes/v1/complete":
+                    if params.get("stream"):
+                        update(params["sessionId"], {{"sessionUpdate": "agent_message_chunk",
+                            "messageId": "fake-action", "content": {{"text": "The answer is "}}}})
+                        update(params["sessionId"], {{"sessionUpdate": "agent_message_chunk",
+                            "messageId": "fake-action", "content": {{"text": "4"}}}})
+                        print(json.dumps({{"jsonrpc": "2.0", "method": "_hermes/v1/stream_reset",
+                            "params": {{"sessionId": params["sessionId"], "messageId": "fake-action",
+                                        "scopes": ["text", "reasoning"]}}}}), flush=True)
+                        update(params["sessionId"], {{"sessionUpdate": "agent_thought_chunk",
+                            "messageId": "fake-action", "content": {{"text": "reasoning-2 "}}}})
+                        update(params["sessionId"], {{"sessionUpdate": "agent_message_chunk",
+                            "messageId": "fake-action", "content": {{"text": "The answer is 42"}}}})
+                    respond(request, {{"model": params["model"], "actionId": "fake-action",
+                                      "completion": completion}})
+                else:
+                    respond(request, {{}})
+            """
+        ),
+        encoding="utf-8",
+    )
+    _isolate_child_home(monkeypatch, tmp_path)
+    client = VibeACPClient(acp_command=sys.executable, acp_args=[str(script), str(log_path)])
+    try:
+        chunks = list(client.chat.completions.create(
+            model="mistral-large-4-0",
+            messages=[{"role": "user", "content": "answer the question"}],
+            stream=True,
+            timeout=30,
+        ))
+    finally:
+        client.close()
+
+    text, reasoning, resets, _ = _consume_with_resets(chunks)
+    assert text == "The answer is 42"
+    assert reasoning == "reasoning-2 "
+    # One provider withdrawal, fanned out per sink kind: text then reasoning.
+    assert resets == [
+        {"messageId": "fake-action", "scopes": ("text",)},
+        {"messageId": "fake-action", "scopes": ("reasoning",)},
+    ]
+    assert chunks[-1].usage.total_tokens == 15

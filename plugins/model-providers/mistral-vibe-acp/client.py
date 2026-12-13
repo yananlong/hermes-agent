@@ -116,6 +116,11 @@ class VibeACPClient(ACPClient):
                 "Hermes ACP transport lacks the initialize_params capability hook required by "
                 "Mistral Vibe structured ACP. Update Hermes before enabling this provider."
             )
+        if not callable(getattr(ACPClient, "_withdraw_stream", None)):
+            raise RuntimeError(
+                "Hermes ACP transport lacks the stream reset capability required by "
+                "Mistral Vibe structured ACP. Update Hermes before enabling this provider."
+            )
         # No repository path, project config, or project instruction file is given to Vibe.
         self._acp_cwd = str(_private_cwd())
         kwargs["acp_cwd"] = self._acp_cwd
@@ -192,7 +197,16 @@ class VibeACPClient(ACPClient):
                 process.stdin.write(json.dumps(error) + "\n")
                 process.stdin.flush()
             return True
-        return bool(method)
+        # Notifications the base client understands (e.g. the versioned stream reset) must reach it;
+        # only server->client REQUESTS are refused above.
+        return super()._handle_server_message(
+            msg,
+            process=process,
+            cwd=cwd,
+            text_parts=text_parts,
+            reasoning_parts=reasoning_parts,
+            allow_file_requests=False,
+        )
 
     def _create_chat_completion(
         self,
@@ -384,6 +398,13 @@ class _StreamSink(list):
             self.stream.text(value)
         else:
             self.stream.reasoning(value)
+
+    def reset(self, scopes: tuple[str, ...], *, message_id: str = "") -> None:
+        """Withdraw this sink's fragments for the kinds the provider retracted."""
+        self.clear()
+        kinds = tuple(scope for scope in scopes if scope == self.kind)
+        if kinds:
+            self.stream.reset(kinds, message_id=message_id)
 
 
 def _option_values(option: dict[str, Any]) -> list[str]:

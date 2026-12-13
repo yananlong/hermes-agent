@@ -11,8 +11,49 @@ from uuid import uuid4
 
 SUPPORTED_VERSION = "3.2.1"
 METHOD = "hermes/v1/complete"
+# ext_notification prefixes the wire method with "_", so the peer sees ``_hermes/v1/stream_reset``.
+STREAM_RESET_METHOD = "hermes/v1/stream_reset"
+STREAM_RESET_UPDATE = "_hermes/v1/stream_reset"
 _NO_TOOL_CHOICE = object()
 _TOOL_CHOICE: ContextVar[Any] = ContextVar("hermes_vibe_tool_choice", default=_NO_TOOL_CHOICE)
+
+
+class _DeltaPublisher:
+    """Forward Vibe provisional fragments as ACP updates, withdrawing a retried attempt first.
+
+    Vibe marks the first fragment of EVERY attempt ``restart=True`` (a recovered or re-dispatched
+    completion restates content from the beginning). Only a restart that follows published output
+    is a withdrawal; emitting one for an ordinary stream's first fragment would be a no-op event
+    the consumer has to ignore, so it is suppressed here.
+    """
+
+    def __init__(self, send: Any, message_id: str) -> None:
+        self._send = send
+        self._message_id = message_id
+        self._published = False
+
+    async def __call__(self, delta: Any) -> None:
+        if delta.restart and self._published:
+            await self._send({
+                "sessionUpdate": STREAM_RESET_UPDATE,
+                "messageId": self._message_id,
+                "scopes": ["text", "reasoning"],
+            })
+            self._published = False
+        if delta.text:
+            await self._send({
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": self._message_id,
+                "text": delta.text,
+            })
+            self._published = True
+        if delta.reasoning:
+            await self._send({
+                "sessionUpdate": "agent_thought_chunk",
+                "messageId": self._message_id,
+                "text": delta.reasoning,
+            })
+            self._published = True
 
 
 def install() -> None:
@@ -188,35 +229,39 @@ def install() -> None:
         request_token = _TOOL_CHOICE.set(tool_choice if tool_choice is not None else _NO_TOOL_CHOICE)
         started = asyncio.get_running_loop().time()
         try:
-            async def publish(delta: Any) -> None:
-                if not params.get("stream"):
+            async def send_update(update: dict[str, Any]) -> None:
+                if update["sessionUpdate"] == STREAM_RESET_UPDATE:
+                    # A withdrawal is not an ACP schema update; the extension notification carries
+                    # the SAME versioned name on the wire (ext_notification prefixes the "_").
+                    await self.client.ext_notification(
+                        STREAM_RESET_METHOD,
+                        {
+                            "sessionId": session.id,
+                            "messageId": update["messageId"],
+                            "scopes": update["scopes"],
+                        },
+                    )
                     return
-                message_id = action_id
-                if delta.text:
-                    await self.client.session_update(
-                        session_id=session.id,
-                        update=AgentMessageChunk(
-                            session_update="agent_message_chunk",
-                            message_id=message_id,
-                            content=TextContentBlock(type="text", text=delta.text),
-                        ),
-                    )
-                if delta.reasoning:
-                    await self.client.session_update(
-                        session_id=session.id,
-                        update=AgentThoughtChunk(
-                            session_update="agent_thought_chunk",
-                            message_id=message_id,
-                            content=TextContentBlock(type="text", text=delta.reasoning),
-                        ),
-                    )
+                chunk_type = (
+                    AgentMessageChunk if update["sessionUpdate"] == "agent_message_chunk"
+                    else AgentThoughtChunk
+                )
+                await self.client.session_update(
+                    session_id=session.id,
+                    update=chunk_type(
+                        session_update=update["sessionUpdate"],
+                        message_id=update["messageId"],
+                        content=TextContentBlock(type="text", text=update["text"]),
+                    ),
+                )
 
+            publisher = _DeltaPublisher(send_update, action_id)
             event = await execute_completion(
                 action,
                 messages,
                 tools,
                 config,
-                delta_sink=publish if params.get("stream") else None,
+                delta_sink=publisher if params.get("stream") else None,
             )
         except asyncio.CancelledError:
             raise

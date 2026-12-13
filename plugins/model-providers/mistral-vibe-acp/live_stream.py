@@ -23,6 +23,9 @@ class LiveStream:
         self._include_usage = include_usage
         self._text: list[str] = []
         self._reasoning: list[str] = []
+        # A reset after the completed attempt's data chunk was emitted cannot withdraw the tool
+        # call it carried; refuse rather than let a retry re-emit (and possibly re-execute) it.
+        self._tool_calls_sent = False
         context = copy_context()
         Thread(target=context.run, args=(self._produce, run), name="vibe-acp-stream", daemon=True).start()
 
@@ -50,6 +53,9 @@ class LiveStream:
                 delta.reasoning_content = final_reasoning[len(sent_reasoning):] or None
             if hasattr(delta, "reasoning"):
                 delta.reasoning = final_reasoning[len(sent_reasoning):] or None
+            if chunks[0].choices and getattr(chunks[0].choices[0].delta, "tool_calls", None):
+                with self._lock:
+                    self._tool_calls_sent = True
             for chunk in chunks:
                 if not chunk.choices and not self._include_usage:
                     continue
@@ -64,14 +70,44 @@ class LiveStream:
     def text(self, value: str) -> None:
         if not value:
             return
-        self._text.append(value)
+        with self._lock:
+            self._text.append(value)
         self._send(self._content_chunk(value))
 
     def reasoning(self, value: str) -> None:
         if not value:
             return
-        self._reasoning.append(value)
+        with self._lock:
+            self._reasoning.append(value)
         self._send(self._reasoning_chunk(value))
+
+    def reset(self, scopes: tuple[str, ...] = ("text", "reasoning"), *, message_id: str = "") -> None:
+        """Withdraw this attempt's streamed fragments and tell the consumer to discard them.
+
+        Called from the ACP reader (the same thread that runs ``_produce``) when the provider
+        retracts an attempt. The final-text check then compares against the retry's own output.
+        """
+        kinds = tuple(scope for scope in scopes if scope in ("text", "reasoning"))
+        if not kinds:
+            raise ValueError(f"Unknown stream reset scopes {scopes!r}; expected text/reasoning")
+        with self._lock:
+            if self._tool_calls_sent:
+                raise RuntimeError(
+                    "Vibe ACP stream reset arrived after the completed attempt's tool call was emitted; "
+                    "refusing to withdraw or re-execute a tool call that the consumer already received."
+                )
+            if "text" in kinds:
+                self._text.clear()
+            if "reasoning" in kinds:
+                self._reasoning.clear()
+        from agent import acp_openai_bridge
+
+        build_chunk = getattr(acp_openai_bridge, "build_stream_reset_chunk", None)
+        if not callable(build_chunk):
+            raise RuntimeError(
+                "Hermes ACP transport lacks the stream reset event this provider emits; update Hermes."
+            )
+        self._send(build_chunk(self._model, message_id=message_id or None, scopes=kinds))
 
     def _content_chunk(self, value: str) -> Any:
         from types import SimpleNamespace as NS
