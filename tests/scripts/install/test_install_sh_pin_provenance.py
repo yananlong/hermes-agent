@@ -14,8 +14,10 @@ import json
 import os
 from pathlib import Path
 import shlex
+import socket
 import subprocess
 import sys
+import threading
 
 import pytest
 
@@ -80,7 +82,7 @@ def _home(tmp_path: Path, upstream: Path, name: str = "home", *, fork: Path | No
     return home
 
 
-def _run(home: Path, repo_url: str, body: str) -> subprocess.CompletedProcess:
+def _run(home: Path, repo_url: str, body: str, timeout: int = 120) -> subprocess.CompletedProcess:
     script = f"source {shlex.quote(INSTALL_SH.as_posix())} --manifest\nsleep() {{ :; }}\n{body}\n"
     install = home / "install"
     env = dict(
@@ -92,11 +94,11 @@ def _run(home: Path, repo_url: str, body: str) -> subprocess.CompletedProcess:
     env.pop("GIT_WORK_TREE", None)
     (home / "tmp").mkdir(exist_ok=True)
     return subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True,
-                          stdin=subprocess.DEVNULL, timeout=120, check=False)
+                          stdin=subprocess.DEVNULL, timeout=timeout, check=False)
 
 
-def _pin(home: Path, repo_url: str, commit: str) -> subprocess.CompletedProcess:
-    return _run(home, repo_url, f"INSTALL_COMMIT={shlex.quote(commit)}\nstage_repository")
+def _pin(home: Path, repo_url: str, commit: str, timeout: int = 120) -> subprocess.CompletedProcess:
+    return _run(home, repo_url, f"INSTALL_COMMIT={shlex.quote(commit)}\nstage_repository", timeout=timeout)
 
 
 def _install_dir(home: Path) -> Path:
@@ -107,6 +109,76 @@ def _version(install: Path):
     from hermes_cli.version_info import _git_version_info
 
     return _git_version_info(install)
+
+
+SENTINEL = "FAKE_REVIEW_TOKEN_7f3a"
+
+
+class _SilentServer:
+    """Accepts TCP connections and never answers: a stalled HTTP/ssh remote."""
+
+    def __init__(self):
+        self._sock = socket.socket()
+        self._sock.bind(("127.0.0.1", 0))
+        self._sock.listen(5)
+        self._sock.settimeout(0.2)
+        self._stopped = threading.Event()
+        self._conns: list[socket.socket] = []
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+
+    def _serve(self):
+        while not self._stopped.is_set():
+            try:
+                conn, _ = self._sock.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                return
+            self._conns.append(conn)
+
+    def __enter__(self):
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._stopped.set()
+        for conn in self._conns:
+            conn.close()
+        self._sock.close()
+        self._thread.join(timeout=5)
+
+    @property
+    def url(self) -> str:
+        host, port = self._sock.getsockname()
+        return f"http://{host}:{port}/upstream.git"
+
+
+class _DumbHttpServer:
+    """Serves a directory holding a bare repository over git's dumb HTTP protocol."""
+
+    def __init__(self, root: Path):
+        from functools import partial
+        from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+
+        class _Quiet(SimpleHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+        self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), partial(_Quiet, directory=str(root)))
+        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+
+    def __enter__(self):
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._httpd.shutdown()
+        self._httpd.server_close()
+        self._thread.join(timeout=5)
+
+    @property
+    def base_url(self) -> str:
+        return f"http://127.0.0.1:{self._httpd.server_port}"
 
 
 def test_pinned_fork_install_names_the_release_it_descends_from(tmp_path):
@@ -205,6 +277,143 @@ def test_a_non_github_checkout_uses_its_upstream_remote(tmp_path):
 
     assert again.returncode == 0, again.stdout + again.stderr
     assert _git(install, "rev-parse", "refs/tags/v1.0.0^{commit}") == shas["release"]
+    assert _version(install).base_version == "1.0.0"
+
+
+def _served_bare(tmp_path: Path, upstream: Path) -> Path:
+    """A bare copy of upstream under a directory a dumb HTTP server can publish."""
+    root = tmp_path / "serve"
+    root.mkdir()
+    _git(tmp_path, "clone", "-q", "--bare", str(upstream), str(root / "repo.git"))
+    _git(root / "repo.git", "update-server-info")
+    return root
+
+
+def test_a_fork_release_at_head_outranks_an_upstream_release_on_an_ancestor(tmp_path):
+    """The fork's own release names the checkout; an older upstream release must not."""
+    upstream, shas = _upstream(tmp_path)
+    fork = _fork(tmp_path, upstream)
+    _git(fork, "tag", "v0.5.0", shas["third"])
+    home = _home(tmp_path, upstream, fork=fork)
+
+    result = _pin(home, FORK_URL, shas["third"])
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    install = _install_dir(home)
+    assert _git(install, "rev-parse", "refs/tags/v0.5.0^{commit}") == shas["third"]
+    assert "v1.0.0" not in _git(install, "tag", "--list").split()
+    info = _version(install)
+    assert (info.base_version, info.distance, info.display_version) == ("0.5.0", 0, "0.5.0")
+
+
+def test_a_fork_release_replaces_a_previously_imported_upstream_tag(tmp_path):
+    """A tag name has one authority: when the fork publishes v1.0.0, that claim wins."""
+    upstream, shas = _upstream(tmp_path)
+    fork = _fork(tmp_path, upstream)
+    home = _home(tmp_path, upstream, fork=fork)
+    assert _pin(home, FORK_URL, shas["tip"]).returncode == 0
+    install = _install_dir(home)
+    assert _git(install, "rev-parse", "refs/tags/v1.0.0^{commit}") == shas["release"]
+
+    (upstream / "README").write_text("fork v1\n", encoding="utf-8")
+    _git(upstream, "commit", "-qam", "fork v1")
+    fork_release = _git(upstream, "rev-parse", "HEAD")
+    _git(upstream, "push", "-q", str(fork), "main")
+    _git(fork, "tag", "v1.0.0", fork_release)
+
+    result = _pin(home, FORK_URL, fork_release)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _git(install, "rev-parse", "refs/tags/v1.0.0^{commit}") == fork_release
+    info = _version(install)
+    assert (info.base_version, info.distance, info.display_version) == ("1.0.0", 0, "1.0.0")
+
+    again = _pin(home, FORK_URL, fork_release)
+    assert again.returncode == 0, again.stdout + again.stderr
+    assert "Fetching release tags" not in again.stdout
+    assert _git(install, "rev-parse", "refs/tags/v1.0.0^{commit}") == fork_release
+
+
+def test_release_provenance_warnings_redact_remote_credentials(tmp_path):
+    """An authenticated upstream URL never reaches the console or the install log."""
+    upstream, shas = _upstream(tmp_path)
+    fork = _fork(tmp_path, upstream)
+    home = _home(tmp_path, upstream, fork=fork)
+    assert _pin(home, FORK_URL, shas["tip"]).returncode == 0
+    install = _install_dir(home)
+    _git(install, "remote", "add", "upstream",
+         f"https://demo-user:{SENTINEL}@127.0.0.1:1/private.git")
+
+    result = _pin(home, FORK_URL, shas["tip"])
+    output = result.stdout + result.stderr
+
+    assert result.returncode == 0, output
+    assert "could not read release tags" in result.stdout
+    assert SENTINEL not in output
+    assert "***@" in result.stdout
+    log = home / ".hermes" / "logs" / "install.log"
+    if log.exists():
+        assert SENTINEL not in log.read_text(encoding="utf-8", errors="replace")
+
+
+def test_fetch_progress_redacts_remote_credentials(tmp_path):
+    """The progress label for the provenance fetch names the remote without its userinfo."""
+    upstream, shas = _upstream(tmp_path)
+    fork = _fork(tmp_path, upstream)
+    home = _home(tmp_path, upstream, fork=fork)
+    assert _pin(home, FORK_URL, shas["tip"]).returncode == 0
+    install = _install_dir(home)
+    served = _served_bare(tmp_path, upstream)
+    with _DumbHttpServer(served) as server:
+        credential_url = server.base_url.replace("http://", f"http://demo-user:{SENTINEL}@") + "/repo.git"
+        _git(install, "remote", "add", "upstream", credential_url)
+        _git(install, "tag", "-d", "v1.0.0")  # give the provenance fetch work to report
+        result = _pin(home, FORK_URL, shas["tip"], timeout=60)
+
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert "Fetching release tags from" in result.stdout
+    assert SENTINEL not in output
+    assert "***@" in result.stdout
+    assert _git(install, "rev-parse", "refs/tags/v1.0.0^{commit}") == shas["release"]
+
+
+def test_clone_progress_redacts_origin_credentials(tmp_path):
+    """The clone progress line names an authenticated HERMES_REPO_URL without its userinfo."""
+    upstream, shas = _upstream(tmp_path)
+    fork = _fork(tmp_path, upstream)
+    home = tmp_path / "home"
+    home.mkdir()
+    alias = f"https://demo-user:{SENTINEL}@github.com/example/private-fork.git"
+    (home / ".gitconfig").write_text(
+        f'[url "file://{fork}"]\n  insteadOf = {alias}\n'
+        f'[url "file://{upstream}"]\n  insteadOf = {OFFICIAL}\n',
+        encoding="utf-8",
+    )
+
+    result = _pin(home, alias, shas["tip"])
+    output = result.stdout + result.stderr
+
+    assert result.returncode == 0, output
+    assert "Cloning" in result.stdout
+    assert SENTINEL not in output
+    assert "***@" in result.stdout
+
+
+def test_a_silent_upstream_cannot_hold_the_repository_stage_open(tmp_path):
+    """A release source that accepts the connection and never answers is given up on."""
+    upstream, shas = _upstream(tmp_path)
+    fork = _fork(tmp_path, upstream)
+    home = _home(tmp_path, upstream, fork=fork)
+    assert _pin(home, FORK_URL, shas["tip"]).returncode == 0
+    install = _install_dir(home)
+
+    with _SilentServer() as silent:
+        _git(install, "remote", "add", "upstream", silent.url)
+        result = _pin(home, FORK_URL, shas["tip"], timeout=45)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "could not read release tags" in result.stdout
     assert _version(install).base_version == "1.0.0"
 
 
