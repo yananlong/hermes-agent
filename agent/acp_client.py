@@ -34,10 +34,13 @@ from types import SimpleNamespace
 from typing import IO, Any, cast
 
 from agent.acp_openai_bridge import (
+    STREAM_RESET_NAME,
     completion_to_stream_chunks as _completion_to_stream_chunks,
     extract_tool_calls_from_text as _extract_tool_calls_from_text,
     render_tool_bridge_sections as _render_tool_bridge_sections,
+    validate_stream_reset as _validate_stream_reset,
 )
+from agent.errors import StreamResetError
 from agent.file_safety import (
     get_nt_namespace_error, get_read_block_error, get_write_denied_error, is_write_approval_required)
 from agent.redact import redact_sensitive_text
@@ -47,6 +50,9 @@ logger = logging.getLogger(__name__)
 _DEFAULT_TIMEOUT_SECONDS = 900.0
 # ACP JSON-RPC error code meaning "authentication required" (the agent CLI is not signed in).
 _ACP_AUTH_REQUIRED = -32000
+# ACP extension notification (the provider's ``ext_notification`` adds the leading "_") that
+# withdraws provisional output for the current message before a retried attempt restates it.
+_STREAM_RESET_METHOD = STREAM_RESET_NAME
 _ROLE_LABELS = {"system": "System", "user": "User", "assistant": "Assistant", "tool": "Tool", "context": "Context"}
 # Probe verdicts per binary path (~50ms --help paid once per process). Only definitive
 # True/False is cached, so a CLI installed mid-session is picked up.
@@ -548,6 +554,42 @@ class ACPClient:
             _request("session/prompt", prompt, text_parts=text_parts, reasoning_parts=reasoning_parts)
             return "".join(text_parts), "".join(reasoning_parts)
 
+    def _withdraw_stream(self, params: dict[str, Any], text_parts: list[str] | None, reasoning_parts: list[str] | None) -> None:
+        """Apply a provider's versioned withdrawal of the current prompt's streamed output.
+
+        The notification names the message it withdraws. A plain accumulator is emptied; a sink
+        exposing ``reset`` is told (so it can withdraw output it already forwarded downstream);
+        a sink that is neither fails closed instead of keeping withdrawn text.
+        """
+        session_id = params.get("sessionId")
+        if not isinstance(session_id, str) or not session_id.strip():
+            raise StreamResetError("ACP stream reset is missing its sessionId; refusing to guess which message to withdraw.")
+        reset = _validate_stream_reset({
+            "name": STREAM_RESET_NAME, "messageId": params.get("messageId"), "scopes": params.get("scopes"),
+        })
+        message_id = reset["messageId"] or ""
+        for kind, sink in (("text", text_parts), ("reasoning", reasoning_parts)):
+            if kind in reset["scopes"]:
+                self._reset_stream_sink(sink, kind, reset["scopes"], message_id)
+
+    @staticmethod
+    def _reset_stream_sink(sink: Any, kind: str, scopes: tuple[str, ...], message_id: str) -> None:
+        if sink is None:
+            return
+        reset = getattr(sink, "reset", None)
+        if callable(reset):
+            own_scopes = tuple(scope for scope in scopes if scope == kind)
+            if own_scopes:
+                reset(own_scopes, message_id=message_id)
+            return
+        if isinstance(sink, list):
+            sink.clear()
+            return
+        raise StreamResetError(
+            f"{type(sink).__name__} cannot withdraw streamed {kind} for message {message_id or 'unknown'}: "
+            "it was built only to append. Refusing to continue with withdrawn output kept."
+        )
+
     def _handle_server_message(
         self, msg: dict[str, Any], *, process: subprocess.Popen[str], cwd: str, text_parts: list[str] | None, reasoning_parts: list[str] | None,
         allow_file_requests: bool = True,
@@ -556,6 +598,9 @@ class ACPClient:
         method = msg.get("method")
         if not isinstance(method, str):
             return False
+        if method == _STREAM_RESET_METHOD:
+            self._withdraw_stream(msg.get("params") or {}, text_parts, reasoning_parts)
+            return True
         if method == "session/update":
             update = (msg.get("params") or {}).get("update") or {}
             content = update.get("content") or {}

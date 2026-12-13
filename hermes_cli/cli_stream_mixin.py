@@ -590,6 +590,35 @@ class CLIStreamMixin:
         self._stream_box_live = False
         self._release_held_status_lines()
 
+    def _stream_reset(self, message_id="", scopes=("text", "reasoning")) -> bool:
+        """Withdraw the live attempt after a provider restart, then continue streaming the retry.
+
+        The terminal scrollback cannot un-print lines, so the already-shown attempt is closed
+        with an explicit withdrawal notice rather than silently left as part of the answer; all
+        buffered (not-yet-printed) withdrawn text is discarded, and the retry opens a fresh box.
+        """
+        if not self.streaming_enabled:  # ty: ignore[missing-attribute]  # attribute on the composed CLI class
+            return False
+        had_output = bool(
+            getattr(self, "_stream_box_opened", False)
+            or getattr(self, "_reasoning_box_opened", False))
+        # Drop the withdrawn attempt's buffered fragments instead of flushing them to the screen.
+        self._stream_buf = ""
+        self._stream_prefilt = ""
+        self._stream_table_buf = []
+        self._in_stream_table = False
+        self._in_reasoning_block = False
+        self._reasoning_buf = ""
+        self._reasoning_preview_buf = ""
+        self._reasoning_box_opened = False
+        if had_output and getattr(self, "_stream_box_opened", False):
+            self._flush_stream()  # closes the live box; its buffers are already empty
+        self._reset_stream_state()
+        if had_output:
+            from cli import _ACCENT, _RST, _cprint
+            _cprint(f"{_ACCENT}  ↻ provider restarted this answer; the text above was withdrawn{_RST}")
+        return True
+
     def _reset_stream_state(self) -> None:
         """Reset streaming state before each agent invocation."""
         self._stream_buf = ""

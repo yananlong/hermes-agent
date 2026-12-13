@@ -813,6 +813,11 @@ class CLIAgentSetupMixin:
             import cli as _cli
             _cli_mod: Any = _cli
             _cli_mod._active_agent_ref = self.agent
+            # A provider retry mid-stream withdraws the live attempt; the CLI closes its box with
+            # a visible notice and streams the retry into a fresh one (see _stream_reset).
+            reset_callback = getattr(self, "_stream_reset", None)
+            self.agent.stream_reset_callback = (  # ty: ignore[unresolved-attribute]  # composed agent type
+                reset_callback if self.streaming_enabled else None)  # ty: ignore[missing-attribute]  # composed CLI class
             self.agent.control_update_callback = self._mark_automation_stale
             from hermes_cli.gateway_tools_notify import paint_viewer_turn
             self.agent.viewer_turn_callback = lambda event: paint_viewer_turn(self, event)

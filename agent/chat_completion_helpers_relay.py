@@ -12,6 +12,8 @@ from __future__ import annotations
 from types import SimpleNamespace
 from typing import Any
 
+from agent.acp_openai_bridge import validate_stream_reset
+from agent.errors import StreamResetError
 from agent.chat_completion_helpers_tool_calls import _ToolCallAccumulator
 from session_rules.turns import flatten_message_text
 from agent.reasoning_summaries import separate_glued_reasoning_blocks
@@ -53,6 +55,21 @@ class RelayChatAccumulator:
         self._finish_reason = choice.get("finish_reason") or self._finish_reason
         delta = choice.get("delta")
         if not isinstance(delta, dict):
+            return
+        reset = delta.get("hermes_stream_reset")
+        if reset is not None:
+            reset = validate_stream_reset(reset)
+            if self._tool_calls.acc:
+                raise StreamResetError(
+                    f"Provider withdrew message {reset['messageId'] or 'unknown'} after streamed tool-call output; "
+                    "refusing to keep a tool call that cannot be re-executed."
+                )
+            self._content.clear()
+            self._reasoning.clear()
+            self._refusal.clear()
+            self._reasoning_details.clear()
+            self._usage = None
+            self._finish_reason = None
             return
         if delta.get("role"):
             self._role = delta["role"]
