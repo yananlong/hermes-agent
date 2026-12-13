@@ -607,6 +607,22 @@ def test_wire_preserves_exact_escaped_tool_arguments_without_native_protocol():
     assert history[1]["name"] == "terminal"
 
 
+def test_wire_rejects_duplicate_tool_call_ids_instead_of_overwriting_the_first_name():
+    """A repeated id cannot identify two calls: the second name would rename the first result."""
+    _plugin_package()
+    from hermes_vibe_acp.wire import UnsupportedPayload, normalized_messages
+
+    history = [
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "call-dup", "type": "function", "function": {"name": "delegate_task", "arguments": "{}"}},
+            {"id": "call-dup", "type": "function", "function": {"name": "terminal", "arguments": "{}"}},
+        ]},
+        {"role": "tool", "tool_call_id": "call-dup", "content": "done"},
+    ]
+    with pytest.raises(UnsupportedPayload, match="more than once"):
+        normalized_messages(history)
+
+
 def test_real_vibe_child_does_not_require_native_package_in_hermes_parent(tmp_path: Path, monkeypatch):
     if not VIBE_BINARY:
         pytest.skip("vibe-acp executable is not on PATH")

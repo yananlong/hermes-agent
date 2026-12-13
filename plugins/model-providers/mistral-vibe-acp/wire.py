@@ -116,6 +116,13 @@ def normalized_messages(rows: list[Any]) -> list[dict[str, Any]]:
                 call_id, name = call.get("id"), function.get("name")
                 if not isinstance(call_id, str) or not call_id or not isinstance(name, str) or not name:
                     raise UnsupportedPayload("Assistant tool calls require non-empty IDs and function names")
+                if call_id in call_names:
+                    # Results are matched to calls by id alone; a repeated id would make the
+                    # later call rename the earlier call's result ("terminal" executing the
+                    # delegate_task output). Fail closed instead of guessing which call it is.
+                    raise UnsupportedPayload(
+                        f"Assistant tool call id {call_id!r} appears more than once in the history"
+                    )
                 raw_args, value = _json_object(function.get("arguments", "{}"), f"Tool {name!r}")
                 parts.append({
                     "type": "tool_call", "id": call_id, "name": name,
