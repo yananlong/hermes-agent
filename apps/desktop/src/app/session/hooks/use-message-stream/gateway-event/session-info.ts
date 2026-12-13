@@ -54,6 +54,7 @@ import {
   stripPatchKeys
 } from '../utils'
 
+import { paintDeferredCorrections } from './correction'
 import { payTurnEndReport, runningEdge } from './turn-end-report'
 import type { GatewayEventContext } from './types'
 
@@ -484,6 +485,10 @@ export function handleSessionInfoEvent(ctx: GatewayEventContext): boolean {
     const rebound = maybeRebindPaneToRebuiltRuntime(ctx)
 
     reconcileSessionInfoPendingSubmissions(ctx)
+
+    // A correction accepted mid-turn but never painted (this view missed the accepted frame)
+    // rides its requeued admission: the queued prompt starting is where its words belong.
+    paintDeferredCorrections(ctx)
 
     // Apply session-scoped fields when the event targets the active
     // session, OR when it's a global broadcast and we have no session.

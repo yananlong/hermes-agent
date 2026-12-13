@@ -59,7 +59,12 @@ const COMPARED_FIELDS = [
   'completedAt',
   // Turn wall-clock duration — stamps the visible "⏱ 38s" badge, so a change
   // must re-render (set once at completion; stable afterwards).
-  'durationS'
+  'durationS',
+  // A correction row's mark and the authority's journal id: the id is what tells a replayed
+  // `correction` frame or a resume projection that this row already is that correction, so the
+  // view's copy must carry the tag the moment an ACK or frame names it.
+  'correction',
+  'correctionId'
 ] as const
 
 const IGNORED_FIELDS = ['attachmentRefs', 'parts', 'serverRowSpan', 'submissionId'] as const
@@ -182,7 +187,7 @@ function nativeRowIdsEquivalent(a: ChatMessage['nativeRowIds'], b: ChatMessage['
 // interim bubble restores the bar); `queuedTurnStarted` must reach the view's
 // copy because resume seeds session state from it; `continued` is set once, at
 // the continuation's start, so a resume waiting meanwhile must keep it.
-const FLAG_FIELDS = ['interim', 'queuedTurnStarted', 'continued'] as const
+const FLAG_FIELDS = ['correction', 'interim', 'queuedTurnStarted', 'continued'] as const
 
 const flagsDiffer = (a: ChatMessage, b: ChatMessage) =>
   a.pluginCard?.cardId !== b.pluginCard?.cardId ||
@@ -215,6 +220,7 @@ export function chatMessagesEquivalent(a: ChatMessage, b: ChatMessage): boolean 
     displayDescriptorsDiffer(a, b) ||
     a.hidden !== b.hidden ||
     a.branchGroupId !== b.branchGroupId ||
+    a.correctionId !== b.correctionId ||
     a.timestamp !== b.timestamp ||
     a.completedAt !== b.completedAt ||
     flagsDiffer(a, b) ||

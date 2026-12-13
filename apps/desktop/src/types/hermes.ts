@@ -900,6 +900,11 @@ export interface SessionResumeResult {
      *  and before the output it redirected (#73793). Omitted by older
      *  gateways. */
     correction_offsets?: number[]
+    /** Parallel to `corrections`: the authority's journal id for each, so a viewer that already
+     *  saw one (its own optimistic row, a replayed `correction` frame) does not paint it again
+     *  from the snapshot. Omitted by older gateways, and by an owner whose contract predates
+     *  the field — the projection then falls back to its text rule. */
+    correction_ids?: string[]
     /** Display classification of a synthetic starting prompt (`process_complete`,
      *  `async_delegation_complete`, `hidden`, …) — the same typing the persisted
      *  row gets, so a reconnect renders the live prompt like history will

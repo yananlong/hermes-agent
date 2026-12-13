@@ -7,9 +7,14 @@ import { type MutableRefObject, useCallback, useEffect, useRef } from 'react'
 import { type ResolvedOwner, transcribeAudio } from '@/hermes'
 import { useI18n } from '@/i18n'
 import { attachmentPathNeedsUpload } from '@/lib/attachment-upload-policy'
-import { type ChatMessage, textPart } from '@/lib/chat-messages'
+import { type ChatMessage, chatMessageText, textPart } from '@/lib/chat-messages'
 import { isSlashCommandText, pathLabel } from '@/lib/chat-runtime'
 import { sanitizeComposerInput } from '@/lib/composer-input-sanitize'
+import {
+  correctionIsPainted,
+  createCorrectionLedger,
+  markCorrectionPainted
+} from '@/lib/correction-ledger'
 import { slashWithAttachmentsRefusal } from '@/lib/desktop-slash-commands'
 import { triggerHaptic } from '@/lib/haptics'
 import { setMutableRef } from '@/lib/mutable-ref'
@@ -340,7 +345,7 @@ export function usePromptActions({
       role: ChatMessage['role'],
       text: string,
       storedSessionId?: string | null,
-      options: { appendAfterActiveReply?: boolean } = {}
+      options: { appendAfterActiveReply?: boolean; correction?: true } = {}
     ) => {
       // Strip ANSI: slash-command output from the backend worker carries SGR
       // color codes (e.g. "Unknown command" in red). The ESC byte is invisible
@@ -360,7 +365,11 @@ export function usePromptActions({
           const message: ChatMessage = {
             id: messageId,
             role,
-            parts: [textPart(body)]
+            parts: [textPart(body)],
+            // A mid-turn correction's own row: it is a boundary between two stretches of
+            // output, and its ticket (the authority's `correction_id`) arrives with the ACK or
+            // the fanout frame, whichever reaches this window first.
+            ...(options.correction ? { correction: true as const } : {})
           }
 
           // Mid-turn correction: arrival order. The bubble lands after the
@@ -924,7 +933,52 @@ export function usePromptActions({
       const send = async (id: string): Promise<boolean> => {
         // Reserve the correction's arrival position, but do not seal the live
         // stream until acceptance: a refusal must leave in-flight deltas intact.
-        const messageId = appendSessionTextMessage(id, 'user', text, target.storedSessionId)
+        const messageId = appendSessionTextMessage(id, 'user', text, target.storedSessionId, { correction: true })
+
+        // The authority journals this acceptance and publishes a `correction` frame to every
+        // attached viewer, this socket included, BEFORE it answers the RPC. Whichever lands
+        // first paints; the ticket makes the other a no-op. When the frame won, this optimistic
+        // row is the duplicate and leaves — the frame's row already holds the arrival boundary.
+        const claimCorrection = (correctionId: null | string): void => {
+          updateSessionState(id, state => {
+            const ledger = state.correctionLedger ?? createCorrectionLedger()
+            const row = state.messages.find(message => message.id === messageId)
+            const paintedElsewhere =
+              row !== undefined &&
+              (correctionId
+                ? correctionIsPainted(ledger, correctionId) && row.correctionId !== correctionId
+                : state.messages.some(
+                    message =>
+                      message.id !== messageId &&
+                      message.correction === true &&
+                      chatMessageText(message).trim() === text
+                  ))
+
+            markCorrectionPainted(ledger, correctionId)
+
+            if (!row) {
+              return state.correctionLedger === ledger ? state : { ...state, correctionLedger: ledger }
+            }
+
+            if (paintedElsewhere) {
+              return {
+                ...state,
+                correctionLedger: ledger,
+                messages: state.messages.filter(message => message.id !== messageId)
+              }
+            }
+
+            return {
+              ...state,
+              correctionLedger: ledger,
+              messages: state.messages.map(message =>
+                message.id === messageId
+                  ? { ...message, correction: true as const, ...(correctionId ? { correctionId } : {}) }
+                  : message
+              )
+            }
+          })
+        }
 
         const discardOptimisticMessage = () =>
           updateSessionState(id, state => ({
@@ -955,10 +1009,16 @@ export function usePromptActions({
             return true
           }
 
+          const acceptedCorrectionId =
+            typeof result?.correction_id === 'string' && result.correction_id ? result.correction_id : null
+
           if (result?.status === 'redirected') {
             if (mode === 'interrupt') {
               flushStreamDeltas(id)
+              claimCorrection(acceptedCorrectionId)
               updateSessionState(id, state => sealAcceptedCorrection(state, messageId))
+            } else {
+              claimCorrection(acceptedCorrectionId)
             }
 
             triggerHaptic('submit')
@@ -971,8 +1031,10 @@ export function usePromptActions({
             // accepted steer joins this one after its running tool.
             if (mode === 'steer') {
               flushStreamDeltas(id)
+              claimCorrection(acceptedCorrectionId)
               updateSessionState(id, state => sealAcceptedCorrection(state, messageId, { keepRunningTools: true }))
             } else {
+              claimCorrection(acceptedCorrectionId)
               moveOptimisticMessageToEnd()
             }
 
