@@ -14,6 +14,7 @@ from typing import Any
 
 from agent.transports.chat_completions import (
     ChatCompletionsTransport,
+    _mistral_tool_id,
     _route_requires_mistral_tool_ids,
 )
 from providers.base import ProviderProfile
@@ -21,6 +22,10 @@ from providers.base import ProviderProfile
 MISTRAL_ID = re.compile(r"[A-Za-z0-9]{9}")
 PROCESS_ROUTE = {"base_url": "process://structured-acp"}
 FOREIGN_ALIAS = "deepseek-v4-1-flash-1017"
+# A raw id whose digest is itself a legal Mistral id: another call may already hold it.
+COLLIDING_LITERAL_ID = _mistral_tool_id("call_foo")
+assert COLLIDING_LITERAL_ID == "Ke3wpZxZr" and COLLIDING_LITERAL_ID != "call_foo"
+
 
 
 def _profile(**overrides: Any):
@@ -98,3 +103,93 @@ def test_declaration_reaches_the_route_predicate():
     assert not _route_requires_mistral_tool_ids(
         "structured-acp", FOREIGN_ALIAS, "process://structured-acp", profile=_profile(),
     )
+
+
+def _call(call_id: str, name: str):
+    return {"id": call_id, "type": "function", "function": {"name": name, "arguments": "{}"}}
+
+
+def _two_call_history(call_ids, result_ids):
+    """One batch with two simultaneous calls, then one tool result per call."""
+    return [
+        {"role": "user", "content": "run both"},
+        {"role": "assistant", "content": "", "tool_calls": [
+            _call(call_ids[0], "delegate_task"),
+            _call(call_ids[1], "terminal"),
+        ]},
+        {"role": "tool", "content": "delegated", "tool_call_id": result_ids[0]},
+        {"role": "tool", "content": "done", "tool_call_id": result_ids[1]},
+    ]
+
+
+def _wire_pairs(history):
+    kwargs = ChatCompletionsTransport().build_kwargs(
+        FOREIGN_ALIAS, history, [_tool()], provider_profile=_profile(requires_mistral_tool_ids=True),
+        provider_name="structured-acp", base_url="process://structured-acp",
+    )
+    call_ids = [tc["id"] for row in kwargs["messages"] if row.get("tool_calls")
+                for tc in row["tool_calls"]]
+    results = [row["tool_call_id"] for row in kwargs["messages"] if row["role"] == "tool"]
+    return call_ids, results, kwargs["messages"]
+
+
+def test_colliding_ids_in_one_batch_stay_distinct_and_each_result_pairs_with_its_own_call():
+    """``call_foo`` hashes onto a legal id another call already carries; both must survive.
+
+    A duplicated wire id makes the provider key two calls by one id, so it overwrites
+    the first call's name and the first result is later executed as the second call.
+    """
+    history = _two_call_history(
+        ("call_foo", COLLIDING_LITERAL_ID), ("call_foo", COLLIDING_LITERAL_ID),
+    )
+    call_ids, result_ids, _ = _wire_pairs(history)
+
+    assert len(set(call_ids)) == 2, call_ids
+    assert all(MISTRAL_ID.fullmatch(call_id) for call_id in call_ids)
+    assert result_ids == call_ids
+    # The wire copy is what moves; the stored history keeps its own ids.
+    assert [tc["id"] for tc in history[1]["tool_calls"]] == ["call_foo", COLLIDING_LITERAL_ID]
+
+
+def test_an_already_valid_id_keeps_its_identity_when_another_raw_id_hashes_onto_it():
+    """Which call wins must not rewrite an id that was already legal: past results hold it."""
+    history = _two_call_history(
+        (COLLIDING_LITERAL_ID, "call_foo"), (COLLIDING_LITERAL_ID, "call_foo"),
+    )
+    call_ids, result_ids, _ = _wire_pairs(history)
+
+    assert call_ids[0] == COLLIDING_LITERAL_ID
+    assert call_ids[1] != COLLIDING_LITERAL_ID
+    assert result_ids == call_ids
+
+
+def test_collision_pairing_survives_the_next_turn_when_the_history_grows():
+    """History is append-only: the first turn's ids must not move when later calls arrive."""
+    first_turn = _two_call_history(
+        ("call_foo", COLLIDING_LITERAL_ID), ("call_foo", COLLIDING_LITERAL_ID),
+    )
+    call_ids, _, _ = _wire_pairs(first_turn)
+
+    next_turn = first_turn + [
+        {"role": "assistant", "content": "", "tool_calls": [_call("call_bar", "read_file")]},
+        {"role": "tool", "content": "data", "tool_call_id": "call_bar"},
+        {"role": "user", "content": "now summarize"},
+    ]
+    next_call_ids, next_result_ids, _ = _wire_pairs(next_turn)
+
+    assert next_call_ids[:2] == call_ids
+    assert next_result_ids[:2] == call_ids
+    assert next_result_ids[2] == next_call_ids[2]
+    assert len(set(next_call_ids)) == 3
+
+
+def test_retry_repeats_the_same_collision_free_assignment():
+    """A retried request must send the same ids: the cache prefix and the pairing depend on it."""
+    history = _two_call_history(
+        ("call_foo", COLLIDING_LITERAL_ID), ("call_foo", COLLIDING_LITERAL_ID),
+    )
+    first = _wire_pairs(history)[:2]
+    second = _wire_pairs(history)[:2]
+
+    assert first == second
+    assert len(set(first[0])) == 2
