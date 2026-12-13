@@ -322,7 +322,12 @@ class CodexAppServerSession:
                 # renders it. Rides client construction rather than `turn/start` so it also
                 # covers turns whose params we do not build (compaction, resumed threads).
                 extra_args=['-c', 'model_reasoning_summary="auto"'])
-            self._client.initialize(client_name="hermes", client_title="Hermes Agent", client_version=_get_hermes_version())
+            # A daemon peer arrives ALREADY handshaken: joining it runs initialize/initialized
+            # as the liveness probe (hermes_cli.codex_linked_threads' readers depend on that).
+            # Re-initializing it raises "already initialized" before thread/resume/start, so
+            # only a client that has not handshaken runs the session's own handshake.
+            if not getattr(self._client, "initialized", False):
+                self._client.initialize(client_name="hermes", client_title="Hermes Agent", client_version=_get_hermes_version())
         # Permissions are NOT sent on thread/start: codex gates ``thread/start.permissions``
         # behind experimentalApi + a matching ``[permissions]`` table in ~/.codex/config.toml.
         # Hermes supplies the agent identity through its own system prompt; ``personality: "none"`` strips

@@ -26,6 +26,7 @@ client runs one asyncio loop on a daemon thread and shuttles frames between asyn
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -62,6 +63,8 @@ class CodexAppServerWire(Protocol):
     def take_notification(self, timeout: float = ...) -> Optional[dict]: ...
     def take_server_request(self, timeout: float = ...) -> Optional[dict]: ...
     def stderr_tail(self, n: int = ...) -> list[str]: ...
+    @property
+    def initialized(self) -> bool: ...
     def is_alive(self) -> bool: ...
     def close(self, timeout: float = ...) -> None: ...
 
@@ -167,9 +170,21 @@ class CodexDaemonPeerClient:
         # Connect + reader now: construction failing IS the "daemon absent" signal
         # the caller falls back on. start() spins the loop, _connect() performs the
         # WebSocket handshake, then the reader task is created ON that loop.
-        self._loop.start()
-        self._ws = self._loop.call(self._connect(), timeout=_CONNECT_TIMEOUT)
-        self._reader_task = self._loop.call(_spawn_reader(self), timeout=_CONNECT_TIMEOUT)
+        self._ws = None
+        try:
+            self._loop.start()
+            self._ws = self._loop.call(self._connect(), timeout=_CONNECT_TIMEOUT)
+            self._reader_task = self._loop.call(_spawn_reader(self), timeout=_CONNECT_TIMEOUT)
+        except BaseException:
+            # A caller never receives this object, so nobody can close() it: retire the loop
+            # thread (and any half-open socket) here or every failed probe leaks one thread.
+            self._closed = True
+            ws, self._ws = self._ws, None
+            if ws is not None:
+                with contextlib.suppress(Exception):
+                    self._loop.call(self._teardown(ws, None), timeout=_CONNECT_TIMEOUT)
+            self._loop.stop()
+            raise
 
     # -- lifecycle ---------------------------------------------------------------
 
@@ -320,6 +335,11 @@ class CodexDaemonPeerClient:
         with self._diag_lock:
             return list(self._diagnostics[-n:])
 
+    @property
+    def initialized(self) -> bool:
+        """True once ``initialize``/``initialized`` completed — the join probe does it first."""
+        return self._initialized
+
     def is_alive(self) -> bool:
         """The WebSocket connection is the transport's liveness (a closed socket is a
         dead peer: the session loop must retire instead of waiting on the deadline)."""
@@ -402,6 +422,26 @@ def connect_daemon_peer(codex_home: Path | str, *,
         return None
 
 
+def _routed_profile_codex_home() -> Optional[str]:
+    """The ROUTED profile's own CODEX_HOME setting — never the process environment's value.
+
+    ``os.environ`` holds the LAUNCH profile's Codex setting, and ``get_secret`` falls through to
+    it when no scope is bound (single-profile deployments inject credentials that way), so a
+    routed profile reads only its bound scope and, with no scope bound, the HERMES_HOME
+    override's own secret files (``override_home_secret`` — the same builds the spawn site's
+    ``build_profile_secret_scope`` does).
+    """
+    from agent.secret_scope import current_secret_scope, override_home_secret
+
+    scope = current_secret_scope()
+    if scope is not None:
+        value = scope.get("CODEX_HOME")
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    value = override_home_secret("CODEX_HOME")
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
 def resolve_probe_codex_home(codex_home: Optional[str] = None) -> Optional[Path]:
     """The CODEX_HOME the spawned client would use, for daemon probing.
 
@@ -409,32 +449,39 @@ def resolve_probe_codex_home(codex_home: Optional[str] = None) -> Optional[Path]
     profile scope's configured ``CODEX_HOME``, then the environment, then the shared
     ``~/.codex`` default. A ROUTED profile that has not named its own home returns None
     (fail closed, matching the spawn site's own "routed profile must configure
-    CODEX_HOME" refusal) instead of silently probing the launch profile's Codex store.
+    CODEX_HOME" refusal) instead of silently probing the launch profile's Codex store:
+    the process environment holds THAT profile's setting, so it is never consulted for a
+    routed profile.
     """
     explicit = str(codex_home or "").strip()
     if explicit:
         return Path(explicit).expanduser()
-    configured: object = None
-    try:
-        from agent.secret_scope import get_secret
-
-        configured = get_secret("CODEX_HOME")
-    except Exception:  # unscoped multiplex context: the spawn site raises the real error
-        logger.debug("CODEX_HOME secret scope unavailable; falling back to the environment", exc_info=True)
-        configured = None
-    if isinstance(configured, str) and configured.strip():
-        return Path(configured.strip()).expanduser()
-    env_home = os.environ.get("CODEX_HOME", "").strip()
-    if env_home:
-        return Path(env_home).expanduser()
     try:
         from hermes_constants import get_hermes_home
         from tools.environments.local import _is_routed_home
 
-        if _is_routed_home(get_hermes_home()):
-            return None
+        routed = _is_routed_home(get_hermes_home())
     except Exception:  # pragma: no cover - launch-scope resolution must not block probing
-        logger.debug("routed-home check failed; treating the Codex home as shared", exc_info=True)
+        logger.debug("routed-home check failed; treating the Codex home as the launch profile's", exc_info=True)
+        routed = True  # cannot tell whose store os.environ names: never probe it
+    configured: object = None
+    if routed:
+        configured = _routed_profile_codex_home()
+    else:
+        try:
+            from agent.secret_scope import get_secret
+
+            configured = get_secret("CODEX_HOME")
+        except Exception:  # unscoped multiplex context: the spawn site raises the real error
+            logger.debug("CODEX_HOME secret scope unavailable; falling back to the environment", exc_info=True)
+            configured = None
+    if isinstance(configured, str) and configured.strip():
+        return Path(configured.strip()).expanduser()
+    if routed:
+        return None
+    env_home = os.environ.get("CODEX_HOME", "").strip()
+    if env_home:
+        return Path(env_home).expanduser()
     return Path.home() / ".codex"
 
 

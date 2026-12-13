@@ -510,6 +510,43 @@ def _linked_truncation_refusal(rid, kind: str) -> dict:
     return _err(rid, 4008, f"Editing or regenerating a linked {linked_foreign_label(kind)} thread is not supported")  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
 
 
+@contextlib.contextmanager
+def _admission_read_store(session):
+    """This session's store opened WITHOUT creating, migrating or repairing it, or None.
+
+    The unconfirmed-truncation refusal runs before any consent, so proving whether the row is a
+    pointer must cost no durable write: a read-only reader never creates ``state.db``, its schema
+    cache or its locks. A profile with no store yet holds no rows, hence no pointer; the launch
+    store is already open in this process, so reading it adds nothing.
+    """
+    profile_home = session.get("profile_home")
+    if not profile_home:
+        with _session_db(session) as db:  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
+            yield db
+        return
+    from pathlib import Path
+
+    from persistence_assembly import open_persistence_reader, profile_scope, store_exists
+
+    reader = None
+    try:
+        home = Path(str(profile_home))
+        if not store_exists(profile_scope(home=home)):
+            yield None
+            return
+        reader = open_persistence_reader(home)
+        handle = reader.__enter__()
+    except Exception:  # health: allow BLE001 -- an unreadable store proves nothing either way
+        logger.debug("truncation admission could not read the profile store read-only", exc_info=True)  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
+        yield None
+        return
+    try:
+        yield handle
+    finally:
+        with contextlib.suppress(Exception):
+            reader.__exit__(None, None, None)
+
+
 def _truncation_admission(rid, sid, session, params, history):
     """Refuse a linked pointer or an unconfirmed/malformed cut before row-id resolution.
 
@@ -520,10 +557,23 @@ def _truncation_admission(rid, sid, session, params, history):
     that cannot answer is not proof either way, so an unconfirmed (leaked-state) request still
     refuses without resolving row ids or healing live history with row stamps. A confirmed cut
     then re-checks through the fail-closed reader.
+
+    The consent gate itself runs BEFORE writable persistence: an unconfirmed cut is refused
+    without opening (and so creating, migrating or repairing) the profile's store, while the
+    pointer proof above still uses a read-only reader. Only a CONFIRMED cut opens the store.
     """
     from hermes_cli.foreign_linked_store import linked_foreign_kind
+    from utils import is_truthy_value  # the same object server.py rebinds; imported for typing
 
     session_key = session.get("session_key") or sid
+    if not is_truthy_value(params.get("confirm_truncate")):
+        with _admission_read_store(session) as store:
+            if kind := _proven_linked_kind(store, session_key):
+                return _linked_truncation_refusal(rid, kind)
+        # ``_parse_truncation_params`` IS the consent gate: without ``confirm_truncate`` it
+        # always answers 4004/4029, so this branch can never reach a durable write.
+        _, _, admission_error = _parse_truncation_params(rid, sid, session, params, history)
+        return admission_error
     with _session_db(session) as db, _persistence_for(db) as store:  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
         if store is None:
             return _err(rid, 5008, "session database is unavailable")  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
