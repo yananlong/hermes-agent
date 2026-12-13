@@ -183,6 +183,10 @@ export interface Msg {
   role: Role
   /** The durable message row of a resumed user prompt (backtrack browsing finds its prompt by it). */
   rowId?: number
+  /** Display-only identity of a durable mid-turn correction row (`session.resume`'s
+   *  `display_messages`): lets resume tell the journal's still-open copy of a correction
+   *  from the turn's opening prompt when both carry the same words. */
+  correction?: boolean
   text: string
   // Unix seconds the message was authored (persisted transcript timestamp on
   // rehydrate, wall clock at append time for live rows). Rendered as a dim

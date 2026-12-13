@@ -47,12 +47,69 @@ const assistantReasoning = (row: ChildTranscriptRow): string | undefined => {
     : undefined
 }
 
+/** A terminal tool's stored result envelope (`{"output", "exit_code", "error"}`,
+ *  `tools/terminal_tool_result.py` / `terminal_tool._error_json`). Its raw JSON is a
+ *  protocol body, not something a reader wants to see: the child chat shows the output. */
+const terminalEnvelopeText = (value: unknown): string | undefined => {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return undefined
+  }
+
+  const record = value as Record<string, unknown>
+
+  if (typeof record.output !== 'string' || (!('exit_code' in record) && !('error' in record))) {
+    return undefined
+  }
+
+  const parts: string[] = []
+
+  if (record.output) {
+    parts.push(record.output)
+  }
+
+  const error = typeof record.error === 'string' ? record.error.trim() : ''
+
+  if (error && !record.output.includes(error)) {
+    parts.push(error)
+  }
+
+  const exit = record.exit_code
+
+  if (typeof exit === 'number' && Number.isFinite(exit) && exit !== 0) {
+    parts.push(`[exit ${exit}]`)
+  }
+
+  return parts.length ? parts.join('\n') : undefined
+}
+
 /** A tool result body the chat can show. The gateway's child read already
  * redacts and bounds it (`include_tool_results`); non-text content shapes ride
- * as their JSON form so the chat never renders `[object Object]`. */
+ * as their JSON form so the chat never renders `[object Object]`. A terminal
+ * envelope is unwrapped to its readable output first. */
 export const toolResultText = (content: unknown): string | undefined => {
   if (typeof content === 'string') {
-    return content.length > 0 ? content : undefined
+    if (!content.length) {
+      return undefined
+    }
+
+    // Stored tool content is usually the tool's JSON result string.
+    try {
+      const readable = terminalEnvelopeText(JSON.parse(content))
+
+      if (readable !== undefined) {
+        return readable
+      }
+    } catch {
+      // Not JSON: it is the tool's own text output.
+    }
+
+    return content
+  }
+
+  const readable = terminalEnvelopeText(content)
+
+  if (readable !== undefined) {
+    return readable
   }
 
   if (content == null) {

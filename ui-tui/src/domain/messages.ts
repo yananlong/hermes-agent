@@ -71,6 +71,10 @@ const pushToolRow = (out: Msg[], pending: string[], { content, context, name }: 
   return []
 }
 
+/** The display-only correction identity a projected row may carry (see `Msg.correction`). */
+const correctionFlag = (row: TranscriptRow): Partial<Msg> =>
+  row.correction === true ? { correction: true } : {}
+
 export const toTranscriptMessages = (rows: unknown): Msg[] => {
   if (!Array.isArray(rows)) {
     return []
@@ -119,7 +123,8 @@ export const toTranscriptMessages = (rows: unknown): Msg[] => {
       out.push({ role, text, ...(createdAt !== undefined && { createdAt }), ...(pending.length && { tools: pending }) })
       pending = []
     } else if (role === 'user' || role === 'system') {
-      out.push({ role, text, ...(createdAt !== undefined && { createdAt }), ...storedRowId(role, row_id) })
+      out.push({ role, text, ...(createdAt !== undefined && { createdAt }), ...storedRowId(role, row_id),
+        ...correctionFlag(row) })
       pending = []
     }
   }
@@ -139,6 +144,8 @@ export const fmtDuration = (ms: number) => {
 interface TranscriptRow {
   content?: string
   context?: string
+  /** Display-only: the stored row is an accepted mid-turn correction (steer or redirect). */
+  correction?: boolean
   display_kind?: string
   display_metadata?: { task_count?: number; [key: string]: unknown }
   name?: string

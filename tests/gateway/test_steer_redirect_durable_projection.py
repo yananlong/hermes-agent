@@ -160,6 +160,9 @@ async def test_accepted_redirect_lands_in_storage_and_the_resume_projection(tmp_
     assert correction[0]['api_content'] and 'interrupted assistant response' in correction[0]['api_content']
     # And every later resume/transcript read paints it as a user bubble.
     assert any(m.get('role') == 'user' and (m.get('text') or '').strip() == STEER_TEXT for m in visible), visible
+    # The projected row carries the display-only identity a resume uses to tell this durable
+    # correction from an opening prompt carrying the same words.
+    assert [m.get('correction') for m in visible if m.get('role') == 'user'] == [None, True], visible
     # The interrupted-response scaffold and the raw tool payload stay off the rendered rows:
     # the words are the user's own, and no tool JSON leaks into the transcript.
     rendered = ' '.join(str(m.get('text') or '') for m in visible)
@@ -220,6 +223,8 @@ async def test_accepted_steer_lands_unwrapped_in_the_resume_projection(tmp_path,
     steers = [m for m in visible if m.get('role') == 'user' and m.get('display_kind') == 'steer']
     assert len(steers) == 1, visible
     assert steers[0]['text'].strip() == STEER_TEXT
+    # The opening prompt is not a correction; the steer row is, by identity not wording.
+    assert [m.get('correction') for m in visible if m.get('role') == 'user'] == [None, True], visible
 
 
 @pytest.mark.asyncio
@@ -267,6 +272,9 @@ async def test_accepted_redirect_is_durable_at_the_ack_and_survives_a_stop(tmp_p
         live = authority.sessions['s']
         inflight = await session_corrections.inflight(authority, REF, live, authority._handle(REF))
         assert inflight['corrections'] == [STEER_TEXT], inflight
+        # Parallel ticket: the identity a client dedupes a replayed accepted frame with
+        # after the attach watermark, without comparing wording.
+        assert inflight['correction_ids'] == [correction_id], inflight
         assert inflight['correction_offsets'] == [0]
 
         # The Stop clears the in-memory buffer (the pre-fix loss); the journal keeps the words.
@@ -444,6 +452,31 @@ async def test_a_store_failure_at_acknowledgement_refuses_instead_of_acking_vola
         steered.set()
         await asyncio.wait_for(authority.sessions['s'].task, 5)
         assert _journal_entries(authority.persistence) == []
+
+
+def test_projection_tags_correction_rows_by_identity_not_wording():
+    """A durable correction row says what it is, so resume never has to guess from its text.
+
+    The opening prompt may legitimately repeat the correction's words; only a steer row's
+    ``display_kind`` or a redirect row's interrupted-response sidecar marks the row whose
+    journal copy must not be painted again.
+    """
+    from agent.prompt_builder import steer_user_row
+    from tui_gateway import server
+
+    opening = {'content': 'repeat', 'role': 'user', 'row_id': 1, 'timestamp': 1.0}
+    assistant = {'content': 'working', 'role': 'assistant', 'row_id': 2, 'timestamp': 2.0}
+    steer = {**steer_user_row('repeat'), 'row_id': 3, 'timestamp': 3.0}
+    redirect = {'api_content': ('[Context from the interrupted assistant response]\n'
+                                '[This response was interrupted by a user correction.]\n\nrepeat'),
+                'content': 'repeat', 'role': 'user', 'row_id': 4, 'timestamp': 4.0}
+
+    projected = server._history_to_messages(  # ty: ignore[missing-attribute] -- bound from session_history at import
+        [opening, assistant, steer, redirect])
+    users = [message for message in projected if message.get('role') == 'user']
+
+    assert [message.get('correction') for message in users] == [None, True, True], users
+    assert [message.get('text') for message in users] == ['repeat', 'repeat', 'repeat']
 
 
 @pytest.mark.asyncio

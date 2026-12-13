@@ -10,7 +10,8 @@ import type { CanonicalCorrection } from '@hermes/shared/gateway-types'
 
 import type { Msg } from '../types.js'
 
-import { correctionShown, markAdmissionShown, markCorrectionShown } from './pendingBubbles.js'
+import { takePastes } from './pasteStore.js'
+import { correctionShown, markAdmissionShown, markCorrectionShown, markRequeueAwaitingPaint } from './pendingBubbles.js'
 import { turnController } from './turnController.js'
 
 /** One `correction` frame. Returns true when it painted a user row. */
@@ -25,10 +26,15 @@ export function applyCorrectionFanout(
   }
 
   if (payload.status === 'requeued') {
-    // The turn ended before delivering the words; they run as the queued admission named
-    // here, whose start would otherwise paint a second bubble for the same words.
-    markCorrectionShown(correctionId)
-    markAdmissionShown(payload.admission_id)
+    if (correctionShown(correctionId)) {
+      // The turn ended before delivering the words; they already are on screen and run as
+      // the queued admission named here, whose start would otherwise paint a second bubble.
+      markAdmissionShown(payload.admission_id)
+    } else {
+      // This client never painted the accepted words (its replay window missed the frame):
+      // the admission's start must paint them. Marking it shown here made them disappear.
+      markRequeueAwaitingPaint(payload.admission_id, correctionId)
+    }
 
     return false
   }
@@ -45,7 +51,12 @@ export function applyCorrectionFanout(
 
   markCorrectionShown(correctionId)
   turnController.sealLiveArchive(appendMessage)
-  appendMessage({ role: 'user', text })
+  // The submitter's own paste bodies are staged under the model text this frame carries
+  // (the authority never sees the chip display). Taking them here keeps the row the client
+  // typed — and consumes them, as the submitter's own reply would have — because the fanout
+  // usually lands before that reply and its ledger ticket then suppresses the second paint.
+  const pastes = takePastes(text)
+  appendMessage({ role: 'user', text: pastes?.display ?? text, ...(pastes && { pastes: pastes.pastes }) })
 
   return true
 }

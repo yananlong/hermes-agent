@@ -448,4 +448,60 @@ describe('childChatStore', () => {
     expect(stripLiveCovered('abc', '')).toBe('abc')
     expect(stripLiveCovered('xyz', 'abc')).toBeNull()
   })
+
+  it('fences a released chat’s in-flight page out of the reopened chat', async () => {
+    // A slow read for generation N resolves after the chat closed and reopened. The
+    // reopened chat is a NEW chat even under the same child id: its generation must
+    // not repeat N, or the old parent's rows populate it.
+    let release!: (value: unknown) => void
+    const slow = {
+      request: vi.fn(() => new Promise(resolve => {
+        release = resolve
+      }))
+    }
+
+    registerChildChat('sa-reopen')
+    const flight = loadChildChat(slow, 'sess', 'sa-reopen')
+    releaseChildChat('sa-reopen')
+    const reopened = registerChildChat('sa-reopen')
+
+    expect(reopened).toBeGreaterThan(1)
+
+    release({
+      available: true,
+      next_cursor: null,
+      reset: true,
+      rows: [{ role: 'user', row_id: 1, text: 'old-parent-transcript' }],
+      running: true
+    })
+    await flight
+
+    const state = getChildChat('sa-reopen')!
+    expect(state.generation).toBe(reopened)
+    expect(state.entries).toEqual([])
+    expect(state.status).toBe('loading')
+  })
+
+  it('renders a terminal tool result envelope as its readable output, not raw JSON', () => {
+    const entries = toChildChatEntries([
+      {
+        content: '{"output":"a\\nb\\n","exit_code":0,"error":null}',
+        name: 'terminal',
+        role: 'tool',
+        row_id: 1
+      }
+    ])
+
+    expect(entries[0]?.toolResult).toBe('a\nb\n')
+  })
+
+  it('keeps an error-only terminal envelope readable and leaves other JSON verbatim', () => {
+    const entries = toChildChatEntries([
+      { content: '{"output":"","exit_code":2,"error":"boom"}', name: 'terminal', role: 'tool', row_id: 1 },
+      { content: { ok: true, path: 'a.ts' }, name: 'read_file', role: 'tool', row_id: 2 }
+    ])
+
+    expect(entries[0]?.toolResult).toBe('boom\n[exit 2]')
+    expect(entries[1]?.toolResult).toBe('{\n  "ok": true,\n  "path": "a.ts"\n}')
+  })
 })
