@@ -110,6 +110,10 @@ LINKED_FOREIGN_FIXES = {
     "claude_session_missing": "reopen the thread in Claude Code — its transcript is gone",
     "claude_session_mismatch": "reopen the thread in Claude Code — it reported a different session",
     "claude_linked_busy": "close this thread in the other client and send again",
+    "claude_linked_liveness_uncertain": (
+        "Claude Code's live-session registry could not be read completely, and Hermes will not "
+        "resume a thread that may still be open — check that the profile's Claude session "
+        "registry is readable, then send again"),
     "claude_linked_fork_detected": "check ~/.claude/projects for a second copy of this session",
     "claude_native_session_missing": "reopen the thread in Claude Code — its transcript is gone",
     "claude_cwd_unavailable": "restore the project directory the Claude Code thread ran in",
@@ -120,8 +124,8 @@ LINKED_FOREIGN_FIXES = {
     "claude_linked_store_unavailable": "check the profile's ~/.claude scope on the gateway host",
     "claude_peer_not_live": "the live Claude session is no longer running — send again",
     "claude_peer_socket_missing": (
-        "the live Claude session closed its messaging socket — reopen the thread in Claude Code "
-        "and send again"),
+        "the live Claude session has no usable messaging socket — close that session in Claude "
+        "Code and send again"),
     "claude_peer_connect_failed": (
         "the live Claude session is not accepting messages right now — send again"),
     # A held message is a DELIVERABLE state, not a brake the user must fix in Hermes: the
@@ -322,7 +326,7 @@ def _has_assistant_row(rows: list[dict]) -> bool:
 
 
 def _queued_delivery_text(agent_name: str) -> str:
-    """What to show for a live send that reached a native session still finishing another turn.
+    """What to show for a live send whose native record landed while the answer is still due.
 
     The prompt IS delivered (the native record carries our frame id), so this is a success with a
     deferred answer, not an error the user should retry — retrying would duplicate the prompt in
@@ -331,6 +335,21 @@ def _queued_delivery_text(agent_name: str) -> str:
     label = LINKED_FOREIGN_LABELS.get(agent_name, agent_name)
     return (f"Delivered to the running {label} session. Its reply will appear in that thread "
             f"when it finishes the turn it is already running.")
+
+
+def _unconfirmed_delivery_text(agent_name: str) -> str:
+    """What to show when the peer socket accepted the frame but no native record proves it.
+
+    A socket write is not a receipt: Claude Code writes the ``origin.msg_id`` record only when
+    the prompt actually reaches its transcript, and a receiver that accepts and then drops the
+    frame (or crashes) never writes one. Saying "delivered" there loses the user's input
+    silently. This is still not a failed turn: an error card would invite the automatic retry
+    that sends the same prompt twice when the first one is merely queued behind a long turn.
+    """
+    label = LINKED_FOREIGN_LABELS.get(agent_name, agent_name)
+    return (f"Sent this message to the live {label} session, but {label} has not recorded it, so "
+            f"delivery could not be confirmed. If that session is busy the message may still be "
+            f"queued — check that thread before sending it again.")
 
 
 def _linked_config() -> Any:
@@ -422,10 +441,13 @@ def run_linked_foreign_turn(agent: Any, *, user_message: Any, original_user_mess
     from agent.message_metadata import append_message
 
     projected = _project_rows(rows, assistant_text=final_text)
-    if delivery == "queued" and not _has_assistant_row(projected):
+    if delivery in ("queued", "unconfirmed") and not _has_assistant_row(projected):
         # A live send that reached a BUSY native session is a success, not an empty answer and not
-        # an error the user would answer by sending the same prompt again. Say where the reply is.
-        final_text = _queued_delivery_text(agent_name)
+        # an error the user would answer by sending the same prompt again. Say where the reply is
+        # — and when there is no native record, say that delivery is unconfirmed instead of
+        # claiming it.
+        final_text = (_queued_delivery_text(agent_name) if delivery == "queued"
+                      else _unconfirmed_delivery_text(agent_name))
         projected = [{"role": "assistant", "content": final_text}]
     for row in projected:
         append_message(messages, _redact_row(row))

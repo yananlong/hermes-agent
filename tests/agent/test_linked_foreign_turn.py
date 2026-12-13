@@ -392,6 +392,38 @@ def test_a_queued_live_peer_delivery_is_a_visible_ack_not_an_empty_success(store
     assert transcript_rows(store, "row") == [], "the pointer row stays empty"
 
 
+def test_an_unconfirmed_live_peer_delivery_is_honest_and_never_invites_a_duplicate(
+        store, monkeypatch):
+    """A peer send with no native record is NOT a delivery; say so without offering a retry.
+
+    The frame reached the live session's socket, but Claude Code never wrote the record carrying
+    our ``msg_id``. That is "unconfirmed", not "delivered" — and it must not become a failed
+    turn either: a retry (automatic or a "send again" prompt) would put the same prompt into the
+    receiving session's queue twice.
+    """
+    seed_session(store, "row", "desktop",
+                 model_config={"claude_linked_thread": True, "claude_session_id": CLAUDE_ID})
+    monkeypatch.setattr(route, "_run_claude", lambda *_a, **_k: SimpleNamespace(
+        rows=[], final_text="", delivery="unconfirmed", transport="peer",
+        native_session_id=CLAUDE_ID))
+    agent = _FakeAgent(store, "row")
+    state = _row_state(text="carry on")
+
+    result = conversation_loop._turn_without_loop(agent, state, "")
+
+    assert result is not None
+    assert result["completed"] is True and result["error"] is None
+    assert result["partial"] is False, "an unconfirmed send is not a retryable failure"
+    assert not result.get("failure_reason")
+    assert result.get("failure_retryable") is not True
+    assert "could not be confirmed" in result["final_response"]
+    assert "Delivered to the running" not in result["final_response"]
+    assert "before sending it again" in result["final_response"]
+    assert [row["role"] for row in state.messages] == ["user", "assistant"]
+    assert result["agent_persisted"] is True
+    assert transcript_rows(store, "row") == [], "the pointer row stays empty"
+
+
 def test_a_linked_row_with_unreadable_configuration_fails_closed(store, monkeypatch):
     """A pointer row nobody can validate is refused rather than run as an ordinary session."""
     monkeypatch.setattr(route, "_linked_config", lambda: None)

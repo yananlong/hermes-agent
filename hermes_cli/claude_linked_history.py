@@ -34,17 +34,40 @@ def _timestamp(obj) -> float | None:
     return None
 
 
-def _display_row(obj, *, redact=safe_native_text) -> dict | None:
-    """Project one native record into a display row, or ``None`` when it is not displayable."""
+def _display_row(obj, *, redact=safe_native_text, include_peer_prompt: bool = True) -> dict | None:
+    """Project one native record into a display row, or ``None`` when it is not displayable.
+
+    ``isMeta`` keeps Claude's own injected context (caveats, reminders, tool scaffolding) out of
+    the conversation. One meta shape IS a real user message: a prompt delivered over the peer
+    socket, which Claude records with ``origin.kind == "peer"``. Dropping it lost the prompt on
+    reopen while its answer survived; only that shape is let through, everything else stays
+    hidden. A live turn passes ``include_peer_prompt=False`` because its own user row already
+    carries the prompt.
+    """
     if obj.get("type") not in ("user", "assistant"):
         return None
-    if obj.get("isSidechain") or obj.get("isMeta"):
+    if obj.get("isSidechain"):
+        return None
+    if obj.get("isMeta") and not (include_peer_prompt and _is_peer_prompt(obj)):
         return None
     turn = _message_turn(obj.get("message"))
     if turn is None:
         return None
     role, text = turn
     return {"role": role, "content": redact(text), "timestamp": _timestamp(obj)}
+
+
+def _is_peer_prompt(obj) -> bool:
+    """True for the ``isMeta`` user row a live Claude session writes for a peer-delivered prompt.
+
+    The row is stamped ``origin.kind == "peer"`` and carries the frame's ``msg_id`` (the same
+    record the send path uses as its delivery proof). It is the user's own message, wrapped by
+    the receiver — not injected metadata — so a history re-read must show it.
+    """
+    if obj.get("type") != "user":
+        return False
+    origin = obj.get("origin")
+    return isinstance(origin, dict) and origin.get("kind") == "peer"
 
 
 def display_claude_messages(path: Path) -> list[dict]:

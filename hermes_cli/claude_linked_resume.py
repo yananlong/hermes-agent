@@ -53,6 +53,7 @@ CLAUDE_NATIVE_SESSION_MISSING = "claude_native_session_missing"
 CLAUDE_CWD_UNAVAILABLE = "claude_cwd_unavailable"
 CLAUDE_CWD_MISMATCH = "claude_cwd_mismatch"
 CLAUDE_LINKED_BUSY = "claude_linked_busy"
+CLAUDE_LIVENESS_UNCERTAIN = "claude_linked_liveness_uncertain"
 CLAUDE_WRITER_CONFLICT = "claude_native_writer_conflict"
 CLAUDE_NOT_RECORDED = "claude_linked_turn_not_recorded"
 CLAUDE_FORK_DETECTED = "claude_linked_fork_detected"
@@ -123,7 +124,10 @@ class LinkedClaudeTurn:
     transport: str = "resume"
     #: ``"complete"`` — the turn's terminal assistant record is in ``rows``;
     #: ``"streaming"`` — the live session started answering but had not finished inside the bound;
-    #: ``"queued"`` — the live session accepted the prompt and will answer after its current turn.
+    #: ``"queued"`` — the native transcript carries the record with our frame's ``msg_id`` and the
+    #: answer is still due;
+    #: ``"unconfirmed"`` — the frame reached the live session's socket but no native record proves
+    #: it, so delivery is unproven (the receiver may have dropped it or died).
     delivery: str = "complete"
 
 
@@ -493,8 +497,9 @@ def run_linked_claude_turn(
         :class:`LinkedClaudeTurn` — the redacted display *rows* this turn produced,
         *final_text*, the exact *argv* spawned (empty for a live peer turn), *bytes_appended* to
         the native transcript, the *transport* that ran (``"resume"`` | ``"peer"``) and its
-        *delivery* state (``"complete"`` | ``"streaming"`` | ``"queued"``). The headless
-        transport's own :class:`~agent.transports.claude_cli_resume.ClaudeCliTurn` is in ``turn``.
+        *delivery* state (``"complete"`` | ``"streaming"`` | ``"queued"`` | ``"unconfirmed"``).
+        The headless transport's own :class:`~agent.transports.claude_cli_resume.ClaudeCliTurn`
+        is in ``turn``.
         The caller renders :attr:`LinkedClaudeTurn.rows`; it must NOT persist them — the native
         store stays the transcript (pointer semantics), and history re-reads it.
 
@@ -555,19 +560,35 @@ def _run_sequential_resume_turn(prompt: str, target: LinkedClaudeTarget, *, clau
 
 
 def _live_peer_target(target: LinkedClaudeTarget, profile_home: Any) -> Any:
-    """The live registry row for this native session, or ``None`` when it is not live.
+    """The live registry row for this native session, or ``None`` when it is provably absent.
 
-    The registry is Claude Code's own optional state: a machine without it (or with a store this
-    profile cannot read) simply has no live session, and the sequential resume path decides the
-    rest. A LIVE row is the only thing that reroutes the turn away from ``--resume``, because
-    resuming a running session forks its transcript (anthropics/claude-code#97833).
+    A LIVE row reroutes the turn away from ``--resume``, because resuming a running session
+    forks its transcript (anthropics/claude-code#97833). A row with no usable messaging socket
+    is still LIVE: the peer send then refuses with ``claude_peer_socket_missing`` instead of
+    falling through to that fork. Only a COMPLETE registry read may answer "not live"; when the
+    registry could not be read completely this raises :data:`CLAUDE_LIVENESS_UNCERTAIN` rather
+    than guess.
     """
-    from hermes_cli.claude_peer_messaging import live_claude_session
+    from hermes_cli.claude_peer_messaging import (
+        LIVENESS_LIVE, LIVENESS_UNCERTAIN, claude_session_liveness,
+    )
 
     try:
-        return live_claude_session(target.native_session_id, profile_home)
-    except (OSError, ValueError):
-        return None
+        assessment = claude_session_liveness(target.native_session_id, profile_home)
+    except (OSError, ValueError) as exc:
+        raise LinkedClaudeError(
+            CLAUDE_LIVENESS_UNCERTAIN,
+            f"the live-session registry could not be read ({_brief(exc)})",
+            target.native_session_id) from exc
+    if assessment.state == LIVENESS_LIVE:
+        return assessment.session
+    if assessment.state == LIVENESS_UNCERTAIN:
+        raise LinkedClaudeError(
+            CLAUDE_LIVENESS_UNCERTAIN,
+            f"Claude Code's live-session registry could not be read completely, so Hermes "
+            f"cannot prove this thread is not open there: {assessment.detail}",
+            target.native_session_id)
+    return None
 
 
 def _run_live_peer_turn(prompt: str, target: LinkedClaudeTarget, *, profile_home: Any,
@@ -577,8 +598,9 @@ def _run_live_peer_turn(prompt: str, target: LinkedClaudeTarget, *, profile_home
     The live claude is the ONLY writer: we read the transcript before and after and never spawn a
     second CLI against the session (that is the #97833 fork). Delivery is proven by the native
     record whose ``origin.msg_id`` is the frame's id; the answer is collected until its terminal
-    assistant record, and a turn that has not finished inside the bound is reported as
-    ``delivery="queued"``/``"streaming"`` rather than as a failed send the user would duplicate.
+    assistant record. A send with no such record inside the bound is reported as
+    ``delivery="unconfirmed"`` — never as a delivered success, and never as a failed send the user
+    would answer by duplicating a prompt that may still be queued.
     """
     from hermes_cli import claude_peer_messaging as peer
     from agent.transports.claude_cli_resume import DEFAULT_TURN_TIMEOUT_SECONDS
@@ -719,7 +741,15 @@ def _peer_turn_finished(records: list[dict]) -> bool:
 
 
 def _peer_delivery(records: list[dict]) -> str:
-    """The delivery state implied by the records collected for our frame."""
+    """The delivery state implied by the records collected for our frame.
+
+    Silence is not a receipt: a frame written to the receiver's socket that produced no native
+    record carrying our ``msg_id`` is ``unconfirmed``, never ``queued``. An accept-then-drop
+    receiver or a crashed session writes nothing, and reporting that as delivered hides a lost
+    prompt behind a success.
+    """
+    if not records:
+        return "unconfirmed"
     if _peer_turn_finished(records):
         return "complete"
     return "streaming" if _has_assistant_row(records) else "queued"
@@ -731,10 +761,16 @@ def _has_assistant_row(records: list[dict]) -> bool:
 
 
 def _project_live_records(records: list[dict]) -> tuple[list[dict], str]:
-    """Display rows from the live records, projected exactly like a history re-read."""
+    """Display rows from the live records, projected exactly like a history re-read.
+
+    The record carrying our own frame's ``msg_id`` is the prompt this turn already has as its
+    user row, so the live projection leaves it out (a history re-read keeps it: that is the only
+    copy there).
+    """
     from hermes_cli.claude_linked_history import _display_row
 
-    rows = [row for row in (_display_row(record) for record in records) if row is not None]
+    rows = [row for row in (_display_row(record, include_peer_prompt=False)
+                            for record in records) if row is not None]
     final_text = next((row["content"] for row in reversed(rows)
                        if row.get("role") == "assistant" and row.get("content")), "")
     return rows, final_text

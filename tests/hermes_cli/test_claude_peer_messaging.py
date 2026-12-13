@@ -259,14 +259,21 @@ def env(tmp_path, monkeypatch, sock_dir):
                            sock_dir=sock_dir, binary=str(binary), log=log)
 
 
-def write_registry(env, socket_path: str, *, pid: int | None = None, session_id: str = SID,
+def write_registry(env, socket_path: str | None, *, pid: int | None = None, session_id: str = SID,
                    proc_start: str | None = "live", sessions_dir: Path | None = None,
                    **extra) -> None:
-    """Publish one ``<pid>.json`` row the way Claude Code does for a live session."""
+    """Publish one ``<pid>.json`` row the way Claude Code does for a live session.
+
+    ``socket_path=None`` omits ``messagingSocketPath`` altogether; ``""`` is the value Claude
+    Code 2.1.333 normalizes an absent socket to. Both mean a LIVE session the peer route cannot
+    address, not a session that is gone.
+    """
     real_pid = os.getpid() if pid is None else pid
-    row = {"pid": real_pid, "sessionId": session_id, "messagingSocketPath": socket_path,
+    row = {"pid": real_pid, "sessionId": session_id,
            "startedAt": int(time.time() * 1000), "status": "idle", "kind": "interactive",
            "cwd": str(env.workspace)}
+    if socket_path is not None:
+        row["messagingSocketPath"] = socket_path
     if proc_start == "live":
         token = peer._proc_start_token(real_pid)
         if token is not None:
@@ -330,6 +337,106 @@ def test_a_recycled_pid_is_not_mistaken_for_the_session(env):
 def test_a_torn_registry_row_is_ignored(env):
     (env.sessions / f"{os.getpid()}.json").write_text('{"sessionId": "torn', encoding="utf-8")
     assert peer.list_live_claude_sessions() == []
+
+
+# ── liveness: absent and uncertain are different answers ─────────────────────────────────────
+#
+# "Not in the registry" only licenses the sequential ``--resume`` when the registry was read
+# completely. A row that is there but unreadable, a registry that cannot be listed, and rows
+# beyond the scan window are all UNCERTAIN: resuming then can start a copy of a session a live
+# Claude Code process still owns (anthropics/claude-code#97833).
+
+
+@pytest.mark.parametrize("socket_value", ["", None])
+def test_a_live_row_without_a_messaging_socket_is_live_not_absent(env, socket_value):
+    """Claude Code 2.1.333 writes ``messagingSocketPath: ""`` for a live session.
+
+    Both the empty string and a missing field describe a session that is OPEN but not reachable
+    over the peer route. Dropping the row made the turn fall through to ``--resume``, which is
+    the fork the pointer model exists to prevent.
+    """
+    inbox = receiver(env, mode="accept")
+    try:
+        write_registry(env, socket_value)
+        assessment = peer.claude_session_liveness(SID)
+        assert assessment.state == "live" and assessment.session is not None
+        assert assessment.session.socket_path == ""
+        with pytest.raises(claude_resume.LinkedClaudeError) as caught:
+            run_turn(env, "carry on")
+        assert caught.value.code == peer.PEER_SOCKET_MISSING
+        assert spawn_log(env) == [], "a live session must never be resumed by a second CLI"
+        assert env.transcript.read_text(encoding="utf-8").count("\n") == 1
+    finally:
+        inbox.close()
+
+
+def test_a_torn_registry_row_for_a_live_process_is_uncertain_not_absent(env):
+    """The torn row might BE this session's row: ignoring it and resuming could fork it."""
+    (env.sessions / f"{os.getpid()}.json").write_text('{"sessionId": "0a1b2c3d-',
+                                                     encoding="utf-8")
+    assessment = peer.claude_session_liveness(SID)
+    assert assessment.state == "uncertain" and assessment.detail
+    with pytest.raises(claude_resume.LinkedClaudeError) as caught:
+        run_turn(env, "carry on")
+    assert caught.value.code == claude_resume.CLAUDE_LIVENESS_UNCERTAIN
+    assert spawn_log(env) == [], "an unreadable registry must not license a resume"
+    assert env.transcript.read_text(encoding="utf-8").count("\n") == 1
+
+
+def test_an_unreadable_registry_is_uncertain_not_absent(env, monkeypatch):
+    not_a_dir = env.tmp_path / "registry-file"
+    not_a_dir.write_text("not a directory", encoding="utf-8")
+    monkeypatch.setattr(peer, "resolve_claude_sessions_dir", lambda profile_home=None: not_a_dir)
+
+    assessment = peer.claude_session_liveness(SID)
+    assert assessment.state == "uncertain" and assessment.detail
+    with pytest.raises(claude_resume.LinkedClaudeError) as caught:
+        run_turn(env, "carry on")
+    assert caught.value.code == claude_resume.CLAUDE_LIVENESS_UNCERTAIN
+    assert spawn_log(env) == []
+    assert env.transcript.read_text(encoding="utf-8").count("\n") == 1
+
+
+class _ListingDir:
+    """A registry directory whose listing order the test controls (a Path-shaped stub)."""
+
+    def __init__(self, root: Path, order: list[Path]) -> None:
+        self._root, self._order = root, list(order)
+
+    def glob(self, _pattern: str):
+        return iter(self._order)
+
+    def iterdir(self):
+        return iter(self._order)
+
+    def __fspath__(self) -> str:
+        return str(self._root)
+
+
+def test_rows_beyond_the_registry_scan_window_are_uncertain_not_absent(env, monkeypatch):
+    """Our live row exists but sits past the scan cap: that is unknown, never "not live"."""
+    inbox = receiver(env, mode="accept")
+    try:
+        write_registry(env, inbox.socket_path)
+        ours = env.sessions / f"{os.getpid()}.json"
+        fillers = []
+        for pid in range(1000, 1000 + peer._MAX_REGISTRY_ROWS):
+            path = env.sessions / f"{pid:08d}.json"
+            path.write_text(json.dumps({"sessionId": OTHER_SID,
+                                        "messagingSocketPath": ""}), encoding="utf-8")
+            fillers.append(path)
+        listing = _ListingDir(env.sessions, [*fillers, ours])
+        monkeypatch.setattr(peer, "resolve_claude_sessions_dir",
+                            lambda profile_home=None: listing)
+
+        assessment = peer.claude_session_liveness(SID)
+        assert assessment.state == "uncertain" and assessment.detail
+        with pytest.raises(claude_resume.LinkedClaudeError) as caught:
+            run_turn(env, "carry on")
+        assert caught.value.code == claude_resume.CLAUDE_LIVENESS_UNCERTAIN
+        assert spawn_log(env) == []
+    finally:
+        inbox.close()
 
 
 def test_the_sessions_dir_is_the_profiles_own_claude_config_dir(tmp_path, monkeypatch):
@@ -527,14 +634,37 @@ def test_a_live_session_takes_the_peer_socket_and_spawns_no_claude(env):
         inbox.close()
 
 
-def test_a_queued_send_is_a_delivery_state_not_a_duplicate_prompt_refusal(env):
+def test_an_accepted_but_never_recorded_send_is_unconfirmed_not_queued(env):
+    """A socket write is not a receipt: a receiver that accepts and drops wrote nothing.
+
+    The old ``queued`` label claimed the live session had the prompt and would answer it. With
+    no ``origin.msg_id`` record in the native transcript there is no proof of anything beyond
+    the frame reaching the receiver's socket, so the truthful state is ``unconfirmed`` — a
+    receiver that accepts and then drops (or crashes) must not look like a delivery.
+    """
     inbox = receiver(env, mode="accept")
+    try:
+        write_registry(env, inbox.socket_path)
+        turn = run_turn(env, "carry on", timeout=0.4)
+        assert turn.transport == "peer" and turn.delivery == "unconfirmed"
+        assert turn.rows == [] and turn.final_text == ""
+        assert [frame["message"]["content"] for frame in inbox.frames] == ["carry on"]
+        assert env.transcript.read_text(encoding="utf-8").count("\n") == 1, \
+            "the dropped prompt left no native record"
+    finally:
+        inbox.close()
+
+
+def test_a_recorded_but_unanswered_send_is_a_confirmed_queue(env):
+    """The native record carrying OUR ``msg_id`` is the protocol's delivery proof."""
+    inbox = receiver(env, mode="started")
     try:
         write_registry(env, inbox.socket_path)
         turn = run_turn(env, "carry on", timeout=0.4)
         assert turn.transport == "peer" and turn.delivery == "queued"
         assert turn.rows == [] and turn.final_text == ""
-        assert [frame["message"]["content"] for frame in inbox.frames] == ["carry on"]
+        assert env.transcript.read_text(encoding="utf-8").count("\n") == 2, \
+            "the receiver recorded the prompt before answering"
     finally:
         inbox.close()
 
@@ -594,12 +724,17 @@ def test_a_routed_profile_send_reads_that_profiles_registry(env, monkeypatch):
 
 
 def test_a_busy_session_finishing_its_own_turn_is_not_mistaken_for_our_answer(env):
-    """The live transcript can grow with the PREVIOUS turn while our message is still queued."""
+    """The live transcript can grow with the PREVIOUS turn while our message is still unproven.
+
+    No record carries our ``msg_id`` yet, so the growth is not our delivery and the state is
+    ``unconfirmed``: the message may still sit in the receiver's queue, or it may have been
+    dropped. Neither reading is a delivered answer, and calling it one would hide a lost prompt.
+    """
     inbox = receiver(env, mode="busy")
     try:
         write_registry(env, inbox.socket_path)
         turn = run_turn(env, "carry on", timeout=1.0)
-        assert turn.delivery == "queued"
+        assert turn.delivery == "unconfirmed"
         assert turn.rows == [] and turn.final_text == ""
         assert [frame["message"]["content"] for frame in inbox.frames] == ["carry on"]
     finally:
