@@ -1,3 +1,5 @@
+import type { CanonicalCorrection } from '@hermes/shared/gateway-types'
+
 import { latestPromptRunOf } from '@/app/session/hooks/use-session-actions/optimistic-user-dedup'
 import type { ChatMessage } from '@/lib/chat-messages'
 import { chatMessageText } from '@/lib/chat-messages'
@@ -22,17 +24,12 @@ import type { GatewayEventContext, GatewayEventDeps } from './types'
 /** One `correction` frame: the authority's journaled fanout of an accepted mid-turn
  *  steer/redirect (`gateway/session_corrections.py::publish_accepted` / `settle`).
  *
- *  Declared here, not in `@hermes/shared`, until this branch's generated gateway contract
- *  carries the event (remediation lane E types it in `apps/shared/src/gateway-types.ts`, whose
- *  `inflight.correction_ids` this file also consumes through `SessionResumeResult`). */
-export interface CorrectionFrame {
-  admission_id?: null | string
-  correction_id: string
-  execution_generation?: number
-  status: 'accepted' | 'requeued'
-  text: string
-  verb?: 'redirect' | 'steer'
-}
+ *  The canonical event type is lane E's `CanonicalCorrection` (`@hermes/shared/gateway-types`,
+ *  regenerated from `tui_gateway/contracts`); parsing is tolerant of a peer that omits the
+ *  generation/verb, which is why those two stay optional here rather than a second hand-written
+ *  contract drifting from the shared one. */
+export type CorrectionFrame = Omit<CanonicalCorrection, 'execution_generation' | 'verb'> &
+  Partial<Pick<CanonicalCorrection, 'execution_generation' | 'verb'>>
 
 /** The frame's payload when it is one this handler can act on, else null. */
 export function readCorrectionFrame(payload: unknown): CorrectionFrame | null {
