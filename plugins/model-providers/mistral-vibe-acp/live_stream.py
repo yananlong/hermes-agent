@@ -100,9 +100,10 @@ class LiveStream:
                 self._text.clear()
             if "reasoning" in kinds:
                 self._reasoning.clear()
-        from agent import acp_openai_bridge
+        from importlib import import_module
 
-        build_chunk = getattr(acp_openai_bridge, "build_stream_reset_chunk", None)
+        stream_reset = import_module("agent.stream_reset")
+        build_chunk = getattr(stream_reset, "build_stream_reset_chunk", None)
         if not callable(build_chunk):
             raise RuntimeError(
                 "Hermes ACP transport lacks the stream reset event this provider emits; update Hermes."

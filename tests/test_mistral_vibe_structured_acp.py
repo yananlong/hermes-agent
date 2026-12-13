@@ -1391,9 +1391,10 @@ def test_usage_buckets_arrive_in_the_buckets_hermes_prices_and_compacts_with():
 # and reasoning and continues from the restated output.
 
 def _stream_reset_parser():
-    from agent import acp_openai_bridge
+    from importlib import import_module
 
-    parser = getattr(acp_openai_bridge, "stream_reset_from_delta", None)
+    stream_reset = import_module("agent.stream_reset")
+    parser = getattr(stream_reset, "stream_reset_from_delta", None)
     assert callable(parser), "the core checkout under test lacks the stream reset contract"
     return parser
 
