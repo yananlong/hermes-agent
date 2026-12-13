@@ -113,6 +113,74 @@ describe('renderMathLines — matrices and cases', () => {
   })
 })
 
+describe('renderMathLines — matrix cells keep every painted row', () => {
+  it('paints a fraction inside a pmatrix cell instead of only its numerator', () => {
+    // Regression: matrixBox wrote only `cell.rows[0]`, so a fraction cell
+    // kept its numerator and lost its denominator and fraction bar.
+    const out = rows('\\begin{pmatrix} \\frac{1}{2} & x \\\\ y & z \\end{pmatrix}')
+    const painted = out.join('\n')
+
+    expect(painted).toContain('1')
+    expect(painted).toContain('─')
+    expect(painted).toContain('2')
+    expect(painted).toContain('⎛')
+    expect(painted).toContain('⎝')
+  })
+
+  it('aligns the equals sign with the fraction bar inside aligned', () => {
+    // Regression: `x &= \frac{1}{2}` painted only the fraction's top row for
+    // the cell, so the `=` (on the baseline row of the cell) disappeared.
+    const out = rows('\\begin{aligned} x &= \\frac{1}{2} \\\\ y &= 3 \\end{aligned}')
+    const bar = out.find(r => r.includes('─'))
+
+    expect(bar).toBeDefined()
+    expect(bar).toContain('=')
+    expect(out.join('\n')).toContain('2')
+    expect(out.join('\n')).toContain('3')
+  })
+})
+
+describe('renderMathLines — literal square brackets', () => {
+  it('paints a bracketed fraction instead of swallowing it', () => {
+    // Regression: a literal `[` tokenized as a bracket group, so
+    // `\left[\frac{1}{2}\right]` consumed the fraction as the delimiter and
+    // painted an empty row.
+    const out = rows('\\left[\\frac{1}{2}\\right]')
+    const painted = out.join('\n')
+
+    expect(painted).not.toBe('')
+    expect(painted).toContain('1')
+    expect(painted).toContain('2')
+    expect(painted).toContain('─')
+  })
+
+  it('paints a bracketed fraction in text position', () => {
+    expect(rows('[\\frac{1}{2}]').join('\n')).toContain('─')
+  })
+
+  it('keeps a one-row bracketed group on one line', () => {
+    expect(rows('\\left[x\\right]')).toEqual(['[x]'])
+    expect(rows('[x]')).toEqual(['[x]'])
+  })
+})
+
+describe('renderMathLines — both scripts keep the operator on the baseline', () => {
+  it('folds two single-row scripts inline like a single script', () => {
+    // Regression: `x_1^2 + y` painted `x2` above ` 1 + y`, putting the
+    // operator beside the subscript instead of on the base's baseline.
+    expect(rows('x_1^2 + y')).toEqual(['x₁² + y'])
+    expect(rows('x^2_1 + y')).toEqual(['x²₁ + y'])
+  })
+
+  it('keeps a following operator on the base row when a script cannot fold', () => {
+    const out = rows('x_{\\infty}^{2} + y')
+    const baseRow = out.findIndex(r => r.includes('x'))
+
+    expect(baseRow).toBeGreaterThanOrEqual(0)
+    expect(out[baseRow]).toContain('+ y')
+  })
+})
+
 describe('renderMathLines — large operators', () => {
   it('stacks a sum limit under the operator', () => {
     const out = rows('\\sum_{n=1}^{\\infty}')
@@ -208,6 +276,12 @@ describe('renderMathLines — totality', () => {
   it('returns one empty row for empty input', () => {
     expect(rows('')).toEqual([''])
     expect(rows('   ')).toEqual([''])
+  })
+
+  it('falls back to plain text when the grid paints nothing', () => {
+    // An environment the painter cannot lay out must not vanish: the plain
+    // conversion shows the full expression instead of a blank row.
+    expect(rows('\\begin{pmatrix}\\end{pmatrix}')).toEqual(['\\begin{pmatrix}\\end{pmatrix}'])
   })
 })
 

@@ -686,6 +686,22 @@ const wrapForFrac = (expr: string) => {
   return trimmed
 }
 
+// A radicand with more than one atom needs its extent marked, or `√ab` reads
+// the same for `\sqrt{ab}` and `\sqrt{a}b`. Parens match the grouping the
+// operator form already uses; one character or one command (`\pi`) is atomic
+// and stays bare.
+const isAtomicRadicand = (expr: string) => [...expr].length === 1 || /^\\(?:[A-Za-z]+|.)$/u.test(expr)
+
+const wrapRadicand = (expr: string) => {
+  const trimmed = expr.trim()
+
+  if (!trimmed || /^\(.*\)$/.test(trimmed) || isAtomicRadicand(trimmed)) {
+    return trimmed
+  }
+
+  return `(${trimmed})`
+}
+
 // `\sqrt` and `\frac` are the two commands whose meaning depends on an
 // argument, so both need the balanced-brace parser rather than a table entry.
 // A table entry has no notion of arity: `\sqrt{\nu\pi}` substituted only the
@@ -753,10 +769,15 @@ const replaceSqrts = (input: string): string => {
       continue
     }
 
-    const radicand = wrapForFrac(replaceSqrts(replaceFracs(arg.content)))
+    const radicand = wrapRadicand(replaceSqrts(replaceFracs(arg.content)))
     const prefix = degree ? convertScript(degree, SUPERSCRIPT, '^') : ''
 
-    out += `${prefix}√${radicand}`
+    // A bare radicand directly followed by another atom would fuse into one
+    // word (`√ab`); keep the product boundary visible.
+    const next = input[arg.end] ?? ''
+    const glued = !radicand.startsWith('(') && /[A-Za-z0-9\\{]/.test(next)
+
+    out += `${prefix}√${radicand}${glued ? ' ' : ''}`
     i = arg.end
   }
 

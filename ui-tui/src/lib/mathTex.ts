@@ -25,7 +25,7 @@ export type Node =
   | { kind: 'sqrt'; body: Node; index: Node | null }
   | { kind: 'sup'; base: Node; sup: Node }
   | { kind: 'sub'; base: Node; sub: Node }
-  | { kind: 'subsup'; base: Node; sub: Node; sup: Node }
+  | { kind: 'subsup'; base: Node; sub: Node; sup: Node; order?: 'sub' | 'sup' }
   | { kind: 'bigop'; op: string; sub: Node | null; sup: Node | null }
   | { kind: 'fence'; open: string; body: Node; close: string }
   | { kind: 'accent'; accent: string; body: Node }
@@ -464,6 +464,19 @@ export function tokenize(src: string): Token[] {
         continue
       }
 
+      // Only `\sqrt[n]{...}` takes a bracketed optional argument. Everywhere
+      // else `[` is a literal character; treating it as a bracket group let
+      // `\left[\frac{1}{2}\right]` consume the fraction as the delimiter.
+      if (c === '[') {
+        const prev = toks[toks.length - 1]
+
+        if (prev?.t === 'cmd' && prev.v === 'sqrt') {
+          toks.push({ t: 'bracket', v: readBracket() })
+
+          continue
+        }
+      }
+
       toks.push({ t: 'char', v: c })
       i++
     }
@@ -535,9 +548,16 @@ export function tokenize(src: string): Token[] {
     }
 
     if (c === '[') {
-      out.push({ t: 'bracket', v: readBracket() })
+      const prev = out[out.length - 1]
 
-      continue
+      // Only `\sqrt[n]{...}` takes a bracketed optional argument; elsewhere
+      // `[` is a literal character. A bracket group here would swallow the
+      // fence body of `\left[...\right]` as if it were the delimiter.
+      if (prev?.t === 'cmd' && prev.v === 'sqrt') {
+        out.push({ t: 'bracket', v: readBracket() })
+
+        continue
+      }
     }
 
     out.push({ t: 'char', v: c })
@@ -629,6 +649,7 @@ class Parser {
 
     let sub: Node | null = null
     let sup: Node | null = null
+    let order: 'sub' | 'sup' | null = null
 
     for (;;) {
       const t = this.peek()
@@ -640,6 +661,7 @@ class Parser {
       if (t.t === 'sub') {
         this.next()
         sub = this.parseScriptArg()
+        order ??= 'sub'
 
         continue
       }
@@ -647,6 +669,7 @@ class Parser {
       if (t.t === 'sup') {
         this.next()
         sup = this.parseScriptArg()
+        order ??= 'sup'
 
         continue
       }
@@ -659,7 +682,7 @@ class Parser {
         return { kind: 'bigop', op: base.op, sub, sup }
       }
 
-      return { kind: 'subsup', base, sub, sup }
+      return { kind: 'subsup', base, sub, sup, order: order ?? 'sub' }
     }
 
     if (sub) {
