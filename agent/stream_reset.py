@@ -1,16 +1,88 @@
-"""Discard a streamed attempt that a provider withdrew (``_hermes/v1/stream_reset``).
+"""Provider-neutral withdrawal of a streamed attempt (``_hermes/v1/stream_reset``).
 
-The wire shape and validation live in :mod:`agent.acp_openai_bridge`; this module applies a
-validated withdrawal to the consumer's accumulators. Every helper is generic — no provider name
-or vendor type appears here.
+The ACP hop sends the event as an extension notification; the OpenAI hop carries it as a delta
+attribute. This module owns the versioned payload and the accumulator resets. It deliberately
+imports no SDK types, so the auxiliary hot path can import it without paying for the OpenAI client.
 """
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any
 
-from agent.acp_openai_bridge import stream_reset_from_delta
 from agent.errors import StreamResetError
+
+# Versioned stream-withdrawal event shared by ACP providers and their consumers. The name is
+# the protocol: a consumer that sees any other ``name`` refuses rather than guessing.
+STREAM_RESET_NAME = "_hermes/v1/stream_reset"
+STREAM_RESET_SCOPES = ("text", "reasoning")
+
+
+def build_stream_reset_chunk(
+    model: str, *, message_id: str | None = None, scopes: tuple[str, ...] = STREAM_RESET_SCOPES,
+) -> SimpleNamespace:
+    """OpenAI-shaped chunk asking a consumer to discard this message's streamed output.
+
+    Deliberately a data chunk (``choices[0].delta``) so every existing chunk loop sees it; the
+    payload rides a dedicated attribute, never ``content``, so a consumer that cannot reset can
+    refuse it instead of printing a marker as assistant text.
+    """
+    delta = SimpleNamespace(
+        role=None, content=None, tool_calls=None, refusal=None,
+        hermes_stream_reset={
+            "name": STREAM_RESET_NAME, "messageId": message_id, "scopes": list(scopes),
+        },
+    )
+    return SimpleNamespace(
+        choices=[SimpleNamespace(index=0, delta=delta, finish_reason=None)], model=model, usage=None,
+    )
+
+
+def _reset_payload_mapping(payload: Any) -> dict[str, Any]:
+    """JSON object or the relay's decoded namespace → a plain mapping."""
+    if isinstance(payload, dict):
+        return payload
+    if isinstance(payload, (str, bytes)) or payload is None:
+        return {}
+    return {key: getattr(payload, key) for key in ("name", "messageId", "scopes") if hasattr(payload, key)}
+
+
+def validate_stream_reset(payload: Any) -> dict[str, Any]:
+    """Validate one withdrawal payload → ``{messageId, scopes}``; an unknown name/scope is fatal.
+
+    A newer protocol version must fail closed rather than have an old consumer half-apply it.
+    """
+    payload = _reset_payload_mapping(payload)
+    if not payload:
+        raise StreamResetError(f"Malformed ACP stream reset payload: {payload!r}")
+    name = payload.get("name")
+    if name != STREAM_RESET_NAME:
+        raise StreamResetError(
+            f"Unsupported ACP stream reset {name!r}; this Hermes build speaks {STREAM_RESET_NAME!r}. "
+            "Update Hermes before enabling this provider."
+        )
+    raw_scopes = payload.get("scopes")
+    scopes = STREAM_RESET_SCOPES if raw_scopes is None else raw_scopes
+    if (not isinstance(scopes, (list, tuple)) or not scopes
+            or any(scope not in STREAM_RESET_SCOPES for scope in scopes)):
+        raise StreamResetError(
+            f"Unsupported ACP stream reset scopes {raw_scopes!r}; expected a non-empty subset of {STREAM_RESET_SCOPES}."
+        )
+    message_id = payload.get("messageId")
+    return {
+        "messageId": message_id if isinstance(message_id, str) and message_id else None,
+        "scopes": tuple(dict.fromkeys(scopes)),
+    }
+
+
+def stream_reset_from_delta(delta: Any) -> dict[str, Any] | None:
+    """Withdrawal carried by an OpenAI-shaped delta, or None for an ordinary chunk."""
+    payload = getattr(delta, "hermes_stream_reset", None)
+    if payload is None:
+        extra = getattr(delta, "model_extra", None)
+        if isinstance(extra, dict):
+            payload = extra.get("hermes_stream_reset")
+    return None if payload is None else validate_stream_reset(payload)
 
 
 def _withdrawn(reset: dict[str, Any], where: str) -> StreamResetError:
