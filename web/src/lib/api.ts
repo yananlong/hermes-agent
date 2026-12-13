@@ -1975,6 +1975,9 @@ export interface TelegramOnboardingApplyResponse {
 
 export interface SessionMessage {
   id?: string;
+  /** Durable identity of a row read from a linked Codex thread's native history. Native rows
+   *  carry no `id`, so this is the key to deduplicate/address them across pages. */
+  codex_native_row_id?: string;
   role: "user" | "assistant" | "system" | "tool";
   content: string | null;
   /** Codex/Responses chain-of-thought for this assistant row. Present on a linked native

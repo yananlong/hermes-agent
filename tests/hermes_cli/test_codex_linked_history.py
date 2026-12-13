@@ -528,13 +528,15 @@ def test_browser_messages_use_native_history_not_stale_local_rows(monkeypatch):
     call = {"id": "codex_exec_read", "type": "function",
             "function": {"name": "exec_command", "arguments": '{"command": "pwd"}'}}
     native = [
-        {"role": "user", "content": "native question"},
-        {"role": "assistant", "content": None, "codex_native": True,
-         "reasoning": "Check the linked workspace.",
+        {"codex_native_row_id": "codex:native-1", "role": "user", "content": "native question"},
+        {"codex_native_row_id": "codex:native-2", "role": "assistant", "content": None,
+         "codex_native": True, "reasoning": "Check the linked workspace.",
          "tool_calls": [call]},
-        {"role": "tool", "tool_call_id": call["id"], "tool_name": "exec_command",
-         "codex_native": True, "content": "/tmp/native-workspace"},
-        {"role": "assistant", "content": "native answer", "reasoning": "The result answers the question."},
+        {"codex_native_row_id": "codex:native-3", "role": "tool", "tool_call_id": call["id"],
+         "tool_name": "exec_command", "codex_native": True,
+         "content": "/tmp/native-workspace"},
+        {"codex_native_row_id": "codex:native-4", "role": "assistant",
+         "content": "native answer", "reasoning": "The result answers the question."},
     ]
     monkeypatch.setattr("gateway.session_linked_codex.read_display_history_window",
                         lambda got_id, **kwargs: native if got_id == thread_id else [])

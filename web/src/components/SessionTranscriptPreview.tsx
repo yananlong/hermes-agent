@@ -266,10 +266,24 @@ function MessageBubble({
   );
 }
 
-/** Older rows first, and only what the page did not already hold. */
+/**
+ * Older rows first, and only what the page did not already hold.
+ *
+ * Linked Codex rows carry no `id`: their durable identity is
+ * `codex_native_row_id`. Deduplicating by `id` treated every native row as
+ * unseen, so an older page that overlapped the newest one (offset paging while
+ * the thread grew) painted the same turn twice.
+ */
+function rowIdentity(msg: SessionMessage): string | undefined {
+  return msg.codex_native_row_id ?? msg.id ?? undefined;
+}
+
 function prependOlder(older: SessionMessage[], current: SessionMessage[]): SessionMessage[] {
-  const known = new Set(current.map((msg) => msg.id).filter((id): id is string => Boolean(id)));
-  const unseen = older.filter((msg) => !msg.id || !known.has(msg.id));
+  const known = new Set(current.map(rowIdentity).filter((id): id is string => Boolean(id)));
+  const unseen = older.filter((msg) => {
+    const id = rowIdentity(msg);
+    return !id || !known.has(id);
+  });
 
   return unseen.length ? [...unseen, ...current] : current;
 }
@@ -398,7 +412,7 @@ export function SessionTranscriptPreview({
         </div>
       )}
       {(messages ?? []).map((msg, i) => (
-        <MessageBubble key={msg.id ?? i} msg={msg} highlight={highlight} />
+        <MessageBubble key={rowIdentity(msg) ?? i} msg={msg} highlight={highlight} />
       ))}
     </div>
   );

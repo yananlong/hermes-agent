@@ -226,65 +226,169 @@ def read_display_history(thread_id: str, *, session_id: str, model: str | None =
     return rows[offset:] if limit is None else rows[offset:offset + limit]
 
 
-def _page_records(turns, *, thread_id: str | None, collected: int, total_bytes: int, max_bytes: int,
-                  latest: bool) -> tuple[list, int, bool]:
-    """One native page as display records under the byte budget.
+_MAX_ROW_ID_CHARS = 512
 
-    Returns ``(records, total_bytes, budget_hit)``. A turn that would cross the budget stops
-    the page (``budget_hit``); when nothing has been collected yet, that one oversized turn
-    is truncated (tail for ``latest``, head otherwise) inside the full budget instead of
-    blanking the window — its stub (budget below record overhead) projects to no rows.
-    """
-    from hermes_cli.codex_linked_history import native_turn_record, truncate_record_tail
 
-    records: list = []
+def _turn_records(turns, *, thread_id: str) -> list[dict]:
+    """Validate and project one native page's turns, in the page's own order."""
+    from hermes_cli.codex_linked_history import native_turn_record
+
+    records: list[dict] = []
     for turn in turns:
         if not isinstance(turn, dict) or not isinstance(turn.get("items", []), list):
             raise ValueError("Codex returned an invalid history turn")
         turn_id = turn.get("id")
         if not isinstance(turn_id, str) or not turn_id or len(turn_id) > 256:
             raise ValueError("Codex returned a native turn without a stable ID")
-        record = native_turn_record(turn, thread_id=thread_id)
-        try:
-            size = len(json.dumps(record, ensure_ascii=False, default=str).encode("utf-8"))
-        except (TypeError, ValueError):
-            raise ValueError("Codex returned an invalid history turn") from None
+        records.append(native_turn_record(turn, thread_id=thread_id))
+    return records
+
+
+def _record_bytes(record: dict) -> int:
+    try:
+        return len(json.dumps(record, ensure_ascii=False, default=str).encode("utf-8"))
+    except (TypeError, ValueError):
+        raise ValueError("Codex returned an invalid history turn") from None
+
+
+def _bounded_records(records: list[dict], *, collected: int, total_bytes: int,
+                     max_bytes: int, latest: bool) -> tuple[list, int, bool]:
+    """Keep the page records that fit the request byte budget.
+
+    A first turn larger than the budget keeps its tail (latest) or head (oldest) instead of
+    blanking the window. A later oversized turn stops the walk without truncating earlier rows.
+    Native records retain their thread identity for projection and authorization.
+    """
+    from hermes_cli.codex_linked_history import truncate_record_tail
+
+    kept: list[dict] = []
+    for record in records:
+        size = _record_bytes(record)
         if total_bytes + size > max_bytes:
-            if collected == 0 and not records:
+            if collected == 0 and not kept:
                 record = truncate_record_tail(record, max_bytes - total_bytes,
                                               keep="tail" if latest else "head")
                 if record.get("rows"):
-                    total_bytes += len(json.dumps(record, ensure_ascii=False,
-                                                  default=str).encode("utf-8"))
-                    records.append(record)
-            return records, total_bytes, True
+                    total_bytes += _record_bytes(record)
+                    kept.append(record)
+            return kept, total_bytes, True
         total_bytes += size
-        records.append(record)
-    return records, total_bytes, False
+        kept.append(record)
+    return kept, total_bytes, False
+
+
+def _seek_page_rows(records: list[dict], *, session_id: str, thread_id: str,
+                    model: str | None, platform: str, overlays, max_bytes: int) -> list[list[dict]]:
+    """Project a page that is being SKIPPED, only to count how many rows it holds.
+
+    Row-space seeking must not charge skipped turns against the response budget: that is what
+    let one oversized newest turn consume the whole budget on the way to an older offset and
+    report the history exhausted. Each record is projected on its own, so neither a page-wide
+    budget nor another turn's size can drop the turns after it (which would undercount the
+    offset). Truncation never removes rows, so these counts match the budgeted projection of
+    the same records.
+    """
+    from hermes_cli.codex_linked_history import display_native_turns
+
+    projected: list[list[dict]] = []
+    for record in records:
+        rows = display_native_turns(
+            [record], session_id=session_id, thread_id=thread_id, model=model,
+            max_bytes=max(max_bytes, _record_bytes(record)), overlays=overlays,
+            require_overlay=True, trust_unrecorded=True, platform=platform)
+        projected.append(rows)
+    return projected
+
+
+def _slot_page_records(records: list[dict], rows_per_record: list[list[dict]],
+                       start: int, end: int) -> list[tuple[dict, int, int]]:
+    """Records overlapping the half-open row slot ``[start, end)`` of one page.
+
+    Returns ``(record, first_row, stop_row)`` in the input (page) order. A page comes
+    newest-first for ``latest`` and oldest-first otherwise, and so does its row list, so the
+    caller converts to chronological order before choosing the slot.
+    """
+    window: list[tuple[dict, int, int]] = []
+    position = 0
+    for record, rows in zip(records, rows_per_record):
+        low, high = position, position + len(rows)
+        position = high
+        if high <= start or low >= end:
+            continue
+        window.append((record, max(start, low) - low, min(end, high) - low))
+    return window
+
+
+def _row_identity(row: dict) -> str | None:
+    """The durable identity of one projected row (native rows carry no ``id``)."""
+    for key in ("codex_native_row_id", "id"):
+        value = row.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
+def _iter_native_pages(thread_id: str, *, client, direction: str, max_pages: int):
+    """Yield ``(page, turns)`` newest/oldest first, with bounded cursor bookkeeping."""
+    from hermes_cli.codex_linked_history import _next_cursor
+    from hermes_cli.codex_linked_threads import read_codex_history
+
+    cursor, seen, turns_seen = None, set(), 0
+    for _ in range(max_pages):
+        page = read_codex_history(thread_id, cursor=cursor, limit=_NATIVE_PAGE_TURNS,
+                                  sort_direction=direction, client=client)
+        turns = page.get("turns")
+        if not isinstance(turns, list):
+            raise ValueError("Codex returned an invalid history page")
+        yield page, turns
+        turns_seen += len(turns)
+        if turns_seen >= _MAX_WINDOW_TURNS:
+            return
+        cursor = _next_cursor(page)
+        if cursor is None or not isinstance(cursor, str) or cursor in seen:
+            return
+        seen.add(cursor)
 
 
 def read_display_history_window(thread_id: str, *, session_id: str, model: str | None = None,
                                 profile_home=None, client=None, limit: int = 500, offset: int = 0,
                                 latest: bool = True, session_db=None, platform: str = "",
-                                max_bytes: int = 8 * 1024 * 1024) -> list[dict]:
+                                max_bytes: int = 8 * 1024 * 1024,
+                                before_row_id: str | None = None) -> list[dict]:
     """Page the native trace itself so any window of an oversized thread can load.
 
     Unlike :func:`read_display_history` (which materializes one bounded snapshot), this walks
-    native cursor pages in the requested direction, skips ``offset`` turns, collects up to
-    ``limit`` turns under a per-request byte budget, then applies display policy. ``latest``
+    native cursor pages in the requested direction, skips ``offset`` display rows, collects up
+    to ``limit`` rows under a per-request byte budget, then applies display policy. ``latest``
     reads newest-first and returns the window in ascending order, so the whole trace is
     reachable page by page instead of failing closed past the full-read budget. A single
     first turn larger than the whole budget is truncated (tail for ``latest``, head
     otherwise) instead of yielding an empty window.
+
+    ``before_row_id`` is the row-identity cursor the REST route hands back as
+    ``pagination.next_cursor``: the window then holds the rows OLDER than that row and stops
+    there. Because the anchor is the real row identity (``codex_native_row_id``) rather than a
+    tail-relative offset, turns appended between two page reads cannot shift the window and
+    make the next page repeat rows. An anchor that no longer exists in the native thread is
+    refused instead of silently restarting at the newest rows.
+
+    Skipped turns (``offset`` and the rows above the ``before_row_id`` anchor) are projected
+    only to count rows; their bytes are not charged to ``max_bytes``. Charging them made an
+    oversized newest turn exhaust the budget before the requested offset, so the older page
+    came back empty and the history looked exhausted.
     """
     from agent.transports.codex_app_server import CodexAppServerError
-    from hermes_cli.codex_linked_history import display_native_turns, linked_turn_display_overlays, _next_cursor
-    from hermes_cli.codex_linked_threads import _codex_client, read_codex_history
+    from hermes_cli.codex_linked_history import display_native_turns, linked_turn_display_overlays
+    from hermes_cli.codex_linked_threads import _codex_client
     from hermes_constants import get_hermes_home
 
     if (not isinstance(session_id, str) or not session_id or type(offset) is not int or offset < 0
             or type(limit) is not int or limit < 0 or not isinstance(latest, bool)
-            or type(max_bytes) is not int or not 1 <= max_bytes <= 32 * 1024 * 1024):
+            or type(max_bytes) is not int or not 1 <= max_bytes <= 32 * 1024 * 1024
+            or (before_row_id is not None and (
+                not isinstance(before_row_id, str) or not before_row_id
+                or len(before_row_id) > _MAX_ROW_ID_CHARS))
+            or (before_row_id is not None and (offset or not latest))):
         raise AuthorityRefusal("invalid_params", field="session_id")
     if limit == 0:
         return []
@@ -292,58 +396,87 @@ def read_display_history_window(thread_id: str, *, session_id: str, model: str |
     direction = "desc" if latest else "asc"
     try:
         with (_codex_client(profile_home=owning_home) if client is None else nullcontext(client)) as active_client:
-            pages, cursor, seen = [], None, set()
+            pages: list[list[dict]] = []
             skipped, collected, total_bytes = 0, 0, 0
-            turns_seen, page_count, budget_hit = 0, 0, False
+            budget_hit = False
+            anchor = before_row_id
             # Row/turn accounting: ``skipped``/``collected`` count display ROWS and bound the
-            # window (``collected < limit`` above plus the final ``rows[-limit:]`` slice), while
-            # ``turns_seen`` counts native TURNS. One page carries up to ``_NATIVE_PAGE_TURNS``
-            # turns but a turn may project to several rows (or none), so the page cap is derived
-            # from the turn-space budget, never from the row window — deriving it from
-            # ``limit + offset`` would miscount turns as rows and cut the window short on
-            # traces with row-less turns.
+            # window, while the page cap is derived from the TURN-space budget: one page carries
+            # up to ``_NATIVE_PAGE_TURNS`` turns but a turn may project to several rows (or none).
             max_pages = (_MAX_WINDOW_TURNS + _NATIVE_PAGE_TURNS - 1) // _NATIVE_PAGE_TURNS + 1
-            while collected < limit and not budget_hit:
-                page_count += 1
-                if page_count > max_pages or turns_seen >= _MAX_WINDOW_TURNS:
+            for _page, turns in _iter_native_pages(thread_id, client=active_client,
+                                                   direction=direction, max_pages=max_pages):
+                if collected >= limit or budget_hit:
                     break
-                page = read_codex_history(thread_id, cursor=cursor, limit=_NATIVE_PAGE_TURNS,
-                                          sort_direction=direction, client=active_client)
-                turns = page.get("turns")
-                if not isinstance(turns, list):
-                    raise ValueError("Codex returned an invalid history page")
-                turns_seen += len(turns)
-                records, total_bytes, budget_hit = _page_records(
-                    turns, thread_id=thread_id, collected=collected, total_bytes=total_bytes,
-                    max_bytes=max_bytes, latest=latest)
-                if records:
-                    if direction == "desc":
-                        records.reverse()  # keep rows ascending within each page
-                    overlays = None
-                    if session_db is not None:
-                        overlays = linked_turn_display_overlays(
+                records = _turn_records(turns, thread_id=thread_id)
+                slots = None
+                if anchor is not None or skipped < offset:
+                    per_record = _seek_page_rows(
+                        records, session_id=session_id, thread_id=thread_id, model=model,
+                        platform=platform,
+                        overlays=(linked_turn_display_overlays(
                             session_db, session_id, thread_id, [record["id"] for record in records])
-                    page_rows = display_native_turns(records, session_id=session_id, thread_id=thread_id,
-                                                     model=model, max_bytes=max_bytes, overlays=overlays,
-                                                     require_overlay=True, trust_unrecorded=True, platform=platform)
-                    if skipped < offset and page_rows:
-                        # offset is row-space: for latest it skips the newest rows (the tail
-                        # of the ascending page), otherwise the oldest (the head).
-                        cut = min(offset - skipped, len(page_rows))
-                        page_rows = page_rows[:len(page_rows) - cut] if latest else page_rows[cut:]
+                            if session_db is not None else None),
+                        max_bytes=max_bytes)
+                    # The offset and the anchor are row-space positions in CHRONOLOGICAL
+                    # order, while a newest-first page lists its turns newest-first (rows
+                    # inside one turn stay chronological), so reverse the turn list first.
+                    ordered_records = records[::-1] if latest else records
+                    ordered_rows = per_record[::-1] if latest else per_record
+                    flat = [row for rows in ordered_rows for row in rows]
+                    if anchor is not None:
+                        stop = next((position for position, row in enumerate(flat)
+                                     if _row_identity(row) == anchor), None)
+                        if stop is None:
+                            continue  # the whole page is newer than the anchor
+                        anchor = None
+                        start = 0
+                    else:
+                        cut = min(offset - skipped, len(flat))
                         skipped += cut
-                    if page_rows:
-                        # For latest, pages stay newest-first so the final reversal yields
-                        # ascending rows and rows[-limit:] is the newest window.
-                        pages.append(page_rows)
-                        collected += len(page_rows)
-                cursor = _next_cursor(page)
-                if cursor is None or not isinstance(cursor, str) or cursor in seen:
-                    break
-                seen.add(cursor)
+                        start, stop = (0, len(flat) - cut) if latest else (cut, len(flat))
+                    if start >= stop:
+                        continue  # this page holds nothing older than the window start
+                    slots = _slot_page_records(ordered_records, ordered_rows, start, stop)
+                    chronological = [record for record, _first, _last in slots]
+                    # Bounding keeps the page's native order so a first oversized record is the
+                    # newest one for ``latest``; display reverses back below.
+                    records = chronological[::-1] if latest else chronological
+                if not records:
+                    continue
+                bounded, total_bytes, budget_hit = _bounded_records(
+                    records, collected=collected, total_bytes=total_bytes,
+                    max_bytes=max_bytes, latest=latest)
+                if not bounded:
+                    continue
+                if direction == "desc":
+                    bounded.reverse()  # keep rows ascending within each page
+                overlays = None
+                if session_db is not None:
+                    overlays = linked_turn_display_overlays(
+                        session_db, session_id, thread_id, [record["id"] for record in bounded])
+                bounds = {record["id"]: (first, last) for record, first, last in slots or []}
+                page_rows: list[dict] = []
+                for record in bounded:
+                    rows = display_native_turns(
+                        [record], session_id=session_id, thread_id=thread_id, model=model,
+                        max_bytes=max_bytes, overlays=overlays, require_overlay=True,
+                        trust_unrecorded=True, platform=platform)
+                    # Key by the native turn id: the budget may hand back a truncated COPY of
+                    # the boundary record, and its kept-row slot must not be lost with it.
+                    first, last = bounds.get(record["id"], (0, len(rows)))
+                    page_rows.extend(rows[first:last])
+                if page_rows:
+                    pages.append(page_rows)
+                    collected += len(page_rows)
+            if anchor is not None:
+                raise AuthorityRefusal("invalid_params", field="before_row_id",
+                                       detail="linked history cursor is no longer in the native thread")
             ordered = pages[::-1] if latest else pages
             rows = [row for page_rows in ordered for row in page_rows]
             return rows[-limit:] if latest else rows[:limit]
+    except AuthorityRefusal:
+        raise
     except (CodexAppServerError, OSError, TimeoutError, ValueError) as exc:
         raise AuthorityRefusal("storage_unavailable", field="session_id",
                                 detail="linked Codex history is unavailable") from exc

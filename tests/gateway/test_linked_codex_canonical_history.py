@@ -1134,3 +1134,155 @@ def test_display_history_window_counts_rows_and_turns_in_separate_units(monkeypa
     # The window still bounds messages: asking for 4 rows returns exactly 4, not every row.
     rows = read_display_history_window(thread_id, limit=4, offset=0, latest=False, **kwargs)
     assert [r["content"] for r in rows] == [c for n in range(7, 9) for c in (f"q{n}", f"a{n}")]
+
+
+def _huge_user_turn(n, text):
+    """One native turn projecting to a single user row larger than a small budget."""
+    return {"id": f"turn-huge-{n}", "status": "completed", "items": [
+        {"type": "userMessage", "id": f"u-huge-{n}", "content": [{"type": "text", "text": text}]}]}
+
+
+def test_display_history_window_seeks_past_an_oversized_newest_turn(monkeypatch):
+    """Seeking an older offset must not charge the newest (skipped) turn to the budget.
+
+    A newest turn bigger than the request budget is truncated into the first page; the
+    next page asks for rows AFTER it. Re-projecting that newest turn and charging its
+    bytes again exhausted the budget before the requested offset was reached, so the
+    older page came back empty and the router reported no more history.
+    """
+    from functools import partial
+
+    from gateway.session_linked_codex import read_display_history_window
+
+    turns = [_two_row_turn(1), _two_row_turn(2), _huge_user_turn(3, "x" * 9000)]
+    thread_id, kwargs = _window_fixture(monkeypatch, turns)
+    read = partial(read_display_history_window, **kwargs)
+
+    newest = read(thread_id, limit=2, offset=0, latest=True, max_bytes=4000)
+    assert len(newest) == 1 and newest[0]["truncated"] is True
+    older = read(thread_id, limit=2, offset=1, latest=True, max_bytes=4000)
+    assert [row["content"] for row in older] == ["q2", "a2"]
+    oldest = read(thread_id, limit=2, offset=3, latest=True, max_bytes=4000)
+    assert [row["content"] for row in oldest] == ["q1", "a1"]
+
+
+def test_display_history_window_reaches_every_row_past_an_oversized_newest_turn(monkeypatch):
+    """Page through a history larger than the byte budget until every row is reachable."""
+    from functools import partial
+
+    from gateway.session_linked_codex import read_display_history_window
+    from hermes_cli.web_routers.sessions import _read_linked_codex_history_page
+
+    # The route reads with the default 8 MiB budget, so the newest turn must exceed it.
+    turns = [_two_row_turn(1), _two_row_turn(2),
+             _huge_user_turn(3, "y" * (9 * 1024 * 1024))]
+    thread_id, kwargs = _window_fixture(monkeypatch, turns)
+    read = partial(read_display_history_window, **kwargs)
+
+    seen, anchor, pages = [], None, 0
+    while pages < 10:
+        rows, has_more, next_anchor = _read_linked_codex_history_page(
+            read, thread_id, session_id="linked-window-adv", model=None, platform="",
+            profile_home=None, session_db=object(), limit=2, offset=0, latest=True,
+            before_row_id=anchor)
+        seen = [row.get("codex_native_row_id") for row in rows] + seen
+        pages += 1
+        if not has_more:
+            break
+        assert isinstance(next_anchor, str) and next_anchor, "an older page needs an anchor"
+        anchor = next_anchor
+    assert len(seen) == 5, f"every row must be reachable, got {len(seen)} in {pages} pages"
+    assert len(set(seen)) == 5, "no row may be returned twice"
+
+
+def test_display_history_window_before_row_id_ignores_turns_appended_between_pages(monkeypatch):
+    """A row-identity cursor keeps paging stable while the native thread grows."""
+    from functools import partial
+
+    import hermes_cli.codex_linked_history as clh
+
+    from gateway.session_linked_codex import read_display_history_window
+
+    thread_id = "01a1c4a4-7a29-7011-8493-04445af16d6e"
+    turns = [_two_row_turn(n) for n in range(1, 5)]
+
+    class Client:
+        def request(self, method, params):
+            data = list(turns)
+            if params["sortDirection"] == "desc":
+                data.reverse()
+            start = int(params["cursor"]) if params.get("cursor") else 0
+            page = data[start:start + 2]
+            nxt = start + 2
+            return {"data": page, "nextCursor": str(nxt) if nxt < len(data) else None}
+
+    def overlays(_db, _sid, _tid, turn_ids):
+        return {turn_id: {"version": 1, "thread_id": thread_id, "turn_id": turn_id, "held": False,
+                          "final_visible": True, "final_text": f"a{turn_id.rsplit('-', 1)[-1]}",
+                          "platform": "local"}
+                for turn_id in turn_ids}
+
+    monkeypatch.setattr(clh, "linked_turn_display_overlays", overlays)
+    read = partial(read_display_history_window, session_id="linked-window-adv",
+                   profile_home=None, client=Client(), session_db=object(), model=None)
+
+    first = read(thread_id, limit=2, offset=0, latest=True)
+    assert [row["content"] for row in first] == ["q4", "a4"]
+    anchor = first[0]["codex_native_row_id"]
+    # The thread grows between pages; an offset would shift the window and repeat rows.
+    turns.append(_two_row_turn(5))
+    older = read(thread_id, limit=2, offset=0, latest=True, before_row_id=anchor)
+    assert [row["content"] for row in older] == ["q3", "a3"]
+
+    seen = [row["content"] for row in older] + [row["content"] for row in first]
+    cursor = older[0]["codex_native_row_id"]
+    while True:
+        page = read(thread_id, limit=2, offset=0, latest=True, before_row_id=cursor)
+        if not page:
+            break
+        seen = [row["content"] for row in page] + seen
+        cursor = page[0]["codex_native_row_id"]
+    assert seen == [c for n in (1, 2, 3, 4) for c in (f"q{n}", f"a{n}")]
+
+
+def test_display_history_window_anchor_mid_turn_survives_budget_truncation(monkeypatch):
+    """A cut inside one turn must survive the budget handing back a truncated record copy."""
+    from functools import partial
+
+    from gateway.session_linked_codex import read_display_history_window
+
+    turns = [_two_row_turn(1), {"id": "turn-huge-2", "status": "completed", "items": [
+        {"type": "userMessage", "id": "u-huge-2a", "content": [{"type": "text", "text": "Q2"}]},
+        {"type": "userMessage", "id": "u-huge-2b",
+         "content": [{"type": "text", "text": "y" * 9000 + "-TAIL"}]}]}]
+    thread_id, kwargs = _window_fixture(monkeypatch, turns)
+    read = partial(read_display_history_window, **kwargs)
+
+    first = read(thread_id, limit=1, offset=0, latest=True, max_bytes=4000)
+    assert len(first) == 1
+    anchor = first[0]["codex_native_row_id"]
+    # The anchor is the huge turn's SECOND row: only its first row may come back, even though
+    # the byte budget replaces the record with a truncated copy.
+    older = read(thread_id, limit=2, offset=0, latest=True, before_row_id=anchor,
+                 max_bytes=4000)
+    assert [row["content"] for row in older] == ["Q2"]
+
+
+def test_display_history_window_refuses_an_unknown_or_misapplied_before_row_id(monkeypatch):
+    from functools import partial
+
+    from gateway.session_linked_codex import read_display_history_window
+    from persistence.core.errors import AuthorityRefusal
+
+    turns = [_two_row_turn(1)]
+    thread_id, kwargs = _window_fixture(monkeypatch, turns)
+    read = partial(read_display_history_window, **kwargs)
+
+    with pytest.raises(AuthorityRefusal) as excinfo:
+        read(thread_id, limit=2, offset=0, latest=True, before_row_id="codex:missing")
+    assert excinfo.value.reason == "invalid_params"
+    # The anchor is only meaningful as a newest-first "before this row" cursor.
+    with pytest.raises(AuthorityRefusal):
+        read(thread_id, limit=2, offset=2, latest=True, before_row_id="codex:x")
+    with pytest.raises(AuthorityRefusal):
+        read(thread_id, limit=2, offset=0, latest=False, before_row_id="codex:x")
