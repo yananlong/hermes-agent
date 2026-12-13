@@ -129,6 +129,12 @@ log() { printf '%s→%s %s\n' "$C_CYAN" "$C_NC" "$1"; }
 log_success() { printf '%s✓%s %s\n' "$C_GREEN" "$C_NC" "$1"; }
 log_warn() { printf '%s⚠%s %s\n' "$C_YELLOW" "$C_NC" "$1"; }
 log_error() { printf '%s✗%s %s\n' "$C_RED" "$C_NC" "$1" >&2; }
+# A remote URL can carry credentials in its userinfo (https://token@host/repo). These lines
+# reach the console, the install log and Hermes-Setup's transcript, so strip the userinfo
+# there. scp-style `git@host:path` has no scheme and no secret to strip.
+redact_url() {
+    printf '%s' "$1" | sed -E 's#^([A-Za-z][A-Za-z0-9+.-]*://)[^/@]*@#\1***@#'
+}
 # $2: closed failure class for the local install receipt (write_install_receipt).
 fail() { STAGE_REASON="$1"; FAILURE_CLASS="${2:-other}"; log_error "$1"; exit 1; }
 # The last failed run_logged command's own error line (git's "fatal: ..."), so a
@@ -784,12 +790,24 @@ release_provenance_source() {
     return 0
 }
 
+# The release-tag probe and fetch are best effort and must never hold the repository stage
+# open. git has no portable timeout, so a server that accepts the connection and then says
+# nothing would wait forever: bound HTTP(S) stalls, bound ssh's handshake, and keep ssh from
+# prompting for a passphrase in a --non-interactive or `curl | bash` run.
+provenance_git() {
+    GIT_TERMINAL_PROMPT=0 \
+    GIT_HTTP_LOW_SPEED_LIMIT=1 \
+    GIT_HTTP_LOW_SPEED_TIME=10 \
+    GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh -o BatchMode=yes -o ConnectTimeout=10}" \
+    git "$@"
+}
+
 # "<peeled commit> <ref>" for every v* tag URL $1 advertises. Annotated tags list their tag
 # object and then a "^{}" peeled commit; the commit is what has to exist locally. Non-zero
 # when the remote cannot be read at all.
 remote_release_tags() {
     local listing
-    listing="$(GIT_TERMINAL_PROMPT=0 git ls-remote --tags "$1" 'refs/tags/v*' 2>/dev/null </dev/null)" || return 1
+    listing="$(provenance_git ls-remote --tags "$1" 'refs/tags/v*' 2>/dev/null </dev/null)" || return 1
     printf '%s' "$listing" | awk '
         $2 ~ /\^\{\}$/ { ref = $2; sub(/\^\{\}$/, "", ref); peeled[ref] = $1; next }
         NF == 2 { sha[$2] = $1; order[++count] = $2 }
@@ -797,29 +815,71 @@ remote_release_tags() {
     '
 }
 
-# Add the release tags checkout $1 lacks, from the repository that publishes them. Create-only
-# and bounded: a tag whose commit this checkout does not already have cannot describe its
-# history, so it is skipped rather than fetching that history; an existing tag never moves (a
-# fork may have published its own). Best effort -- no release source leaves the checkout on its
-# own tags, exactly as before.
+# Add the release tags checkout $1 lacks, from the repository that publishes them. A tag name
+# has one authority: the checkout's own (origin) releases are synced first, so upstream's copy
+# of a name the fork publishes never stands in for the fork's release, and a provenance tag a
+# previous run copied is replaced when the fork claims that name itself. An upstream release
+# the fork has already superseded -- a fork release descends from it -- is not imported either:
+# the fork's newer release names the checkout. Beyond that the fetch is create-only and
+# bounded: a tag whose commit this checkout does not already have cannot describe its history,
+# so it is skipped rather than fetching that history. Best effort -- no release source leaves
+# the checkout on its own tags, exactly as before.
 fetch_release_provenance() {
-    local dir="$1" source tags sha ref refs=()
+    local dir="$1" source origin tags origin_tags origin_names="" sha ref local_sha refs=()
+    local own_history="" own_shas=()
     source="$(release_provenance_source "$dir")"
     [ -n "$source" ] || return 0
     if ! tags="$(remote_release_tags "$source")"; then
-        log_warn "could not read release tags from $source; the version keeps this checkout's own tags"
+        log_warn "could not read release tags from $(redact_url "$source"); the version keeps this checkout's own tags"
         return 0
     fi
+    origin="$(git -C "$dir" config --get remote.origin.url 2>/dev/null)" || origin=""
+    if [ -n "$origin" ] && origin_tags="$(remote_release_tags "$origin")"; then
+        origin_names="$(printf '%s\n' "$origin_tags" | awk 'NF == 2 { print $2 }')"
+        while IFS=' ' read -r sha ref; do
+            [ -n "$ref" ] || continue
+            GIT_NO_LAZY_FETCH=1 git -C "$dir" cat-file -e "$sha^{commit}" 2>/dev/null || continue
+            if local_sha="$(git -C "$dir" rev-parse --verify --quiet "$ref^{commit}" 2>/dev/null)"; then
+                [ "$local_sha" = "$sha" ] && continue
+                # Only a tag this installer copied from upstream may follow the fork's claim;
+                # a tag the user made is never moved.
+                printf '%s\n' "$tags" | grep -qxF "$local_sha $ref" || continue
+            fi
+            refs+=("+$ref:$ref")
+        done <<< "$origin_tags"
+        if [ "${#refs[@]}" -gt 0 ]; then
+            if ! run_logged --may-fail "Fetching release tags from $(redact_url "$origin")" provenance_git -C "$dir" fetch --no-tags "$origin" "${refs[@]}"; then
+                log_warn "could not fetch release tags from $(redact_url "$origin"); the version keeps this checkout's own tags"
+            fi
+        fi
+        # The fork's releases already in this history. An upstream release that is an ancestor
+        # of one of them was superseded by the fork's own release and must not name the checkout.
+        while IFS=' ' read -r sha ref; do
+            [ -n "$ref" ] || continue
+            valid_stable_tag "${ref#refs/tags/}" || continue
+            git -C "$dir" show-ref --verify --quiet "$ref" || continue
+            git -C "$dir" merge-base --is-ancestor "$sha" HEAD 2>/dev/null || continue
+            own_shas+=("$sha")
+        done <<< "$origin_tags"
+        [ "${#own_shas[@]}" -eq 0 ] || own_history="$(git -C "$dir" rev-list "${own_shas[@]}" 2>/dev/null)"
+    fi
+    refs=()
     while IFS=' ' read -r sha ref; do
         [ -n "$ref" ] || continue
-        # A partial clone must answer from its own objects, not lazy-fetch each candidate.
+        # A fork's own claim on this name is authoritative.
+        if [ -n "$origin_names" ] && printf '%s\n' "$origin_names" | grep -qxF "$ref"; then
+            continue
+        fi
         GIT_NO_LAZY_FETCH=1 git -C "$dir" cat-file -e "$sha^{commit}" 2>/dev/null || continue
+        if [ -n "$own_history" ] && printf '%s\n' "$own_history" | grep -qxF "$sha"; then
+            continue
+        fi
         git -C "$dir" show-ref --verify --quiet "$ref" && continue
         refs+=("+$ref:$ref")
     done <<< "$tags"
     [ "${#refs[@]}" -gt 0 ] || return 0
-    if ! run_logged --may-fail "Fetching release tags from $source" git -C "$dir" fetch --no-tags "$source" "${refs[@]}"; then
-        log_warn "could not fetch release tags from $source; the version keeps this checkout's own tags"
+    if ! run_logged --may-fail "Fetching release tags from $(redact_url "$source")" provenance_git -C "$dir" fetch --no-tags "$source" "${refs[@]}"; then
+        log_warn "could not fetch release tags from $(redact_url "$source"); the version keeps this checkout's own tags"
     fi
 }
 
@@ -864,7 +924,7 @@ stage_repository() {
         # An explicit HERMES_REPO_URL names the source for reruns too, not
         # just the first clone.
         if [ -n "${HERMES_REPO_URL:-}" ]; then
-            git -C "$INSTALL_DIR" remote set-url origin "$REPO_URL" || fail "cannot point origin at $REPO_URL" git_fetch_failed
+            git -C "$INSTALL_DIR" remote set-url origin "$REPO_URL" || fail "cannot point origin at $(redact_url "$REPO_URL")" git_fetch_failed
         fi
         # No recorded choice: an official checkout tracks stable, as `hermes update` does.
         if [ -z "$channel" ]; then
@@ -1033,7 +1093,7 @@ stage_repository() {
             # still resolve), file contents fetched on demand. Not treeless:
             # a long-lived treeless checkout re-downloads whole trees on every
             # checkout and history walk (#129712).
-            label="Cloning $REPO_URL ($BRANCH) into $INSTALL_DIR"
+            label="Cloning $(redact_url "$REPO_URL") ($BRANCH) into $INSTALL_DIR"
             [ "$attempt" = 1 ] || label="$label (attempt $attempt of 3)"
             # A pinned install materializes only the pin (below): checking out the
             # branch tip first fetches and rewrites every file the two differ in.

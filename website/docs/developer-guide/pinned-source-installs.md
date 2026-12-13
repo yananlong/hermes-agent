@@ -133,12 +133,22 @@ GitHub checkout whose origin is not the official repository, reading them from
 the checkout's `upstream` remote when it has one and otherwise from
 `https://github.com/NousResearch/hermes-agent.git`:
 
-- **Create-only.** A tag the checkout already carries never moves; a fork's own
-  release claim wins.
+- **Fork identity first.** The checkout's own release tags are synced before any
+  upstream tag is read. A tag name has one authority: upstream's copy of a name
+  the fork publishes is never imported, and a tag an earlier run copied from
+  upstream is replaced when the fork publishes that name itself. An upstream
+  release that a fork release already descends from does not name the checkout
+  either — the fork's newer release wins.
+- **Create-only otherwise.** A tag the checkout already carries never moves
+  unless the checkout's own repository is republishing that name.
 - **Bounded.** Only tags whose commits the checkout already has are fetched, so
-  the step adds refs, not history.
-- **Best effort.** An unreachable release source logs a warning and leaves the
-  checkout's own tags; the install still completes.
+  the step adds refs, not history. The network reads are bounded too: an HTTP
+  transfer that stalls below 1 byte/s for 10 seconds, or an ssh handshake that
+  does not complete in 10, fails to the warning below instead of holding the
+  install open.
+- **Best effort.** An unreachable release source logs a warning (with credentials
+  in the URL redacted) and leaves the checkout's own tags; the install still
+  completes.
 - **Read, never published.** The tags are fetched into the checkout. Nothing is
   pushed to the fork, and `install-stamp.json` is still written from `git` by
   the completion, never by hand.
