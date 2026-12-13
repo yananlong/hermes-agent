@@ -192,6 +192,26 @@ run. The external shell is independent of the profile selected in the dashboard.
 the active terminal unless it is used to copy a selection. This mirroring mode is separate from resuming a
 Webapp chat in a terminal over SSH.
 
+Several browser tabs may watch one external terminal at the same time. They share its single
+pseudo-terminal, so they share one window size: whichever changed last — a tab fitting its window,
+or the external terminal itself being resized — sets it (a shell or editor redraws at that width,
+and the other tabs follow). When a tab that set the size closes, the size goes back to the tab that
+resized before it, and to the external terminal's own size once no tab is left. A tab that
+stops taking output — a sleeping laptop, a frozen tab — is disconnected instead of stalling the
+external terminal or the other tabs; the Chat tab redials and replays when it is back.
+
+**What the replay can and cannot restore.** The dashboard keeps the last 256 KiB of the terminal's
+output and replays it, which is enough for a shell prompt and recent scrollback. Bytes are not a
+screen: a full-screen program that redraws only the cells that changed cannot be rebuilt from the
+tail of its output. The repaint request is what restores such a screen, and the bundled bridge
+answers it by nudging the pseudo-terminal's window size, which delivers `SIGWINCH`; programs that
+repaint on a resize (vim, less, htop, a shell prompt) come back complete. A full-screen program that
+ignores `SIGWINCH` keeps an incomplete screen until it next repaints on its own, and a third-party
+bridge that ignores the repaint request cannot be restored at all: neither the dashboard nor the
+bridge keeps a screen snapshot to send. Only the bundled `hermes byot` bridge is shipped and
+supported; the host protocol it speaks (see `hermes_cli/web_routers/byot.py`) is stable for other
+stdio bridges, but a bridge must answer the repaint request itself to get the same behaviour.
+
 ## Interface Layout
 
 :::info The classic CLI is a gateway client
