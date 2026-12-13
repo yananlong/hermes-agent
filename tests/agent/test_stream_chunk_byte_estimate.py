@@ -12,7 +12,7 @@ from openai.types.chat.chat_completion_chunk import (
     ChoiceDelta,
 )
 
-from agent.chat_completion_helpers import _estimate_chunk_bytes
+from agent.stream_chunk_metrics import estimate_chunk_bytes as _estimate_chunk_bytes
 
 
 def _chunk(delta):

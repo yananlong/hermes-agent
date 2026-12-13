@@ -9,3 +9,10 @@ class MoAPresetNotFoundError(ValueError):
 class InvalidProviderResponseError(RuntimeError):
     """An HTTP-200 answer with no usable ``choices[0].message``: the route cannot answer this request.
     The provider's own ``error`` object, when the body carried one, rides ``provider_error``."""
+
+
+class StreamResetError(RuntimeError):
+    """A provider withdrew streamed output and the consumer cannot honour the reset.
+
+    Raised instead of continuing with withdrawn text when a consumer has already emitted
+    output it cannot withdraw (a tool call, or a display callback with no reset handler)."""

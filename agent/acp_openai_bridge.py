@@ -17,10 +17,17 @@ from typing import Any, Iterable
 
 from openai.types.chat.chat_completion_message_tool_call import ChatCompletionMessageToolCall, Function
 
+from agent.errors import StreamResetError
+
 TOOL_CALL_BLOCK_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
 TOOL_CALL_JSON_RE = re.compile(
     r"\{\s*\"id\"\s*:\s*\"[^\"]+\"\s*,\s*\"type\"\s*:\s*\"function\"\s*,\s*\"function\"\s*:\s*\{.*?\}\s*\}", re.DOTALL
 )
+
+# Versioned stream-withdrawal event shared by ACP providers and their consumers. The name is
+# the protocol: a consumer that sees any other ``name`` refuses rather than guessing.
+STREAM_RESET_NAME = "_hermes/v1/stream_reset"
+STREAM_RESET_SCOPES = ("text", "reasoning")
 
 TOOL_CALL_CONTRACT = (
     "Available tools (OpenAI function schema). "
@@ -29,15 +36,20 @@ TOOL_CALL_CONTRACT = (
 )
 
 __all__ = [
+    "STREAM_RESET_NAME",
+    "STREAM_RESET_SCOPES",
     "TOOL_CALL_BLOCK_RE",
     "TOOL_CALL_CONTRACT",
     "TOOL_CALL_JSON_RE",
     "StreamChunks",
     "build_openai_tool_call",
+    "build_stream_reset_chunk",
     "completion_to_stream_chunks",
     "extract_tool_calls_from_text",
     "render_tool_bridge_sections",
+    "stream_reset_from_delta",
     "tool_specs_from_openai_tools",
+    "validate_stream_reset",
 ]
 
 
@@ -75,6 +87,73 @@ def completion_to_stream_chunks(completion: SimpleNamespace) -> StreamChunks:
         if key not in ("choices", "usage", "model"):
             setattr(chunks, key, value)
     return chunks
+
+
+def build_stream_reset_chunk(
+    model: str, *, message_id: str | None = None, scopes: tuple[str, ...] = STREAM_RESET_SCOPES,
+) -> SimpleNamespace:
+    """OpenAI-shaped chunk asking a consumer to discard this message's streamed output.
+
+    Deliberately a data chunk (``choices[0].delta``) so every existing chunk loop sees it; the
+    payload rides a dedicated attribute, never ``content``, so a consumer that cannot reset can
+    refuse it instead of printing a marker as assistant text.
+    """
+    delta = SimpleNamespace(
+        role=None, content=None, tool_calls=None, refusal=None,
+        hermes_stream_reset={
+            "name": STREAM_RESET_NAME, "messageId": message_id, "scopes": list(scopes),
+        },
+    )
+    return SimpleNamespace(
+        choices=[SimpleNamespace(index=0, delta=delta, finish_reason=None)], model=model, usage=None,
+    )
+
+
+def _reset_payload_mapping(payload: Any) -> dict[str, Any]:
+    """JSON object or the relay's decoded namespace → a plain mapping."""
+    if isinstance(payload, dict):
+        return payload
+    if isinstance(payload, (str, bytes)) or payload is None:
+        return {}
+    return {key: getattr(payload, key) for key in ("name", "messageId", "scopes") if hasattr(payload, key)}
+
+
+def validate_stream_reset(payload: Any) -> dict[str, Any]:
+    """Validate one withdrawal payload → ``{messageId, scopes}``; an unknown name/scope is fatal.
+
+    A newer protocol version must fail closed rather than have an old consumer half-apply it.
+    """
+    payload = _reset_payload_mapping(payload)
+    if not payload:
+        raise StreamResetError(f"Malformed ACP stream reset payload: {payload!r}")
+    name = payload.get("name")
+    if name != STREAM_RESET_NAME:
+        raise StreamResetError(
+            f"Unsupported ACP stream reset {name!r}; this Hermes build speaks {STREAM_RESET_NAME!r}. "
+            "Update Hermes before enabling this provider."
+        )
+    raw_scopes = payload.get("scopes")
+    scopes = STREAM_RESET_SCOPES if raw_scopes is None else raw_scopes
+    if (not isinstance(scopes, (list, tuple)) or not scopes
+            or any(scope not in STREAM_RESET_SCOPES for scope in scopes)):
+        raise StreamResetError(
+            f"Unsupported ACP stream reset scopes {raw_scopes!r}; expected a non-empty subset of {STREAM_RESET_SCOPES}."
+        )
+    message_id = payload.get("messageId")
+    return {
+        "messageId": message_id if isinstance(message_id, str) and message_id else None,
+        "scopes": tuple(dict.fromkeys(scopes)),
+    }
+
+
+def stream_reset_from_delta(delta: Any) -> dict[str, Any] | None:
+    """Withdrawal carried by an OpenAI-shaped delta, or None for an ordinary chunk."""
+    payload = getattr(delta, "hermes_stream_reset", None)
+    if payload is None:
+        extra = getattr(delta, "model_extra", None)
+        if isinstance(extra, dict):
+            payload = extra.get("hermes_stream_reset")
+    return None if payload is None else validate_stream_reset(payload)
 
 
 def build_openai_tool_call(*, call_id: str, name: str, arguments: str) -> ChatCompletionMessageToolCall:
