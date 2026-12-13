@@ -355,20 +355,24 @@ _MISTRAL_MODEL_MARKERS = (
 )
 
 
-def _route_requires_mistral_tool_ids(provider: str | None, model: str | None, base_url: str | None) -> bool:
+def _route_requires_mistral_tool_ids(
+    provider: str | None, model: str | None, base_url: str | None, *, profile: Any = None,
+) -> bool:
     from utils import base_url_host_matches
 
+    # A process route declares its backend: the alias says nothing about who serves it.
+    if getattr(profile, "requires_mistral_tool_ids", False):
+        return True
     if (provider or "").strip().lower() == "mistral" or base_url_host_matches(str(base_url or ""), "mistral.ai"):
         return True
     model_lower = (model or "").lower()
     return any(marker in model_lower for marker in _MISTRAL_MODEL_MARKERS)
 
 
-def _mistral_tool_id(key: str) -> str:
-    """``key`` when already 9 alphanumeric characters, else a stable base62 digest of it."""
-    if _MISTRAL_TOOL_ID_RE.fullmatch(key):
-        return key
-    number = int.from_bytes(hashlib.sha256(key.encode("utf-8", "surrogatepass")).digest()[:8], "big")
+def _mistral_digest(key: str, salt: int = 0) -> str:
+    """Stable base62 digest of ``key``; ``salt`` derives a different nine-character id."""
+    material = key if salt == 0 else f"{key}\x1f{salt}"
+    number = int.from_bytes(hashlib.sha256(material.encode("utf-8", "surrogatepass")).digest()[:8], "big")
     chars = []
     for _ in range(9):
         number, rem = divmod(number, 62)
@@ -376,9 +380,72 @@ def _mistral_tool_id(key: str) -> str:
     return "".join(chars)
 
 
+def _mistral_tool_id(key: str) -> str:
+    """``key`` when already 9 alphanumeric characters, else a stable base62 digest of it."""
+    if _MISTRAL_TOOL_ID_RE.fullmatch(key):
+        return key
+    return _mistral_digest(key)
+
+
+def _mistral_tool_id_map(messages: list[dict[str, Any]]) -> dict[str, str]:
+    """One wire id per distinct pairing key in this request, assigned in history order.
+
+    A digest (or a provider's own id) can land on a legal nine-character id another call in
+    the same history already carries: ``call_foo`` hashes to ``Ke3wpZxZr``, and a batch may
+    also hold the literal ``Ke3wpZxZr``. Mapping both to one id lets a provider key two
+    calls by it, so the first call's name is overwritten and its result is executed as the
+    second call. Earlier calls win their id — history is append-only, so a call that
+    already exists must keep the id its stored results carry — and a later collision takes
+    the first free salted digest. The map is a pure function of the pairing keys in the
+    request, so a retry and the next turn of the same history send the same ids.
+
+    A result whose call is no longer in the history still gets a key here: a valid id stays
+    itself, and a raw id that would hash onto a live call's id is salted away instead of
+    borrowing that call's name.
+    """
+    wire: dict[str, str] = {}
+    claimed: set[str] = set()
+    for msg in messages:
+        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+            continue
+        tool_calls = msg.get("tool_calls")
+        if not isinstance(tool_calls, list):
+            continue
+        for tc in tool_calls:
+            if not isinstance(tc, dict):
+                continue
+            key = coalesce_tool_call_id(tc)
+            if not key or key in wire:
+                continue
+            candidate = _mistral_tool_id(key)
+            salt = 0
+            while candidate in claimed:
+                salt += 1
+                candidate = _mistral_digest(key, salt)
+            wire[key] = candidate
+            claimed.add(candidate)
+    for msg in messages:
+        if not isinstance(msg, dict) or msg.get("role") != "tool":
+            continue
+        key = coalesce_tool_call_id({"id": msg.get("tool_call_id")})
+        if not key or key in wire:
+            continue
+        if _MISTRAL_TOOL_ID_RE.fullmatch(key):
+            wire[key] = key
+            continue
+        candidate = _mistral_digest(key)
+        salt = 0
+        while candidate in claimed:
+            salt += 1
+            candidate = _mistral_digest(key, salt)
+        wire[key] = candidate
+        claimed.add(candidate)
+    return wire
+
+
 def _sanitize_message(
     msg: Any, strip_extra_content: bool, strip_reasoning: frozenset = frozenset(),
-    native_reasoning_details_type: str | None = None, *, mistral_tool_ids: bool = False,
+    native_reasoning_details_type: str | None = None, *, mistral_tool_ids: dict[str, str] | None = None,
 ) -> dict | None:
     """Sanitized copy of ``msg``, or None when nothing needs stripping.
 
@@ -391,9 +458,12 @@ def _sanitize_message(
     On a route that reads ``reasoning_details``, private ``<provider>.native_assistant`` carriers still go only to the
     profile that declared that exact type: another provider's signed replay is meaningless (or
     rejected) elsewhere, and stored history keeps it for a return to the original provider.
-    ``mistral_tool_ids`` maps the call ``id`` and the result ``tool_call_id`` through
-    ``_mistral_tool_id`` from the pairing key the result writers use (``coalesce_tool_call_id``:
-    ``call_id`` first, call half of a composite ``call|item`` id), so each pair stays matched.
+    ``mistral_tool_ids`` is this request's ``_mistral_tool_id_map``: the call ``id`` goes
+    through it by the pairing key (``coalesce_tool_call_id``: ``call_id`` first, call half of
+    a composite ``call|item`` id), and a result whose ``tool_call_id`` is the same pairing key
+    follows its call. Since stored history keeps the response id on both rows, that lookup is
+    what pairs a result with a call whose wire id was salted to dodge a collision; a result
+    with no call in this request falls back to the standalone mapping (a legal id unchanged).
     """
     if not isinstance(msg, dict):
         return None
@@ -416,9 +486,12 @@ def _sanitize_message(
         strip_keys.append("name")
     out_msg = {k: v for k, v in msg.items() if k not in strip_keys}
     remapped = False
-    if mistral_tool_ids and msg.get("role") == "tool":
+    if mistral_tool_ids is not None and msg.get("role") == "tool":
         result_key = coalesce_tool_call_id({"id": msg.get("tool_call_id")})
-        if result_key and (mapped := _mistral_tool_id(result_key)) != msg["tool_call_id"]:
+        mapped = None
+        if result_key:
+            mapped = mistral_tool_ids.get(result_key) or _mistral_tool_id(result_key)
+        if mapped is not None and mapped != msg["tool_call_id"]:
             out_msg["tool_call_id"] = mapped
             remapped = True
     if kept_details:
@@ -437,8 +510,10 @@ def _sanitize_message(
                 strip_extra_content or not _has_replayable_thought_signature(tc["extra_content"])
             ):
                 keys.append("extra_content")
-            key = coalesce_tool_call_id(tc) if mistral_tool_ids else ""
-            mapped = _mistral_tool_id(key) if key else None
+            mapped = None
+            if mistral_tool_ids is not None:
+                key = coalesce_tool_call_id(tc)
+                mapped = mistral_tool_ids.get(key) if key else None
             if keys or (mapped is not None and mapped != tc.get("id")):
                 if copied_tool_calls is None:
                     copied_tool_calls = list(tool_calls)
@@ -475,9 +550,11 @@ class ChatCompletionsTransport(ProviderTransport):
             # A profile declaring a native carrier type consumes replayed details by contract.
             carriers = carriers | {"reasoning_details"}
         strip_reasoning = frozenset({"reasoning_content", "reasoning", "reasoning_details"}) - carriers
-        mistral_ids = _route_requires_mistral_tool_ids(provider, kwargs.get("model"), kwargs.get("base_url"))
+        mistral_ids = _route_requires_mistral_tool_ids(
+            provider, kwargs.get("model"), kwargs.get("base_url"), profile=profile)
+        id_map = _mistral_tool_id_map(messages) if mistral_ids else None
         sanitized_pairs = [(m, _sanitize_message(m, strip_extra_content, strip_reasoning, native_type,
-                                                 mistral_tool_ids=mistral_ids))
+                                                 mistral_tool_ids=id_map))
                            for m in messages]
         if all(s is None for _, s in sanitized_pairs):
             return messages

@@ -240,6 +240,13 @@ class ProviderProfile:
     # top-level fields rather than ignoring them.
     supports_prompt_cache_key: bool = False
 
+    # True when the route's inference backend is Mistral's API, which accepts only a nine
+    # alphanumeric ``tool_call_id`` (Hermes measures it: ``_mistral_tool_id``). The transport's
+    # default heuristics read the host and the model name, but a process route (an ACP provider)
+    # can serve ``deepseek-…``/``zai-…`` aliases through that same backend, so it declares the
+    # backend itself instead of being guessed wrong from the alias.
+    requires_mistral_tool_ids: bool = False
+
     # Longest prompt-cache tier this route actually keeps ("5m" | "1h"). Hermes clamps the requested
     # tier to it, and the prompt-cache clock declares the sent tier up to it; None leaves a 1h ask on
     # an Anthropic-wire gateway unproven (no keep-alive, compaction or cold-return pruning).

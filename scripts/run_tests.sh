@@ -341,6 +341,12 @@ _pf86="$(awk 'BEGIN { for (name in ENVIRON) if (tolower(name) == "programfiles(x
 #     tests/tools/test_docker_backend_real.py); remote-backends.yml points them at
 #     a throwaway sshd container and a small public image. The key is a
 #     per-run throwaway, never a credential.
+#   * HERMES_TEST_VIBE_321 plus VIBE_ACP_BINARY / VIBE_ACP_PYTHON arm the native
+#     Mistral Vibe 3.2.1 provider contracts (tests/test_mistral_vibe_structured_acp.py):
+#     the first is the operator opt-in that loads Vibe's native protocol package,
+#     the other two locate the installed `vibe-acp` entrypoint and Vibe's own
+#     interpreter when neither is on PATH. Dropping them silently skipped every
+#     native contract even with the opt-in exported.
 #
 # These are test-infrastructure knobs, not credentials — same class as the
 # HERMES_RUN_SLOW_PET_TESTS / HERMES_E2E_BROWSER / HERMES_RUN_E2E opt-ins
@@ -359,7 +365,8 @@ for _test_var in HERMES_TEST_IMAGE HERMES_TEST_WORKERS HERMES_TEST_PATHS \
   HERMES_E2E_STRICT_ACCEPTANCE HERMES_E2E_UPGRADE_BASE HERMES_E2E_N1_REF \
   HERMES_E2E_INSTALL_REF HERMES_E2E_GIT_OBJECTS HERMES_E2E_KEEP_ROOT \
   HERMES_TEST_SSH_HOST HERMES_TEST_SSH_USER HERMES_TEST_SSH_PORT \
-  HERMES_TEST_SSH_KEY HERMES_TEST_DOCKER_IMAGE; do
+  HERMES_TEST_SSH_KEY HERMES_TEST_DOCKER_IMAGE \
+  HERMES_TEST_VIBE_321 VIBE_ACP_BINARY VIBE_ACP_PYTHON; do
   if [ -n "${!_test_var:-}" ]; then
     TEST_ENV+=("$_test_var=${!_test_var}")
   fi
