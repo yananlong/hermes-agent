@@ -858,8 +858,9 @@ fetch_release_provenance() {
             [ -n "$ref" ] || continue
             valid_stable_tag "${ref#refs/tags/}" || continue
             git -C "$dir" show-ref --verify --quiet "$ref" || continue
-            git -C "$dir" merge-base --is-ancestor "$sha" HEAD 2>/dev/null || continue
-            own_shas+=("$sha")
+            local_sha="$(git -C "$dir" rev-parse --verify --quiet "$ref^{commit}" 2>/dev/null)" || local_sha="$sha"
+            git -C "$dir" merge-base --is-ancestor "$local_sha" HEAD 2>/dev/null || continue
+            own_shas+=("$local_sha")
         done <<< "$origin_tags"
         [ "${#own_shas[@]}" -eq 0 ] || own_history="$(git -C "$dir" rev-list "${own_shas[@]}" 2>/dev/null)"
     fi
