@@ -156,3 +156,71 @@ def test_linked_compression_kind_is_read_from_every_agent_flag(tmp_path, monkeyp
         assert server._session_linked_foreign_agent({"session_key": "row-2"}) == "mistral"
     finally:
         db.close()
+
+
+def _profile_session(home, history=None, session_key="sid"):
+    return {"session_key": session_key, "profile_home": str(home),
+            "history": list(history if history is not None else [{"role": "user", "content": "keep"}]),
+            "history_lock": threading.Lock()}
+
+
+def test_unconfirmed_truncation_writes_nothing_before_consent(tmp_path):
+    """An unconfirmed cut is refused WITHOUT opening writable persistence.
+
+    The 4029 consent refusal used to be decided only after ``_session_db`` opened the
+    profile's store, so an ordinary submit carrying stale truncation parameters created
+    ``state.db``, the schema cache and the store's locks — and could migrate or repair —
+    for a destructive operation the user never approved.
+    """
+    home = tmp_path / "profiles" / "work"
+    home.mkdir(parents=True)
+    session = _profile_session(home)
+
+    before = sorted(str(path.relative_to(home)) for path in home.rglob("*"))
+    error, fields = server._truncate_history_for_submit(
+        "request", "sid", session, {"truncate_before_user_ordinal": 0}, None)
+
+    assert error["error"]["code"] == 4029
+    assert fields == {}
+    assert session["history"] == [{"role": "user", "content": "keep"}]
+    after = sorted(str(path.relative_to(home)) for path in home.rglob("*"))
+    assert after == before, f"unconfirmed truncation wrote into the profile home: {after}"
+    assert not (home / "state.db").exists()
+
+
+def test_unconfirmed_truncation_on_a_linked_row_still_refuses_before_consent(tmp_path):
+    """The provable-pointer refusal outranks the consent gate even through a read-only proof.
+
+    Found without any monkeypatched store: the unconfirmed path proves the pointer through
+    the profile's own store (read-only, so no content change, no schema cache, no migration)
+    and answers 4008, not 4029.
+    """
+    home = tmp_path / "profiles" / "work"
+    home.mkdir(parents=True)
+    db = open_persistence(profile_scope(home=home))
+    seed_session(db, "linked", "desktop", model_config={
+        "codex_linked_thread": True, "codex_thread_id": "01a1c4a4-7a29-7011-8493-04445af16d6e"})
+    seed_messages(db, "linked", {"role": "user", "content": "keep"})
+    db.close()
+    # Remove the cache the seeding wrote, so any recreation is the proof's own doing.
+    (home / "cache" / "schema_columns.json").unlink()
+    store_before = (home / "state.db").stat()
+
+    session = _profile_session(home, session_key="linked")
+    error, fields = server._truncate_history_for_submit(
+        "request", "sid", session, {"truncate_before_user_ordinal": 0}, None)
+
+    assert error["error"]["code"] == 4008
+    assert "linked Codex" in error["error"]["message"]
+    assert fields == {}
+    assert session["history"] == [{"role": "user", "content": "keep"}]
+    store_after = (home / "state.db").stat()
+    assert (store_after.st_size, store_after.st_mtime_ns) == (store_before.st_size, store_before.st_mtime_ns), \
+        "the pre-consent pointer proof wrote to state.db"
+    assert not (home / "cache" / "schema_columns.json").exists(), \
+        "the pre-consent pointer proof ran the writable schema reconciliation"
+    verify = open_persistence(profile_scope(home=home))
+    try:
+        assert transcript_rows(verify, "linked")[0]["content"] == "keep"
+    finally:
+        verify.close()

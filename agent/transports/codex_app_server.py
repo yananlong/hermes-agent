@@ -239,6 +239,11 @@ class CodexAppServerClient:
         self._initialized = True
         return result
 
+    @property
+    def initialized(self) -> bool:
+        """True once ``initialize``/``initialized`` completed; a second call is a caller bug."""
+        return self._initialized
+
     def close(self, timeout: float = 3.0) -> None:
         """Close stdin and wait for the subprocess TREE to exit, escalating to kill.
 
