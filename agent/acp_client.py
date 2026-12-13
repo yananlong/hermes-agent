@@ -34,13 +34,12 @@ from types import SimpleNamespace
 from typing import IO, Any, cast
 
 from agent.acp_openai_bridge import (
-    STREAM_RESET_NAME,
     completion_to_stream_chunks as _completion_to_stream_chunks,
     extract_tool_calls_from_text as _extract_tool_calls_from_text,
     render_tool_bridge_sections as _render_tool_bridge_sections,
-    validate_stream_reset as _validate_stream_reset,
 )
 from agent.errors import StreamResetError
+from agent.stream_reset import STREAM_RESET_NAME, validate_stream_reset as _validate_stream_reset
 from agent.file_safety import (
     get_nt_namespace_error, get_read_block_error, get_write_denied_error, is_write_approval_required)
 from agent.redact import redact_sensitive_text

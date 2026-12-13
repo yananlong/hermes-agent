@@ -14,7 +14,7 @@ import pytest
 
 from agent import chat_completion_helpers as helpers
 from agent.acp_client import ACPClient
-from agent.acp_openai_bridge import (
+from agent.stream_reset import (
     STREAM_RESET_NAME,
     build_stream_reset_chunk,
     stream_reset_from_delta,
