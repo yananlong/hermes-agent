@@ -24304,6 +24304,21 @@
             "default": null,
             "title": "Corrections"
           },
+          "correction_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Correction Ids"
+          },
           "correction_offsets": {
             "anyOf": [
               {

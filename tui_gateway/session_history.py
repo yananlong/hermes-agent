@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 from .method_ctx import bind_module
 from agent.prompt_builder import STEER_DISPLAY_KIND
@@ -331,6 +331,25 @@ def _legacy_display_kind(role: str, text: str) -> str | None:
     return "auto_continue" if role == "user" and text.lstrip().startswith(_AUTO_CONTINUE_NOTE_PREFIX) else None
 
 
+def _is_correction_row(message: Mapping[str, Any]) -> bool:
+    """Whether a stored user row is an accepted mid-turn correction, not an ordinary prompt.
+
+    Identity, not wording: a steer row is typed ``display_kind="steer"``, and a redirect row
+    carries the interrupted-response scaffold only in its model-facing ``api_content``
+    sidecar. A resuming client may suppress its journal copy only against these rows —
+    comparing text alone mistakes an opening prompt that repeats the correction's words
+    for the correction's own durable row."""
+    if message.get("role") != "user":
+        return False
+    if message.get("display_kind") == STEER_DISPLAY_KIND:
+        return True
+    api_content = message.get("api_content")
+    if not isinstance(api_content, str):
+        return False
+    from agent.conversation_loop import _INTERRUPT_SCAFFOLD_MARKER
+    return _INTERRUPT_SCAFFOLD_MARKER in api_content
+
+
 _HISTORY_ASSISTANT_DETAIL_KEYS = (
     "reasoning",
     "reasoning_content",
@@ -489,6 +508,11 @@ def _history_to_messages(history: list[dict], *, profile_home=None, image_urls: 
             msg["display_kind"] = display_kind
         if m.get("display_metadata"):
             msg["display_metadata"] = bounded_display_metadata(m["display_metadata"])
+        # Display-only identity for an accepted mid-turn correction's durable row. A
+        # resuming client uses it (never the wording) to avoid painting the journal's
+        # still-open copy of the same correction a second time.
+        if role == "user" and _is_correction_row(m):
+            msg["correction"] = True
         messages.append(msg)
     return project_history_commentary(messages, home=profile_home)
 

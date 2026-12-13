@@ -33,11 +33,25 @@ const corrections = new Set<string>()
 // prompt. Starting that admission must not paint a second bubble for the same words.
 const admittedCorrections = new Set<string>()
 
+// Requeued corrections this client has NOT painted, by the admission that now owns their
+// words. The admission's start paints the bubble, then this ticket closes the correction
+// so a replayed `accepted` frame cannot paint it again.
+const unpaintedRequeues = new Map<string, string>()
+
+const rememberRequeue = (admissionId: string, correctionId: string) => {
+  unpaintedRequeues.set(admissionId, correctionId)
+
+  while (unpaintedRequeues.size > LEDGER_CAP) {
+    unpaintedRequeues.delete(unpaintedRequeues.keys().next().value!)
+  }
+}
+
 export const markBubbleShown = (inputId?: string) => { if (inputId) { shown.add(inputId) } }
 export const resetBubbleLedger = () => {
   shown.clear()
   corrections.clear()
   admittedCorrections.clear()
+  unpaintedRequeues.clear()
 }
 
 export const markCorrectionShown = (correctionId?: null | string) => {
@@ -58,6 +72,27 @@ export const markAdmissionShown = (admissionId?: null | string) => {
 export const wasAdmissionShown = (admissionId?: null | string) =>
   admissionId ? admittedCorrections.has(admissionId) : false
 
+/** A requeued correction whose words this client never painted: its admission's start
+ *  must paint them. Marking the admission shown here was how those words disappeared. */
+export const markRequeueAwaitingPaint = (admissionId?: null | string, correctionId?: null | string) => {
+  if (admissionId && correctionId) {
+    rememberRequeue(admissionId, correctionId)
+  }
+}
+
+/** The admission painted the bubble a requeued correction deferred to it: the words are on
+ *  screen, so the correction's ticket is now shown for any later replayed frame. */
+export const markAdmissionPainted = (admissionId?: null | string) => {
+  const correctionId = admissionId ? unpaintedRequeues.get(admissionId) : undefined
+
+  if (!admissionId || !correctionId) {
+    return
+  }
+
+  unpaintedRequeues.delete(admissionId)
+  remember(corrections, correctionId)
+}
+
 // Rows the authority just moved queued → started whose bubble nobody painted.
 // Only a transition observed by THIS client counts: a resume snapshot's started
 // row already lives in the replayed history.
@@ -65,8 +100,25 @@ export function newlyStartedRows(previous: PendingRow[] | undefined, incoming: P
   if (!previous || !incoming) { return [] }
   const wasQueued = new Set(previous.filter(row => row.status === 'queued').map(row => row.admission_id))
 
-  return incoming.filter(row => row.status === 'started' && wasQueued.has(row.admission_id) &&
-    !(row.input_id && shown.has(row.input_id)) && !wasAdmissionShown(row.admission_id))
+  return incoming.filter(row => {
+    if (row.status !== 'started' || !wasQueued.has(row.admission_id)) {
+      return false
+    }
+
+    if (row.input_id && shown.has(row.input_id)) {
+      return false
+    }
+
+    if (wasAdmissionShown(row.admission_id)) {
+      return false
+    }
+
+    // A requeued correction can be painted by a late accepted frame after the requeue
+    // frame arrived; the admission's start must then not paint its words again.
+    const deferred = unpaintedRequeues.get(row.admission_id)
+
+    return !(deferred && corrections.has(deferred))
+  })
 }
 
 export const isServerQueued = (row: PendingRow) => row.status === 'queued' || row.status === 'unknown'

@@ -4,6 +4,8 @@ import { join } from 'node:path'
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { applyCorrectionFanout } from '../app/correctionFanout.js'
+import { resetBubbleLedger } from '../app/pendingBubbles.js'
 import { turnController } from '../app/turnController.js'
 import { getTurnState, resetTurnState } from '../app/turnStore.js'
 import { patchUiState, resetUiState } from '../app/uiStore.js'
@@ -67,6 +69,7 @@ describe('live session activation in-flight state', () => {
   beforeEach(() => {
     resetUiState()
     resetTurnState()
+    resetBubbleLedger()
     turnController.fullReset()
     patchUiState({ streaming: true })
   })
@@ -175,7 +178,7 @@ describe('live session activation in-flight state', () => {
     const durable = [
       { role: 'user' as const, text: 'write a long answer' },
       { role: 'assistant' as const, text: 'First half of the reply.' },
-      { role: 'user' as const, text: 'first steer' }
+      { correction: true, role: 'user' as const, text: 'first steer' }
     ]
     const inflight = {
       assistant: '',
@@ -197,9 +200,9 @@ describe('live session activation in-flight state', () => {
     const durable = [
       { role: 'user' as const, text: 'write a long answer' },
       { role: 'assistant' as const, text: 'First half.' },
-      { role: 'user' as const, text: 'first steer' },
+      { correction: true, role: 'user' as const, text: 'first steer' },
       { role: 'assistant' as const, text: 'Second half.' },
-      { role: 'user' as const, text: 'second steer' }
+      { correction: true, role: 'user' as const, text: 'second steer' }
     ]
 
     expect(liveSessionInflightMessages({
@@ -230,7 +233,7 @@ describe('live session activation in-flight state', () => {
     const afterFlush = [
       { role: 'user' as const, text: 'write a long answer' },
       { role: 'assistant' as const, text: 'First half of the reply.' },
-      { role: 'user' as const, text: 'first steer' }
+      { correction: true, role: 'user' as const, text: 'first steer' }
     ]
     const reload = [
       ...afterFlush,
@@ -242,5 +245,47 @@ describe('live session activation in-flight state', () => {
       'first steer',
       'second steer'
     ])
+  })
+
+  it('paints a correction the snapshot already carries once when its accepted frame replays after the attach', () => {
+    // The attach watermark and the journal read are two moments: a correction accepted
+    // between them is both in `inflight.corrections` and in the held accepted frame.
+    // Its journal ticket is the identity that makes the replay a no-op.
+    const inflight = {
+      assistant: '',
+      correction_ids: ['c-concurrent'],
+      correction_offsets: [0],
+      corrections: ['concurrent correction'],
+      streaming: true,
+      user: ''
+    }
+    const painted = [...liveSessionInflightMessages(inflight, [{ role: 'user' as const, text: 'original' }])]
+
+    applyCorrectionFanout({
+      correction_id: 'c-concurrent',
+      execution_generation: 1,
+      status: 'accepted',
+      text: 'concurrent correction',
+      verb: 'steer'
+    }, msg => painted.push(msg))
+
+    expect(painted.map(msg => `${msg.role}:${msg.text}`)).toEqual(['user:concurrent correction'])
+  })
+
+  it('keeps a correction whose text equals the opening prompt: history has no correction row to suppress it', () => {
+    // The durable row here is the turn's OPENING prompt, not the correction's. Text
+    // alone cannot tell the two apart; only a durable correction row may suppress the
+    // journal's copy.
+    const inflight = {
+      assistant: '',
+      correction_ids: ['c-repeat'],
+      correction_offsets: [0],
+      corrections: ['repeat'],
+      streaming: true,
+      user: ''
+    }
+
+    expect(liveSessionInflightMessages(inflight, [{ role: 'user' as const, text: 'repeat' }]))
+      .toEqual([{ role: 'user', text: 'repeat' }])
   })
 })
