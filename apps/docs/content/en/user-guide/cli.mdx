@@ -184,7 +184,9 @@ another dashboard address. Authenticate with `--token` or `HERMES_DASHBOARD_SESS
 latter can be a literal token or `file:/path/to/token`. An automatically generated dashboard token
 must be supplied explicitly to the bridge.
 
-Selecting a terminal in Chat mirrors its live output and input. Choose **Use embedded terminal** to
+Selecting a terminal in Chat mirrors its live output and input. When the browser attaches or
+reconnects, the dashboard replays the most recent output and asks the external terminal to repaint,
+so a fresh or reconnected view does not start on a blank screen. Choose **Use embedded terminal** to
 stop viewing the external terminal and return to the embedded chat; the external shell continues to
 run. The external shell is independent of the profile selected in the dashboard. Ctrl+C goes to
 the active terminal unless it is used to copy a selection. This mirroring mode is separate from resuming a
