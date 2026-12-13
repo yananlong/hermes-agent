@@ -9,6 +9,7 @@ import threading
 from typing import Any, Dict, List
 
 from agent.memory_context import fence_recalled_context
+from agent.errors import StreamResetError
 from session_rules.turns import (
     _HANDOFF_MARKER_PREFIX, _MERGED_PRIOR_CONTEXT_HEADER, flatten_message_text, sanitize_context,
 )
@@ -206,6 +207,49 @@ class StreamDeliveryMixin:
         if (hold := _handoff_hold(self)) is not None:
             hold.reset()
         self._current_streamed_assistant_text = ""
+
+    def _withdraw_streamed_output(self) -> None:
+        """Discard this response's streamed-text tracking without flushing the withdrawn tail.
+
+        Used when a provider retracts an attempt: flushing scrubber tails (as a normal response
+        boundary does) would print text the provider just withdrew.
+        """
+        for name in ("_stream_think_scrubber", "_stream_context_scrubber"):
+            reset = getattr(getattr(self, name, None), "reset", None)
+            if callable(reset):
+                reset()
+        if (hold := _handoff_hold(self)) is not None:
+            hold.reset()
+        self._streamed_assistant_text_parts = []
+        self._native_reasoning_streamed = False
+        self._reasoning_streamed = False
+        self._stream_reasoning_hooks_enabled = None
+
+    def _fire_stream_reset(
+        self, *, message_id: str = "", scopes: tuple[str, ...] = ("text", "reasoning"),
+    ) -> None:
+        """Tell stream consumers that the current message's attempt was withdrawn.
+
+        A registered ``stream_reset_callback`` withdraws the display's own buffer and returns
+        True; a consumer without one is a hard error once visible text was delivered, because it
+        cannot un-send what it printed. Consumers with no display callback at all are silent
+        (cron, subagents, quiet turns) and simply lose the withdrawn tracking.
+        """
+        delivered = bool(any(
+            part.strip() for part in (getattr(self, "_streamed_assistant_text_parts", None) or ())))
+        self._withdraw_streamed_output()
+        self._enqueue_stream_hook("on_stream_reset", message_id=message_id, scopes=list(scopes))
+        callback = getattr(self, "stream_reset_callback", None)
+        if callable(callback):
+            if self._call_quietly(callback, message_id, tuple(scopes)) is not False:
+                return
+        if delivered and (getattr(self, "stream_delta_callback", None) is not None
+                          or getattr(self, "_stream_callback", None) is not None):
+            raise StreamResetError(
+                f"Provider restarted message {message_id or 'unknown'} mid-stream, but the active stream "
+                "display cannot withdraw text it already showed. Refusing to continue with withdrawn output; "
+                "use a reset-capable stream consumer or disable streaming for this route."
+            )
 
     @property
     def _current_streamed_assistant_text(self) -> str:

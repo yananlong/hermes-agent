@@ -32,6 +32,7 @@ from agent.error_classifier import (
     _extract_status_code)
 from agent.sdk_transform_bypass import bypass_chat_sdk_request_transform
 from agent.errors import EmptyStreamError
+from agent.acp_openai_bridge import stream_reset_from_delta
 from agent.chat_completion_local import _streams_llamacpp, stale_giveup
 from agent.chat_completion_headers import _chat_completion_capturing_headers
 from agent.chat_completion_stream_monitor import StreamingWaitMonitor, StreamLifetimeExceeded
@@ -51,6 +52,8 @@ from agent.message_sanitization import (
 )
 from agent.reasoning_summaries import (append_streamed_reasoning_detail, redact_reasoning_fields,
     separate_glued_reasoning_blocks, streamed_reasoning_detail_text)
+from agent.stream_chunk_metrics import estimate_chunk_bytes as _estimate_chunk_bytes
+from agent.stream_reset import reset_chat_stream_attempt
 from agent.local_prompt_progress import prompt_progress, with_prompt_progress
 from agent.repetition_guard import RunawayStreamWatch, is_repetition_dominated
 from agent.stream_single_writer import claim_stream_writer, stream_writer_is_current
@@ -505,34 +508,6 @@ def _merge_nous_portal_messages_extra_body(agent, anthropic_kwargs: dict, api_me
             raise
         logger.debug("Nous Portal extra_body merge failed: %s", exc)
     return anthropic_kwargs
-
-
-def _estimate_chunk_bytes(chunk: Any) -> int:
-    """Cheap per-chunk size estimate for the stream diagnostic counters: delta
-    string lengths plus a framing floor (~3x cheaper than ``len(repr(chunk))``
-    in the agent's hottest loop). Unknown shapes just keep the floor."""
-    size = 40  # SSE/JSON framing floor per chunk
-
-    def _add(obj, *attrs):
-        nonlocal size
-        for attr in attrs:
-            v = getattr(obj, attr, None)
-            if isinstance(v, str):
-                size += len(v)
-
-    with contextlib.suppress(Exception):
-        choices = getattr(chunk, "choices", None)
-        if choices:
-            delta = getattr(choices[0], "delta", None)
-            if delta is not None:
-                _add(delta, "content", "reasoning_content", "reasoning")
-                for tc in getattr(delta, "tool_calls", None) or ():
-                    fn = getattr(tc, "function", None)
-                    if fn is not None:
-                        _add(fn, "arguments", "name")
-        else:
-            _add(getattr(chunk, "delta", None), "text", "partial_json")
-    return size
 
 
 # ── Cross-turn stale-call circuit breaker (#58962) ─────────────────────
@@ -2681,6 +2656,11 @@ class _StreamingCall(StreamingWaitMonitor):
         self.managed_stream_holder["stream"] = stream
         return stream
 
+    def _track_moa_stream(self, stream: Any) -> None:
+        """MoA turns interrupt the managed stream; Relay alone closes the provider stream."""
+        if self.agent.provider == "moa":
+            self.clients.set_stream_handle(stream)
+
     def _close_managed_stream(self) -> None:
         close = getattr(self.managed_stream_holder.pop("stream", None), "close", None)
         if callable(close):
@@ -2990,9 +2970,7 @@ class _StreamingCall(StreamingWaitMonitor):
             accept_chunk=lambda chunk: self._accept_chat_chunk(stream_attempt_id, chunk),
             completed_response_predicate=lambda value: hasattr(value, "choices"),
             metadata=_relay_stream_metadata(self.agent, "chat_completions"), defer_logical_completion=True))
-        if self.agent.provider == "moa":
-            # Hermes interrupts the managed stream; Relay alone closes the provider stream.
-            self.clients.set_stream_handle(stream)
+        self._track_moa_stream(stream)
 
         def _close_half_read_stream(reason: str) -> None:
             # A half-read SSE response stays checked out of the httpx pool and the finally
@@ -3030,6 +3008,23 @@ class _StreamingCall(StreamingWaitMonitor):
             self._mark_finish_seen(_diag, finish_reason)
             if hasattr(chunk, "usage") and chunk.usage:
                 usage_obj = chunk.usage
+
+            # A provider may withdraw this attempt before restating it (versioned stream reset).
+            # Discard everything the withdrawn attempt contributed; a tool call already emitted
+            # cannot be withdrawn or re-executed, so that is a hard protocol error.
+            if (reset := stream_reset_from_delta(delta)) is not None:
+                reset_chat_stream_attempt(
+                    reset, tool_calls_present=bool(tool_calls_acc),
+                    content_parts=content_parts, reasoning_parts=reasoning_parts,
+                    refusal_parts=refusal_parts, reasoning_details=reasoning_details,
+                    detail_display_parts=detail_display_parts, pending_text_parts=pending_text_parts,
+                )
+                content_watch, reasoning_watch = RunawayStreamWatch(), RunawayStreamWatch()
+                detail_watch = RunawayStreamWatch()
+                usage_obj = None  # a withdrawn attempt's usage must not be billed
+                self.agent._fire_stream_reset(
+                    message_id=reset["messageId"] or "", scopes=reset["scopes"])
+                continue
 
             reasoning_text = getattr(delta, "reasoning_content", None) or getattr(delta, "reasoning", None)
             # Same ``model_extra`` fallback as the non-streaming path: a reasoning-only stream
