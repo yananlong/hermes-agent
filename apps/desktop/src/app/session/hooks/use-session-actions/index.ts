@@ -32,6 +32,11 @@ import {
   toChatMessages
 } from '@/lib/chat-messages'
 import { markReasoningEffortPending } from '@/lib/chat-runtime'
+import {
+  createCorrectionLedger,
+  markCorrectionPainted,
+  snapshotCorrectionIds
+} from '@/lib/correction-ledger'
 import { isMissingRpcMethod } from '@/lib/gateway-rpc'
 import { recoverInFlightTurnJournal } from '@/lib/inflight-turn-journal'
 import { latestSessionTodoSnapshot } from '@/lib/todos'
@@ -280,6 +285,32 @@ export function useSessionActions({
   const { t } = useI18n()
   const copy = t.desktop
   const resumeRequestRef = useRef(0)
+
+  // An attach snapshot's `inflight.correction_ids` are the corrections the transcript it just
+  // delivered already shows: close their tickets before any held or replayed `correction` frame
+  // for the same acceptance is applied. The ledger is presentation state on the session's own
+  // entry, so a cold resume creates that entry here and the resume's liveness patch spreads it.
+  const markSnapshotCorrections = useCallback((
+    sessionId: string,
+    inflight: SessionResumeResult['inflight']
+  ): void => {
+    const ids = snapshotCorrectionIds(inflight)
+
+    if (!ids.length) {
+      return
+    }
+
+    updateSessionState(sessionId, state => {
+      const ledger = state.correctionLedger ?? createCorrectionLedger()
+
+      for (const id of ids) {
+        markCorrectionPainted(ledger, id)
+      }
+
+      return state.correctionLedger ? state : { ...state, correctionLedger: ledger }
+    })
+  }, [updateSessionState])
+
   const createIntentRef = useRef<string | null>(null)
   const transcriptHydrationByRuntimeRef = useRef(new Map<string, symbol>())
   const coldDisplayReadsRef = useRef(new Map<string, symbol>())
@@ -1491,6 +1522,8 @@ export function useSessionActions({
               return
             }
 
+            markSnapshotCorrections(activated.session_id, activated.inflight)
+
             if (activated.session_key && activated.session_key !== storedSessionId) {
               runtimeIdByStoredSessionIdRef.current.delete(storedSessionId)
               sessionStateByRuntimeIdRef.current.delete(cachedRuntimeId)
@@ -2115,6 +2148,8 @@ export function useSessionActions({
 
         const resumed = await resumePromise
 
+        markSnapshotCorrections(resumed.session_id, resumed.inflight)
+
         const reread = await rereadPageAfterResumeBarrier(resumed, prefetchedPage, storedSessionId, sessionRestScope)
 
         if (reread.page) {
@@ -2528,6 +2563,7 @@ export function useSessionActions({
       copy,
       getRouteToken,
       holdSessionTranscriptView,
+      markSnapshotCorrections,
       requestGateway,
       resetViewSync,
       runtimeIdByStoredSessionIdRef,
