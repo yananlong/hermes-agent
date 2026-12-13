@@ -137,6 +137,30 @@ describe("api.getModelOptions", () => {
   });
 });
 
+describe("api.getSessionMessages paging", () => {
+  it("keeps the v1 newest-first first page and walks older history with before_cursor", async () => {
+    const fetchMock = jsonFetchMock({ session_id: "sid", messages: [] });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await api.getSessionMessages("sid", "worker_beta");
+
+    // The first read is unchanged: newest page, 500 rows, explicit profile.
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      "/api/sessions/sid/messages?limit=500&order=latest&profile=worker_beta",
+      expect.objectContaining({ credentials: "include" }),
+    );
+
+    await api.getSessionMessages("sid", "worker_beta", { beforeCursor: "lc1.abc" });
+
+    // Paging an older page is the same route with the opaque cursor the
+    // previous page's `pagination.next_cursor` handed back.
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      "/api/sessions/sid/messages?limit=500&order=latest&before_cursor=lc1.abc&profile=worker_beta",
+      expect.objectContaining({ credentials: "include" }),
+    );
+  });
+});
+
 describe("management profile scope", () => {
   it("sends explicit WhatsApp re-pair consent to the selected profile", async () => {
     const fetchMock = jsonFetchMock({ pairing_id: "fresh", status: "starting" });

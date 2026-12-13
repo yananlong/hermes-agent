@@ -461,13 +461,29 @@ export const api = {
       ),
     );
   },
-  getSessionMessages: (id: string, profile = getManagementProfile()) =>
-    fetchJSON<SessionMessagesResponse>(
+  /**
+   * One transcript page. The default read is the newest page (500 rows); pass
+   * `beforeCursor` with the previous response's `pagination.next_cursor` to walk
+   * older history — the contract the desktop already pages linked Codex threads
+   * with. The first-page call keeps its original two-argument shape.
+   */
+  getSessionMessages: (
+    id: string,
+    profile = getManagementProfile(),
+    options: SessionMessagesQuery = {},
+  ) => {
+    const params = new URLSearchParams({
+      limit: String(options.limit ?? 500),
+      order: "latest",
+    });
+    if (options.beforeCursor) params.set("before_cursor", options.beforeCursor);
+    return fetchJSON<SessionMessagesResponse>(
       appendProfileParam(
-        `/api/sessions/${encodeURIComponent(id)}/messages?limit=500&order=latest`,
+        `/api/sessions/${encodeURIComponent(id)}/messages?${params.toString()}`,
         profile,
       ),
-    ),
+    );
+  },
   getSessionDetail: (id: string, profile = getManagementProfile()) =>
     fetchJSON<SessionInfo>(
       appendProfileParam(`/api/sessions/${encodeURIComponent(id)}`, profile),
@@ -1910,6 +1926,10 @@ export interface TelegramOnboardingApplyResponse {
 }
 
 export interface SessionMessage {
+  id?: string;
+  /** Durable identity of a row read from a linked Codex thread's native history. Native rows
+   *  carry no `id`, so this is the key to deduplicate/address them across pages. */
+  codex_native_row_id?: string;
   role: "user" | "assistant" | "system" | "tool";
   content: string | null;
   /** Codex/Responses chain-of-thought for this assistant row. Present on a linked native
@@ -1925,15 +1945,31 @@ export interface SessionMessage {
   timestamp?: number;
 }
 
+export interface SessionMessagesQuery {
+  /** Opaque `pagination.next_cursor` from a previous newest-first page. */
+  beforeCursor?: string;
+  /** Page size; the route caps it at 500. */
+  limit?: number;
+}
+
+export interface SessionMessagesPagination {
+  limit: number;
+  offset: number;
+  order: "latest" | "oldest";
+  returned: number;
+  /** Present on a newest-first page: an older page exists. Linked Codex pages report it from a
+   *  one-row native probe, so a byte-budget-shortened page still says it. */
+  has_more?: boolean;
+  /** Opaque token for the next older page (`before_cursor`); null when history is exhausted. */
+  next_cursor?: string | null;
+}
+
 export interface SessionMessagesResponse {
   session_id: string;
+  /** Owning profile the route answered for. */
+  profile?: string;
   messages: SessionMessage[];
-  pagination?: {
-    limit: number;
-    offset: number;
-    order: "latest" | "oldest";
-    returned: number;
-  };
+  pagination?: SessionMessagesPagination;
 }
 
 export interface LogsResponse {

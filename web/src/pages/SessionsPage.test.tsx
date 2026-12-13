@@ -295,6 +295,139 @@ describe("structured reasoning rendering (#59957)", () => {
   });
 });
 
+describe("sessions page transcript paging", () => {
+  // Payload shapes captured from the real route (GET /api/sessions/{id}/messages
+  // through FastAPI against a seeded linked Codex pointer): the newest page
+  // carries `pagination.has_more` + an opaque `next_cursor`, and the older page
+  // is asked for with `before_cursor`. tests/hermes_cli/
+  // test_web_routers_sessions_codex_linked.py pins the same contract server-side.
+  const CURSOR = "lc1.WyJsYzEiLDIsIjRhMTZjY2I5MTBhZmY5ODU5YmM0Zjg3Y2I3ZmU5OTg2NzA3M2U2ZWI4NWUzODdjZDRiMGQ2MGQwY2MzN2U1MjIiLCI1NzU1ZjI5YmQwODY5YmQ1NTU2NTljN2JiNjQ4OGJkZDZhNjk3ZGU5YjRmZmExNTU5M2FhNzA0YTllNWRiMTM0IiwiYWN0aXZlIl0";
+  const newestPage = {
+    session_id: "sid-long",
+    profile: "default",
+    messages: [
+      { id: "r3", role: "tool", tool_call_id: "call-1", tool_name: "shell", content: "42 passed" },
+      { id: "r4", role: "assistant", content: "All green." },
+    ],
+    pagination: { limit: 500, offset: 0, order: "latest", returned: 2, has_more: true, next_cursor: CURSOR },
+  };
+  const olderPage = {
+    session_id: "sid-long",
+    profile: "default",
+    messages: [
+      { id: "r1", role: "user", content: "Run the suite, please." },
+      {
+        id: "r2",
+        role: "assistant",
+        content: "Running it now.",
+        reasoning: "Read the failing test before touching the code.",
+        tool_calls: [
+          { id: "call-1", type: "function", function: { name: "shell", arguments: '{"cmd":"pytest"}' } },
+        ],
+      },
+    ],
+    pagination: { limit: 500, offset: 2, order: "latest", returned: 2, has_more: false, next_cursor: null },
+  };
+  const longSession = () => [
+    { id: "sid-long", profile: "default", source: "codex", model: null, title: "Long thread", started_at: 1,
+      ended_at: null, last_active: 1, is_active: false, message_count: 4, tool_call_count: 1,
+      input_tokens: 1, output_tokens: 1, preview: "Run" },
+  ];
+
+  it("loads older history with the page cursor and prepends it above the newest rows", async () => {
+    apiMocks.getSessionMessages
+      .mockResolvedValueOnce(newestPage)
+      .mockResolvedValueOnce(olderPage);
+    await renderSessionsPage(longSession());
+    await act(async () => click(button("Delete session")!.closest("div.cursor-pointer")));
+    await waitFor(() => (document.body.textContent ?? "").includes("All green."));
+
+    const loadOlder = button("Load older history");
+    expect(loadOlder).not.toBeNull();
+    await act(async () => click(loadOlder));
+
+    await waitFor(() => (document.body.textContent ?? "").includes("Run the suite, please."));
+    expect(apiMocks.getSessionMessages).toHaveBeenLastCalledWith("sid-long", "default", {
+      beforeCursor: CURSOR,
+    });
+
+    const text = document.body.textContent ?? "";
+    // Older rows land ABOVE the rows already on screen; the reader keeps the
+    // transcript in chronological order instead of getting a page appended.
+    expect(text.indexOf("Run the suite, please.")).toBeLessThan(text.indexOf("All green."));
+    // The older page's own reasoning and tool content render too.
+    expect(text).toContain("Read the failing test before touching the code.");
+    expect(text).toContain("shell");
+    // History is exhausted: the pager goes away instead of re-requesting.
+    expect(button("Load older history")).toBeNull();
+  });
+
+  it("offers no pager when the transcript fits in one page", async () => {
+    apiMocks.getSessionMessages.mockResolvedValue({
+      ...newestPage,
+      pagination: { limit: 500, offset: 0, order: "latest", returned: 2, has_more: false, next_cursor: null },
+    });
+    await renderSessionsPage(longSession());
+    await act(async () => click(button("Delete session")!.closest("div.cursor-pointer")));
+    await waitFor(() => (document.body.textContent ?? "").includes("All green."));
+
+    expect(button("Load older history")).toBeNull();
+  });
+
+  it("deduplicates an overlapping older page by the native row identity", async () => {
+    // Linked Codex rows carry no `id`: their real identity is
+    // `codex_native_row_id`. Paging by a tail offset while the thread grew can
+    // return a row the newest page already holds; the preview must drop it by
+    // that identity instead of painting the same turn twice.
+    const nativeNewest = {
+      session_id: "sid-long",
+      profile: "default",
+      messages: [
+        { codex_native_row_id: "codex:t2-a", role: "user", content: "Second question" },
+        { codex_native_row_id: "codex:t2-b", role: "assistant", content: "Second answer" },
+      ],
+      pagination: { limit: 500, offset: 0, order: "latest", returned: 2, has_more: true, next_cursor: CURSOR },
+    };
+    const nativeOlder = {
+      session_id: "sid-long",
+      profile: "default",
+      messages: [
+        { codex_native_row_id: "codex:t1-a", role: "user", content: "First question" },
+        { codex_native_row_id: "codex:t2-a", role: "user", content: "Second question" },
+      ],
+      pagination: { limit: 500, offset: 2, order: "latest", returned: 2, has_more: false, next_cursor: null },
+    };
+    apiMocks.getSessionMessages
+      .mockResolvedValueOnce(nativeNewest)
+      .mockResolvedValueOnce(nativeOlder);
+    await renderSessionsPage(longSession());
+    await act(async () => click(button("Delete session")!.closest("div.cursor-pointer")));
+    await waitFor(() => (document.body.textContent ?? "").includes("Second answer"));
+
+    await act(async () => click(button("Load older history")));
+    await waitFor(() => (document.body.textContent ?? "").includes("First question"));
+
+    const text = document.body.textContent ?? "";
+    expect((text.match(/Second question/g) ?? []).length).toBe(1);
+    expect(text.indexOf("First question")).toBeLessThan(text.indexOf("Second answer"));
+  });
+
+  it("keeps the transcript readable when an older page fails", async () => {
+    apiMocks.getSessionMessages
+      .mockResolvedValueOnce(newestPage)
+      .mockRejectedValueOnce(Object.assign(new Error("store busy"), { status: 503 }));
+    await renderSessionsPage(longSession());
+    await act(async () => click(button("Delete session")!.closest("div.cursor-pointer")));
+    await waitFor(() => (document.body.textContent ?? "").includes("All green."));
+
+    await act(async () => click(button("Load older history")));
+    await waitFor(() => (document.body.textContent ?? "").includes("Could not load older history"));
+
+    // The already-loaded transcript stays on screen.
+    expect(document.body.textContent ?? "").toContain("All green.");
+  });
+});
+
 describe("SessionsPage header slots across navigation", () => {
   it("leaves the next page's header action in place", async () => {
     apiMocks.getSessions.mockResolvedValue({ sessions: [], total: 0, limit: 20, offset: 0 });

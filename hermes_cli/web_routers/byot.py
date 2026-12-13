@@ -16,11 +16,20 @@ Wire protocol (same conventions as ``/api/pty``):
   advertised size) and is NOT forwarded to viewers.
 * server -> host: binary/text frames are keystrokes from viewers; a JSON
   ``{"type": "resize", "cols", "rows"}`` text frame asks the host to resize
-  its local PTY (a stdio bridge may ignore it).
+  its local PTY (a stdio bridge may ignore it), and ``{"type": "redraw"}``
+  asks it to repaint the current screen (the bundled bridge nudges the window
+  size, which makes full-screen programs redraw). A host that does not know a
+  control type ignores it.
 * viewer -> server (``/api/pty?byot=<id>``): raw input bytes, plus the usual
   ``\\x1b[RESIZE:<cols>;<rows>]`` escape which the server converts to a
   ``resize`` control frame for the host. Output from the host is forwarded
   verbatim as binary frames.
+
+A viewer that attaches after the host has already painted something is sent the
+most recent ``BYOT_REPLAY_BYTES`` of output before live bytes, because the host
+socket outlives any one viewer and a reconnect must not start on a blank screen.
+The replay is bounded and best-effort (it can start inside a truncated escape
+sequence); the ``redraw`` control restores a full-screen program's screen.
 """
 
 from __future__ import annotations
@@ -37,6 +46,7 @@ from typing import Any, Optional
 
 from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
 
+from hermes_cli.pty_session import RingBuffer
 from hermes_cli.web_deps import late
 from hermes_cli.web_server_chat import _RESIZE_RE, _ws_close_reason, _ws_gate
 
@@ -50,6 +60,13 @@ _require_token = late("_require_token")
 # "process exited" code the keep-alive PTY path uses, so the Chat tab renders
 # its "session ended" overlay.
 BYOT_CLOSE_HOST_GONE = 4410
+
+# Recent output retained for a viewer that attaches (or reconnects) later. A
+# shell prompt and the last few screens fit easily; anything older is dropped,
+# and full-screen state is restored by the redraw request, not by replaying an
+# arbitrarily long history.
+BYOT_REPLAY_BYTES = 256 * 1024
+_REPLAY_SEND_TIMEOUT_SECONDS = 10.0
 
 _HELLO_TIMEOUT_SECONDS = 10.0
 _NAME_RE = re.compile(r"^[\w .@:-]{1,64}$", re.UNICODE)
@@ -66,6 +83,9 @@ class ByotHost:
         self.viewers: set[WebSocket] = set()
         self.lock = asyncio.Lock()
         self.send_lock = asyncio.Lock()
+        # Output is retained even with no viewer attached: the host terminal outlives any
+        # one browser socket, so a reconnect must not start on a blank screen.
+        self.buffer = RingBuffer(BYOT_REPLAY_BYTES)
 
     def public(self) -> dict[str, Any]:
         return {
@@ -79,6 +99,26 @@ class ByotHost:
             "viewers": len(self.viewers),
             "created_at": self.created_at,
         }
+
+
+def _replayable_tail(data: bytes, *, truncated: bool) -> bytes:
+    """Trim a ring-buffer snapshot to a byte a terminal can safely start at.
+
+    When the buffer dropped its oldest bytes, the snapshot can begin inside an escape
+    sequence; replaying that tail paints escape residue as text. Start at the first ESC
+    found in the opening bytes instead (dropping a few characters of older output is
+    harmless). A snapshot from a never-truncated buffer is a real stream start and is
+    sent unchanged; so is one with no boundary nearby, so the screen is never empty.
+    """
+    if not data or not truncated:
+        return data
+    start = 0
+    while start < min(3, len(data)) and 0x80 <= data[start] <= 0xBF:
+        start += 1  # never begin mid-UTF-8 codepoint
+    if data[start:start + 1] != b"\x1b":
+        boundary = data.find(b"\x1b", start, start + 128)
+        start = max(start, boundary)
+    return data[start:]
 
 
 class ByotRegistry:
@@ -105,16 +145,34 @@ class ByotRegistry:
             return sorted(self._hosts.values(), key=lambda h: h.created_at)
 
     async def attach(self, host: ByotHost, ws: WebSocket) -> None:
+        """Announce the terminal, replay recent output, then register the viewer.
+
+        The host lock makes the buffer snapshot and the registration one step, so every byte
+        reaches a viewer exactly once: bytes appended before the attach are in the replay and
+        were broadcast to the previous viewer set; bytes appended afterwards are broadcast to
+        the new one. Holding the lock across the replay also keeps a slow viewer from
+        interleaving live frames with its backlog.
+        """
         async with host.lock:
             host.viewers.add(ws)
+            try:
+                await ws.send_text(json.dumps({"type": "byot", **host.public()}))
+                replay = _replayable_tail(host.buffer.snapshot(), truncated=host.buffer.truncated)
+                if replay:
+                    await asyncio.wait_for(ws.send_bytes(replay),
+                                           timeout=_REPLAY_SEND_TIMEOUT_SECONDS)
+            except BaseException:
+                host.viewers.discard(ws)
+                raise
 
     async def detach(self, host: ByotHost, ws: WebSocket) -> None:
         async with host.lock:
             host.viewers.discard(ws)
 
     async def broadcast(self, host: ByotHost, data: bytes) -> None:
-        """Send terminal output to every attached viewer; drop dead ones."""
+        """Retain terminal output, then send it to every attached viewer; drop dead ones."""
         async with host.lock:
+            host.buffer.append(data)
             viewers = list(host.viewers)
         for viewer in viewers:
             try:
@@ -276,10 +334,16 @@ async def handle_byot_viewer(ws: WebSocket, byot_id: str) -> None:
         )
         await ws.close(code=1011)
         return
-    await BYOT_REGISTRY.attach(host, ws)
-    await ws.send_json({"type": "byot", **host.public()})
+    try:
+        await BYOT_REGISTRY.attach(host, ws)
+    except (WebSocketDisconnect, RuntimeError, OSError, TimeoutError):
+        _log.debug("byot viewer attach failed id=%s", host.id)
+        return
     _log.info("byot viewer attached id=%s", host.id)
     try:
+        # Ask the host to repaint: a bounded byte replay cannot reconstruct a full-screen
+        # program's current screen, but the redraw request makes it paint one.
+        await BYOT_REGISTRY.send_control_to_host(host, {"type": "redraw"})
         while True:
             try:
                 msg = await ws.receive()

@@ -253,6 +253,10 @@ export interface Translations {
     linkedHostWritable: (label: string) => string;
     linkedHostUnnamed: string;
     newChat: string;
+    /** Sessions page transcript preview: fetch the next older history page.
+     *  Optional — English fallback until translated. */
+    loadOlder?: string;
+    loadOlderFailed?: string;
     workspace: string;
     workspaceDefault: string;
     workspaceRescan: string;
