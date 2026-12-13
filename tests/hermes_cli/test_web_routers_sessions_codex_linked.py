@@ -216,7 +216,7 @@ def test_linked_before_cursor_is_bound_to_physical_session(linked_sessions_api, 
 def test_linked_before_cursor_rejects_malformed_tokens(linked_sessions_api):
     _, client, _, _ = linked_sessions_api
     response = client.get("/api/sessions/logical-session/messages", params={
-        "profile": "default", "limit": 2, "order": "latest", "before_cursor": "lc1.%%%",
+        "profile": "default", "limit": 2, "order": "latest", "before_cursor": "lc2.%%%",
     })
     assert response.status_code == 400
     assert "invalid linked before_cursor" in response.json()["detail"]
@@ -449,4 +449,97 @@ def test_linked_history_refuses_a_cursor_whose_anchor_vanished(linked_sessions_a
     })
     assert stale.status_code == 409
     assert "before_cursor" in stale.json()["detail"]
+
+
+def _native_turn(index: int) -> dict:
+    return {"id": f"turn-{index}", "status": "completed", "items": [
+        {"type": "userMessage", "id": f"u-{index}",
+         "content": [{"type": "text", "text": f"q{index}"}]},
+        {"type": "agentMessage", "id": f"a-{index}", "text": f"a{index}"},
+    ]}
+
+
+def test_route_issued_cursor_is_accepted_by_the_real_gateway(linked_sessions_api, monkeypatch):
+    """The lc2 token the web route issues is the row anchor the real gateway seeks.
+
+    This is the cross-lane contract: the desktop/web client only carries ``next_cursor``
+    opaquely, the route encodes a row identity, and ``read_display_history_window`` decodes
+    that identity against the native thread. Bypassing the route's fake gateway module is
+    deliberate — a mock that accepts any string cannot prove the two halves agree.
+    """
+    import hermes_cli.codex_linked_threads as clt
+
+    _, client, home, _sessions = linked_sessions_api
+    turns = [_native_turn(index) for index in range(1, 6)]
+
+    def read_codex_history(thread_id, cursor=None, limit=50, sort_direction="asc", client=None):
+        assert thread_id == "native-thread"
+        ordered = list(turns)
+        if sort_direction == "desc":
+            ordered.reverse()
+        start = int(cursor) if cursor else 0
+        next_start = start + limit
+        return {"turns": ordered[start:next_start],
+                "next_cursor": str(next_start) if next_start < len(ordered) else None}
+
+    @contextmanager
+    def codex_client(*, profile_home=None):
+        assert profile_home == home
+        yield object()
+
+    monkeypatch.setattr(clt, "read_codex_history", read_codex_history)
+    monkeypatch.setattr(clt, "_codex_client", codex_client)
+
+    first = client.get("/api/sessions/logical-session/messages",
+                       params={"profile": "default", "limit": 2, "order": "latest"})
+    assert first.status_code == 200, first.text
+    first_page = first.json()
+    assert [row["content"] for row in first_page["messages"]] == ["q5", "a5"]
+    assert first_page["pagination"]["has_more"] is True
+    cursor = first_page["pagination"]["next_cursor"]
+    assert isinstance(cursor, str) and cursor.startswith("lc2.")
+
+    second = client.get("/api/sessions/logical-session/messages", params={
+        "profile": "default", "limit": 2, "order": "latest", "before_cursor": cursor,
+    })
+    assert second.status_code == 200, second.text
+    assert [row["content"] for row in second.json()["messages"]] == ["q4", "a4"]
+
+    third = client.get("/api/sessions/logical-session/messages", params={
+        "profile": "default", "limit": 2, "order": "latest",
+        "before_cursor": second.json()["pagination"]["next_cursor"],
+    })
+    assert third.status_code == 200, third.text
+    assert [row["content"] for row in third.json()["messages"]] == ["q3", "a3"]
+
+    fourth = client.get("/api/sessions/logical-session/messages", params={
+        "profile": "default", "limit": 2, "order": "latest",
+        "before_cursor": third.json()["pagination"]["next_cursor"],
+    })
+    assert fourth.status_code == 200, fourth.text
+    assert [row["content"] for row in fourth.json()["messages"]] == ["q2", "a2"]
+
+
+def test_route_refuses_a_legacy_lc1_cursor_with_a_clear_error(linked_sessions_api):
+    """An older-format (offset) linked cursor is refused by name, never reinterpreted."""
+    import base64
+    import hashlib
+    import json
+
+    from persistence.conversation.messages import TranscriptView
+
+    _, client, _, _sessions = linked_sessions_api
+    payload = ["lc1", 2,
+               hashlib.sha256(b"physical-session").hexdigest(),
+               hashlib.sha256(b"native-thread").hexdigest(),
+               TranscriptView.ACTIVE.value]
+    legacy = "lc1." + base64.urlsafe_b64encode(
+        json.dumps(payload, separators=(",", ":")).encode()).decode().rstrip("=")
+    response = client.get("/api/sessions/logical-session/messages", params={
+        "profile": "default", "limit": 2, "order": "latest", "before_cursor": legacy,
+    })
+    assert response.status_code == 400
+    detail = response.json()["detail"]
+    assert "before_cursor" in detail and "older" in detail
+
 

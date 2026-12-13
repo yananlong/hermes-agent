@@ -520,23 +520,39 @@ function needsGap(left: Node | undefined, right: Node): boolean {
   return false
 }
 
+/** A row paints its items in order, inserting one cell between pairs that need air. */
+function renderRow(node: Extract<Node, { kind: 'row' }>): Box {
+  const parts: Box[] = []
+
+  node.items.forEach((item, i) => {
+    const prev = node.items[i - 1]
+
+    if (prev && needsGap(prev, item)) {
+      parts.push(textBox(' '))
+    }
+
+    parts.push(renderNode(item))
+  })
+
+  return hcat(parts, 0)
+}
+
+/** A large operator stacks its limits in display style (see `renderNode`'s old comment). */
+function renderBigop(node: Extract<Node, { kind: 'bigop' }>): Box {
+  // Every large operator stacks its limits in display style. Side scripts put an integral's
+  // upper bound over whatever preceded it (`-∞` landing left of `∫`) because scriptBox offsets
+  // to the RIGHT of a one-row box.
+  return limitsBox(
+    textBox(node.op),
+    node.sup ? renderNode(node.sup) : null,
+    node.sub ? renderNode(node.sub) : null
+  )
+}
+
 export function renderNode(node: Node): Box {
   switch (node.kind) {
-    case 'row': {
-      const parts: Box[] = []
-
-      node.items.forEach((item, i) => {
-        const prev = node.items[i - 1]
-
-        if (prev && needsGap(prev, item)) {
-          parts.push(textBox(' '))
-        }
-
-        parts.push(renderNode(item))
-      })
-
-      return hcat(parts, 0)
-    }
+    case 'row':
+      return renderRow(node)
 
     case 'sym': {
       const body = textBox(node.text)
@@ -566,16 +582,8 @@ export function renderNode(node: Node): Box {
 
     case 'subsup':
       return scriptBox(renderNode(node.base), renderNode(node.sup), renderNode(node.sub), node.order ?? 'sub')
-    case 'bigop': {
-      const op = textBox(node.op)
-      const sup = node.sup ? renderNode(node.sup) : null
-      const sub = node.sub ? renderNode(node.sub) : null
-
-      // Every large operator stacks its limits in display style. Side scripts
-      // put an integral's upper bound over whatever preceded it (`-∞` landing
-      // left of `∫`) because scriptBox offsets to the RIGHT of a one-row box.
-      return limitsBox(op, sup, sub)
-    }
+    case 'bigop':
+      return renderBigop(node)
 
     case 'fence':
       return fenceBox(node.open, renderNode(node.body), node.close)

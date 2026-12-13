@@ -106,7 +106,9 @@ class _LoopThread:
         if self._thread is not None:
             assert self._loop is not None
             return self._loop  # type: ignore[return-value]
-        self._thread = threading.Thread(target=self._run, name="codex-daemon-peer", daemon=True)
+        # Every coroutine reaches this loop through run_coroutine_threadsafe, which copies the
+        # submitting thread's context; the loop thread itself reads no profile-scoped state.
+        self._thread = threading.Thread(target=self._run, name="codex-daemon-peer", daemon=True)  # health: allow HX012 -- the loop thread runs no profile-scoped code; each submission carries its caller's context
         self._thread.start()
         if not self._ready.wait(timeout=_CONNECT_TIMEOUT):
             raise CodexAppServerTransportError(
