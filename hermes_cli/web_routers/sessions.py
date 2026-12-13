@@ -1073,6 +1073,7 @@ def _codex_linked_thread_id(store, session_id: str) -> Optional[str]:
 
 
 _LINKED_CURSOR_PREFIX = "lc2."
+_LEGACY_LINKED_CURSOR_PREFIX = "lc1."
 _LINKED_CURSOR_MAX_CHARS = 1024
 _LINKED_ROW_ID_MAX_CHARS = 512
 
@@ -1118,8 +1119,16 @@ def _linked_cursor_row_id(token: Optional[str], *, read_sid: str, thread_id: str
     """
     if token is None:
         return None
-    if (not isinstance(token, str) or not token.startswith(_LINKED_CURSOR_PREFIX)
-            or len(token) > _LINKED_CURSOR_MAX_CHARS):
+    if not isinstance(token, str) or len(token) > _LINKED_CURSOR_MAX_CHARS:
+        raise HTTPException(status_code=400, detail="invalid linked before_cursor")
+    if token.startswith(_LEGACY_LINKED_CURSOR_PREFIX):
+        # An lc1 token encoded a tail-relative offset, which is not a row identity. Turns
+        # appended since the client read that page shift the offset, so accepting it would
+        # repeat rows; refuse it by name instead of calling it generically malformed.
+        raise HTTPException(
+            status_code=400,
+            detail="linked before_cursor is from an older transcript page format; reload the transcript")
+    if not token.startswith(_LINKED_CURSOR_PREFIX):
         raise HTTPException(status_code=400, detail="invalid linked before_cursor")
     encoded = token[len(_LINKED_CURSOR_PREFIX):]
     try:
