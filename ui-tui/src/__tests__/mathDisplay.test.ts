@@ -103,6 +103,16 @@ describe('display math — inline versus display', () => {
     expect(out).toContain('⎛')
     expect(out).toContain('⎝')
   })
+
+  it('paints a bracketed display fraction instead of dropping it', () => {
+    // Regression: a literal `[` parsed as a bracket group made
+    // `\left[\frac{1}{2}\right]` paint an empty display row.
+    const out = joined('$$\\left[\\frac{1}{2}\\right]$$')
+
+    expect(out).toContain('─')
+    expect(out).toContain('1')
+    expect(out).toContain('2')
+  })
 })
 
 describe('display math — streaming partial input', () => {

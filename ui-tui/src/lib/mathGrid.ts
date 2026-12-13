@@ -238,7 +238,7 @@ const fold = (s: string, table: Record<string, string>): string | null => {
  * inline (`x²`); anything else occupies a real row, which is the only way to
  * write `e^{iπ}` or `x^{-(ν+1)/2}` without inventing glyphs.
  */
-function scriptBox(base: Box, sup: Box | null, sub: Box | null): Box {
+function scriptBox(base: Box, sup: Box | null, sub: Box | null, order: 'sub' | 'sup' = 'sub'): Box {
   if (sup && !sub) {
     const flat = sup.rows.length === 1 ? fold(sup.rows.join(''), SUP) : null
 
@@ -267,18 +267,25 @@ function scriptBox(base: Box, sup: Box | null, sub: Box | null): Box {
     return base
   }
 
-  // Both: sup on the upper right, sub on the lower right, sharing a column.
-  const right = [...sup.rows, ...sub.rows]
-  const supRows = sup.rows.length
-  const total = Math.max(base.h + supRows, right.length)
-  const rows: string[] = []
+  // Both scripts fit Unicode: fold them together like the single-script
+  // branches. Otherwise the two-row box below makes a following operator
+  // align with the subscript instead of the base.
+  const supFlat = sup.rows.length === 1 ? fold(sup.rows.join(''), SUP) : null
+  const subFlat = sub.rows.length === 1 ? fold(sub.rows.join(''), SUB) : null
 
-  for (let r = 0; r < total; r++) {
-    const baseRow = r < base.rows.length ? base.rows[r]! : null
-    rows.push(pad(baseRow ?? '', base.w) + (right[r] ?? ''))
+  if (supFlat !== null && subFlat !== null) {
+    const folded = order === 'sup' ? supFlat + subFlat : subFlat + supFlat
+
+    return hcat([base, textBox(folded)], 0)
   }
 
-  return box(rows, base.h + supRows)
+  // Sup above the base's baseline, sub below it, sharing one right column.
+  const w = Math.max(sup.w, sub.w)
+  const above = sup.rows.map(r => sp(base.w) + r)
+  const mid = base.rows.map(r => pad(r, base.w + w))
+  const below = sub.rows.map(r => sp(base.w) + r)
+
+  return box([...above, ...mid, ...below], sup.rows.length + base.h)
 }
 
 /**
@@ -353,7 +360,7 @@ function overBox(base: Box): Box {
   return box([RULE.repeat(Math.max(1, base.w)), ...base.rows], base.h + 1)
 }
 
-/** Matrices: columns padded to per-column max width, rows on one line each. */
+/** Matrices: cells keep every painted row, aligned on their baselines. */
 function matrixBox(rows: Box[][], open: string | null, close: string | null): Box {
   if (!rows.length) {
     return textBox('')
@@ -361,7 +368,33 @@ function matrixBox(rows: Box[][], open: string | null, close: string | null): Bo
 
   const cols = Math.max(...rows.map(r => r.length))
   const widths = Array.from({ length: cols }, (_, c) => Math.max(0, ...rows.map(r => r[c]?.w ?? 0)))
-  const lines = rows.map(row => row.map((cell, c) => pad(cell.rows[0] ?? '', widths[c]!)).join('  '))
+  const lines: string[] = []
+
+  // Cells in one logical row align on their baselines (so `= \frac{1}{2}`
+  // keeps the `=` on the fraction bar), then logical rows stack.
+  for (const row of rows) {
+    const above = Math.max(1, ...row.map(cell => cell.h))
+    const below = Math.max(0, ...row.map(cell => cell.d))
+
+    for (let r = 0; r < above + below; r++) {
+      let line = ''
+
+      for (let c = 0; c < cols; c++) {
+        const cell = row[c]
+        const index = r - (above - (cell?.h ?? 1))
+        const painted = cell && index >= 0 && index < cell.rows.length ? cell.rows[index]! : ''
+
+        line += pad(painted, widths[c]!)
+
+        if (c < cols - 1) {
+          line += '  '
+        }
+      }
+
+      lines.push(line)
+    }
+  }
+
   const body = box(lines, Math.max(1, Math.ceil(lines.length / 2)))
 
   return open && close ? fenceBox(open, body, close) : body
@@ -532,7 +565,7 @@ export function renderNode(node: Node): Box {
       return scriptBox(renderNode(node.base), null, renderNode(node.sub))
 
     case 'subsup':
-      return scriptBox(renderNode(node.base), renderNode(node.sup), renderNode(node.sub))
+      return scriptBox(renderNode(node.base), renderNode(node.sup), renderNode(node.sub), node.order ?? 'sub')
     case 'bigop': {
       const op = textBox(node.op)
       const sup = node.sup ? renderNode(node.sup) : null

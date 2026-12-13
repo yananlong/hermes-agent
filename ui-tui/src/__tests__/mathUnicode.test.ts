@@ -267,7 +267,7 @@ describe('texToUnicode — √ radicals', () => {
     // of arity, so `\sqrt{\nu\pi}` came out as `√{νπ}` — reading as
     // unrendered LaTeX rather than a radical.
     expect(texToUnicode('\\sqrt{\\pi}')).toBe('√π')
-    expect(texToUnicode('\\sqrt{\\nu\\pi}')).toBe('√νπ')
+    expect(texToUnicode('\\sqrt{\\nu\\pi}')).toBe('√(νπ)')
     expect(texToUnicode('\\sqrt{x}')).toBe('√x')
   })
 
@@ -290,6 +290,14 @@ describe('texToUnicode — √ radicals', () => {
 
   it('renders the quadratic formula as one arc', () => {
     expect(texToUnicode('x = \\frac{-b \\pm \\sqrt{b^{2}-4ac}}{2a}')).toBe('x = (-b ± √(b²-4ac))/2a')
+  })
+
+  it('keeps a radicand boundary distinct from a following factor', () => {
+    // Regression: `\sqrt{ab}` and `\sqrt{a}b` both folded to `√ab`, so two
+    // different expressions rendered as the same text.
+    expect(texToUnicode('\\sqrt{ab}')).toBe('√(ab)')
+    expect(texToUnicode('\\sqrt{a}b')).toBe('√a b')
+    expect(texToUnicode('\\sqrt{ab}')).not.toBe(texToUnicode('\\sqrt{a}b'))
   })
 
   it('preserves malformed \\sqrt rather than throwing', () => {
