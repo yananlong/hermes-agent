@@ -183,6 +183,22 @@ def test_collision_pairing_survives_the_next_turn_when_the_history_grows():
     assert len(set(next_call_ids)) == 3
 
 
+def test_an_orphaned_result_cannot_take_a_live_call_id():
+    """A pruned call's result must not borrow a live call's id and be labelled as it."""
+    history = [
+        {"role": "user", "content": "x"},
+        {"role": "assistant", "content": "", "tool_calls": [_call(COLLIDING_LITERAL_ID, "terminal")]},
+        {"role": "tool", "content": "orphaned", "tool_call_id": "call_foo"},
+        {"role": "tool", "content": "live", "tool_call_id": COLLIDING_LITERAL_ID},
+    ]
+    call_ids, result_ids, _ = _wire_pairs(history)
+
+    assert call_ids == [COLLIDING_LITERAL_ID]
+    assert result_ids[0] != COLLIDING_LITERAL_ID
+    assert MISTRAL_ID.fullmatch(result_ids[0])
+    assert result_ids[1] == COLLIDING_LITERAL_ID
+
+
 def test_retry_repeats_the_same_collision_free_assignment():
     """A retried request must send the same ids: the cache prefix and the pairing depend on it."""
     history = _two_call_history(
