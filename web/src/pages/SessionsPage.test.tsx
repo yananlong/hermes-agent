@@ -374,6 +374,44 @@ describe("sessions page transcript paging", () => {
     expect(button("Load older history")).toBeNull();
   });
 
+  it("deduplicates an overlapping older page by the native row identity", async () => {
+    // Linked Codex rows carry no `id`: their real identity is
+    // `codex_native_row_id`. Paging by a tail offset while the thread grew can
+    // return a row the newest page already holds; the preview must drop it by
+    // that identity instead of painting the same turn twice.
+    const nativeNewest = {
+      session_id: "sid-long",
+      profile: "default",
+      messages: [
+        { codex_native_row_id: "codex:t2-a", role: "user", content: "Second question" },
+        { codex_native_row_id: "codex:t2-b", role: "assistant", content: "Second answer" },
+      ],
+      pagination: { limit: 500, offset: 0, order: "latest", returned: 2, has_more: true, next_cursor: CURSOR },
+    };
+    const nativeOlder = {
+      session_id: "sid-long",
+      profile: "default",
+      messages: [
+        { codex_native_row_id: "codex:t1-a", role: "user", content: "First question" },
+        { codex_native_row_id: "codex:t2-a", role: "user", content: "Second question" },
+      ],
+      pagination: { limit: 500, offset: 2, order: "latest", returned: 2, has_more: false, next_cursor: null },
+    };
+    apiMocks.getSessionMessages
+      .mockResolvedValueOnce(nativeNewest)
+      .mockResolvedValueOnce(nativeOlder);
+    await renderSessionsPage(longSession());
+    await act(async () => click(button("Delete session")!.closest("div.cursor-pointer")));
+    await waitFor(() => (document.body.textContent ?? "").includes("Second answer"));
+
+    await act(async () => click(button("Load older history")));
+    await waitFor(() => (document.body.textContent ?? "").includes("First question"));
+
+    const text = document.body.textContent ?? "";
+    expect((text.match(/Second question/g) ?? []).length).toBe(1);
+    expect(text.indexOf("First question")).toBeLessThan(text.indexOf("Second answer"));
+  });
+
   it("keeps the transcript readable when an older page fails", async () => {
     apiMocks.getSessionMessages
       .mockResolvedValueOnce(newestPage)

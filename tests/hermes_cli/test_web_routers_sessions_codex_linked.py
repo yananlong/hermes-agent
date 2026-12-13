@@ -95,16 +95,19 @@ def test_linked_messages_use_physical_pointer_but_return_logical_id_and_cursor_p
     calls = []
 
     def read_window(thread_id, *, session_id, model, profile_home, limit, offset,
-                    latest, session_db, platform):
+                    latest, session_db, platform, before_row_id=None):
         assert thread_id == "native-thread"
         assert session_id == "physical-session"
         assert profile_home == home and session_db is store and platform == "desktop"
-        calls.append((limit, offset, latest))
-        if latest:
+        calls.append((limit, offset, latest, before_row_id))
+        if not latest:
+            return rows[offset:offset + limit]
+        if before_row_id is None:
             end = len(rows) - offset
             start = max(0, end - limit)
             return rows[start:end]
-        return rows[offset:offset + limit]
+        index = next(i for i, row in enumerate(rows) if row["id"] == before_row_id)
+        return rows[:index][-limit:]
 
     monkeypatch.setitem(
         sys.modules,
@@ -126,7 +129,7 @@ def test_linked_messages_use_physical_pointer_but_return_logical_id_and_cursor_p
     assert first_page["pagination"]["has_more"] is True
     cursor = first_page["pagination"]["next_cursor"]
     assert isinstance(cursor, str) and cursor
-    assert calls == [(3, 0, True)]
+    assert calls == [(3, 0, True, None)]
 
     second = client.get("/api/sessions/logical-session/messages", params={
         "profile": "default", "limit": 2, "order": "latest", "before_cursor": cursor,
@@ -136,7 +139,8 @@ def test_linked_messages_use_physical_pointer_but_return_logical_id_and_cursor_p
     assert second_page["session_id"] == "logical-session"
     assert [row["content"] for row in second_page["messages"]] == ["safe row 2", "safe row 3"]
     assert second_page["pagination"]["has_more"] is True
-    assert calls[-1] == (3, 2, True)
+    # The cursor carries the OLDEST row of the first page by its real identity, not an offset.
+    assert calls[-1] == (3, 0, True, "native-row-4")
 
     third = client.get("/api/sessions/logical-session/messages", params={
         "profile": "default", "limit": 2, "order": "latest",
@@ -146,7 +150,7 @@ def test_linked_messages_use_physical_pointer_but_return_logical_id_and_cursor_p
     assert [row["content"] for row in third.json()["messages"]] == ["safe row 0", "safe row 1"]
     assert third.json()["pagination"]["has_more"] is False
     assert third.json()["pagination"]["next_cursor"] is None
-    assert calls[-2:] == [(3, 4, True), (1, 6, True)]
+    assert calls[-2:] == [(3, 0, True, "native-row-2"), (1, 0, True, "native-row-0")]
 
 
 def test_linked_cursor_probe_reports_more_when_native_byte_budget_shortens_page(
@@ -256,7 +260,7 @@ def test_normal_session_messages_keep_v1_page_and_before_cursor_contract(linked_
     assert page["session_id"] == "normal-session"
     assert [row["content"] for row in page["messages"]] == ["new local row"]
     assert page["pagination"]["has_more"] is True
-    assert not page["pagination"]["next_cursor"].startswith("lc1.")
+    assert not page["pagination"]["next_cursor"].startswith("lc2.")
     older = client.get("/api/sessions/normal-session/messages", params={
         "profile": "default", "limit": 1, "order": "latest",
         "before_cursor": page["pagination"]["next_cursor"],
@@ -281,15 +285,18 @@ def test_linked_full_walk_stays_inside_its_physical_owner_without_skips_or_repea
     reads = []
 
     def read_window(thread_id, *, session_id, model, profile_home, limit, offset,
-                    latest, session_db, platform):
+                    latest, session_db, platform, before_row_id=None):
         assert thread_id in threads
         assert profile_home == home and session_db is store and platform == "desktop"
         reads.append((thread_id, session_id))
         rows = threads[thread_id]
-        if latest:
+        if not latest:
+            return rows[offset:offset + limit]
+        if before_row_id is None:
             end = len(rows) - offset
             return rows[max(0, end - limit):end]
-        return rows[offset:offset + limit]
+        index = next(i for i, row in enumerate(rows) if row["id"] == before_row_id)
+        return rows[:index][-limit:]
 
     monkeypatch.setitem(
         sys.modules,
@@ -355,4 +362,91 @@ def test_linked_history_never_crosses_a_profile_or_owner_boundary(linked_session
     })
     assert crossed.status_code == 404
     assert reads == []
+
+
+def test_linked_cursor_pages_stably_while_the_native_thread_grows(
+    linked_sessions_api, monkeypatch,
+):
+    """Turns appended between two page reads must not shift the window and repeat rows."""
+    store, client, home, _sessions = linked_sessions_api
+    rows = _native_rows()
+    for index, row in enumerate(rows):
+        row["codex_native_row_id"] = f"codex:{index}"
+    anchors = []
+
+    def read_window(thread_id, *, session_id, model, profile_home, limit, offset,
+                    latest, session_db, platform, before_row_id=None):
+        assert profile_home == home and session_db is store and platform == "desktop"
+        anchors.append(before_row_id)
+        if before_row_id is None:
+            end = len(rows) - offset
+            return rows[max(0, end - limit):end]
+        index = next(i for i, row in enumerate(rows)
+                     if row["codex_native_row_id"] == before_row_id)
+        return rows[:index][-limit:]
+
+    monkeypatch.setitem(
+        sys.modules,
+        "gateway.session_linked_codex",
+        SimpleNamespace(read_display_history_window=read_window),
+    )
+
+    first = client.get("/api/sessions/logical-session/messages",
+                       params={"profile": "default", "limit": 2, "order": "latest"})
+    assert first.status_code == 200, first.text
+    first_page = first.json()
+    assert [row["content"] for row in first_page["messages"]] == ["safe row 4", "safe row 5"]
+    # A new native turn lands after the first page was read.
+    rows.append({"id": "native-row-6", "codex_native_row_id": "codex:6",
+                 "role": "user", "content": "safe row 6"})
+
+    seen = [row["content"] for row in first_page["messages"]]
+    cursor = first_page["pagination"]["next_cursor"]
+    pages = 0
+    while cursor:
+        pages += 1
+        assert pages < 10
+        page = client.get("/api/sessions/logical-session/messages", params={
+            "profile": "default", "limit": 2, "order": "latest", "before_cursor": cursor,
+        })
+        assert page.status_code == 200, page.text
+        body = page.json()
+        seen = [row["content"] for row in body["messages"]] + seen
+        cursor = body["pagination"]["next_cursor"]
+    # The appended turn is newer than the held anchor, so it is not replayed as older history,
+    # and no row is returned twice.
+    assert seen == [f"safe row {index}" for index in range(6)]
+    assert anchors[1] == "codex:4"
+
+
+def test_linked_history_refuses_a_cursor_whose_anchor_vanished(linked_sessions_api, monkeypatch):
+    from persistence.core.errors import AuthorityRefusal
+
+    _, client, _, _ = linked_sessions_api
+    rows = _native_rows()
+    for index, row in enumerate(rows):
+        row["codex_native_row_id"] = f"codex:{index}"
+
+    def read_window(thread_id, *, limit, offset, latest, **kwargs):
+        if kwargs.get("before_row_id") is not None:
+            raise AuthorityRefusal("invalid_params", field="before_row_id",
+                                   detail="linked history cursor is gone")
+        return rows[-limit:]
+
+    monkeypatch.setitem(
+        sys.modules,
+        "gateway.session_linked_codex",
+        SimpleNamespace(read_display_history_window=read_window),
+    )
+    first = client.get("/api/sessions/logical-session/messages",
+                       params={"profile": "default", "limit": 1, "order": "latest"})
+    assert first.status_code == 200, first.text
+    cursor = first.json()["pagination"]["next_cursor"]
+    assert isinstance(cursor, str) and cursor
+
+    stale = client.get("/api/sessions/logical-session/messages", params={
+        "profile": "default", "limit": 1, "order": "latest", "before_cursor": cursor,
+    })
+    assert stale.status_code == 409
+    assert "before_cursor" in stale.json()["detail"]
 

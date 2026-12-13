@@ -1074,21 +1074,32 @@ def _codex_linked_thread_id(store, session_id: str) -> Optional[str]:
     return linked_thread_id(store, session_id)
 
 
-_LINKED_CURSOR_PREFIX = "lc1."
-_LINKED_CURSOR_MAX_CHARS = 512
+_LINKED_CURSOR_PREFIX = "lc2."
+_LINKED_CURSOR_MAX_CHARS = 1024
+_LINKED_ROW_ID_MAX_CHARS = 512
 
 
 def _linked_history_tag(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
+def _linked_row_identity(row: dict) -> Optional[str]:
+    """The durable identity of one projected row (native rows carry no ``id``)."""
+    for key in ("codex_native_row_id", "id"):
+        value = row.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
 def _linked_codex_next_cursor(*, read_sid: str, thread_id: str, view: TranscriptView,
-                              next_offset: int, has_more: bool) -> Optional[str]:
+                              anchor: Optional[str], has_more: bool) -> Optional[str]:
+    """Opaque next-page cursor: the row identity the next older page stops before."""
     if not has_more:
         return None
-    if type(next_offset) is not int or not 1 <= next_offset < (1 << 63):
-        raise ValueError("Invalid linked Codex cursor offset")
-    payload = ["lc1", next_offset, _linked_history_tag(read_sid),
+    if not isinstance(anchor, str) or not 0 < len(anchor) <= _LINKED_ROW_ID_MAX_CHARS:
+        raise ValueError("Invalid linked Codex cursor anchor")
+    payload = ["lc2", anchor, _linked_history_tag(read_sid),
                _linked_history_tag(thread_id), view.value]
     encoded = base64.urlsafe_b64encode(
         json.dumps(payload, separators=(",", ":")).encode("utf-8")).decode("ascii").rstrip("=")
@@ -1098,12 +1109,14 @@ def _linked_codex_next_cursor(*, read_sid: str, thread_id: str, view: Transcript
     return token
 
 
-def _linked_cursor_offset(token: Optional[str], *, read_sid: str, thread_id: str,
-                          view: TranscriptView) -> Optional[int]:
-    """Decode a linked-only cursor and return its tail-relative visible-row offset.
+def _linked_cursor_row_id(token: Optional[str], *, read_sid: str, thread_id: str,
+                          view: TranscriptView) -> Optional[str]:
+    """Decode a linked-only cursor and return the row identity its window stops before.
 
-    For a linked transcript, the encoded offset is the number of newer visible rows to skip. The
-    opaque token binds it to the owner-authorized physical session, native thread, and view.
+    The token carries the REAL row identity (``codex_native_row_id``) of the oldest row the
+    client holds; the next page asks for rows strictly older than it, so turns appended
+    between two page reads cannot shift a tail-relative offset and repeat rows. The token
+    also binds that identity to the owner-authorized physical session, native thread and view.
     """
     if token is None:
         return None
@@ -1117,8 +1130,8 @@ def _linked_cursor_offset(token: Optional[str], *, read_sid: str, thread_id: str
         payload = json.loads(raw.decode("utf-8"))
     except (ValueError, UnicodeError, binascii.Error):
         raise HTTPException(status_code=400, detail="invalid linked before_cursor") from None
-    if (not isinstance(payload, list) or len(payload) != 5 or payload[0] != "lc1"
-            or type(payload[1]) is not int or not 1 <= payload[1] < (1 << 63)
+    if (not isinstance(payload, list) or len(payload) != 5 or payload[0] != "lc2"
+            or not isinstance(payload[1], str) or not 0 < len(payload[1]) <= _LINKED_ROW_ID_MAX_CHARS
             or not isinstance(payload[2], str) or not isinstance(payload[3], str)
             or not isinstance(payload[4], str)):
         raise HTTPException(status_code=400, detail="invalid linked before_cursor")
@@ -1133,25 +1146,29 @@ def _linked_cursor_offset(token: Optional[str], *, read_sid: str, thread_id: str
 def _read_linked_codex_history_page(read_window, thread_id: str, *, session_id: str,
                                     model: Optional[str], platform: str, profile_home,
                                     session_db, limit: int, offset: int,
-                                    latest: bool) -> tuple[list[dict], bool, int]:
-    """Read one native window and determine whether an older visible row remains.
+                                    latest: bool,
+                                    before_row_id: Optional[str] = None,
+                                    ) -> tuple[list[dict], bool, Optional[str]]:
+    """Read one native window and the anchor for the next older page.
 
     A one-row probe handles pages cut short by the native byte budget. The extra row on a full
     request is removed from the oldest edge, so returned rows remain chronological and bounded by
-    ``limit``.
+    ``limit``. The returned anchor is the real row identity of the oldest returned row; the next
+    page asks for rows before it, which keeps paging stable while the native thread grows.
     """
     if limit == 0:
-        return [], False, offset
+        return [], False, None
     kwargs = {
         "session_id": session_id, "model": model, "profile_home": profile_home,
         "latest": latest, "session_db": session_db, "platform": platform,
     }
     requested = limit + 1 if latest else limit
-    rows = read_window(thread_id, limit=requested, offset=offset, **kwargs)
+    rows = read_window(thread_id, limit=requested, offset=offset,
+                       before_row_id=before_row_id, **kwargs)
     if not isinstance(rows, list):
         raise ValueError("Codex returned an invalid history window")
     if not latest:
-        return rows[:limit], False, offset
+        return rows[:limit], False, None
 
     if len(rows) > limit:
         page_rows = rows[-limit:]
@@ -1159,12 +1176,21 @@ def _read_linked_codex_history_page(read_window, thread_id: str, *, session_id: 
     else:
         page_rows = rows
         if not page_rows:
-            return [], False, offset
-        probe = read_window(thread_id, limit=1, offset=offset + len(page_rows), **kwargs)
+            return [], False, None
+        anchor = _linked_row_identity(page_rows[0])
+        if anchor is None:
+            raise ValueError("Codex returned a linked history row without an identity")
+        probe = read_window(
+            thread_id, limit=1,
+            offset=offset + len(page_rows) if before_row_id is None else 0,
+            before_row_id=anchor if before_row_id is not None else None, **kwargs)
         if not isinstance(probe, list):
             raise ValueError("Codex returned an invalid history window")
         has_more = bool(probe)
-    return page_rows, has_more, offset + len(page_rows)
+    next_anchor = _linked_row_identity(page_rows[0]) if has_more else None
+    if has_more and next_anchor is None:
+        raise ValueError("Codex returned a linked history row without an identity")
+    return page_rows, has_more, next_anchor
 
 
 @manage_router.get("/api/sessions/{session_id}/messages")
@@ -1209,23 +1235,31 @@ async def get_session_messages(
             try:
                 from tui_gateway.server import _session_profile_runtime_scope  # ty: ignore[missing-module-member]  # published by model_switch.register(bind_module)
                 from gateway.session_linked_codex import read_display_history_window
-                cursor_offset = _linked_cursor_offset(
+                cursor_row_id = _linked_cursor_row_id(
                     before_cursor, read_sid=read_sid, thread_id=thread_id, view=view)
-                native_offset = offset if cursor_offset is None else cursor_offset
+                native_offset = offset if cursor_row_id is None else 0
                 owning_home = _history_profile_home(profile)
                 with _session_profile_runtime_scope({"profile_home": owning_home}):
-                    messages, has_more, next_offset = _read_linked_codex_history_page(
+                    messages, has_more, next_anchor = _read_linked_codex_history_page(
                         read_display_history_window, thread_id, session_id=read_sid,
                         model=read_owner.model, platform=read_owner.source or "", profile_home=owning_home,
-                        session_db=store, limit=_limit, offset=native_offset, latest=latest_page)
+                        session_db=store, limit=_limit, offset=native_offset, latest=latest_page,
+                        before_row_id=cursor_row_id)
             except HTTPException:
                 raise
+            except AuthorityRefusal as exc:
+                if exc.reason == "invalid_params":
+                    raise HTTPException(
+                        status_code=409,
+                        detail="before_cursor no longer matches this linked transcript") from exc
+                _log.warning("Unable to load linked Codex history for session %s: %s", sid, exc)
+                raise HTTPException(status_code=503, detail="Unable to load linked Codex history") from exc
             except Exception as exc:
                 _log.warning("Unable to load linked Codex history for session %s: %s", sid, exc)
                 raise HTTPException(status_code=503, detail="Unable to load linked Codex history") from exc
             next_cursor = _linked_codex_next_cursor(
                 read_sid=read_sid, thread_id=thread_id, view=view,
-                next_offset=next_offset, has_more=has_more) if latest_page else None
+                anchor=next_anchor, has_more=has_more) if latest_page else None
             return sid, _limit, latest_page, messages, has_more, next_cursor
         if before_cursor is not None and before_cursor.startswith(_LINKED_CURSOR_PREFIX):
             raise HTTPException(status_code=400, detail="linked before_cursor requires a linked Codex session")
