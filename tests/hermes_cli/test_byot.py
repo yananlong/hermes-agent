@@ -79,6 +79,8 @@ def test_byot_viewer_proxies_bytes_both_ways(byot_harness):
             # Host output is broadcast to the viewer.
             host.send_bytes(b"hello from zsh\r\n")
             assert viewer.receive_bytes() == b"hello from zsh\r\n"
+            # Attaching asks the host to repaint before any viewer input is forwarded.
+            assert json.loads(host.receive_text()) == {"type": "redraw"}
             # Viewer keystrokes reach the host.
             viewer.send_bytes(b"ls\r")
             assert host.receive_bytes() == b"ls\r"
@@ -144,6 +146,7 @@ def test_byot_requires_credentials_and_detaching_viewer_preserves_host(monkeypat
         assert byot_id != "client-chosen"
         with client.websocket_connect(f"/api/pty?byot={byot_id}&{auth}") as viewer:
             viewer.receive_json()
+            assert json.loads(host.receive_text()) == {"type": "redraw"}
             viewer.send_bytes(b"\x03")
             assert host.receive_bytes() == b"\x03"
         # Closing a viewer does not disconnect the host or prevent another attachment.
@@ -153,3 +156,116 @@ def test_byot_requires_credentials_and_detaching_viewer_preserves_host(monkeypat
             assert viewer.receive_json()["id"] == byot_id
             host.send_bytes(b"still running")
             assert viewer.receive_bytes() == b"still running"
+
+
+@pytest.fixture
+def byot_real_auth(monkeypatch):
+    """Real loopback token gate (no monkeypatched auth): what a browser/API client hits."""
+    from urllib.parse import urlencode
+
+    monkeypatch.setattr(web_server.app.state, "ui_surface", "dashboard", raising=False)
+    monkeypatch.setattr(web_server.app.state, "auth_required", False, raising=False)
+    monkeypatch.setattr(web_server.app.state, "bound_host", "127.0.0.1", raising=False)
+    monkeypatch.setattr(web_server, "_SESSION_TOKEN", "isolated-test-token")
+    client = TestClient(web_server.app, base_url="http://127.0.0.1", client=("127.0.0.1", 12345))
+    client.headers["host"] = "127.0.0.1"
+    yield client, urlencode({"token": web_server._SESSION_TOKEN})
+    _byot.BYOT_REGISTRY._hosts.clear()
+
+
+def _connect_real_host(client, auth, name="iterm-zsh"):
+    ws = client.websocket_connect(f"/api/byot/host?{auth}")
+    ws.__enter__()
+    ws.send_text(json.dumps({"type": "hello", "name": name, "cols": 120, "rows": 40}))
+    registered = json.loads(ws.receive_text())
+    assert registered["type"] == "registered"
+    return ws, registered["id"]
+
+
+def test_byot_late_viewer_replays_output_sent_before_it_attached(byot_real_auth):
+    """A viewer that attaches later (or reconnects) must see the screen the host already had.
+
+    Without a retained buffer the new socket only saw future bytes, so the prompt and any
+    full-screen state were blank until the terminal happened to repaint.
+    """
+    client, auth = byot_real_auth
+    host, byot_id = _connect_real_host(client, auth)
+    try:
+        host.send_bytes(b"prompt$ ")
+        with client.websocket_connect(f"/api/pty?byot={byot_id}&{auth}") as viewer:
+            control = json.loads(viewer.receive_text())
+            assert control["type"] == "byot" and control["id"] == byot_id
+            # Live output after the attach follows its replay, not instead of it.
+            host.send_bytes(b"after attach\r\n")
+            assert viewer.receive_bytes() == b"prompt$ "
+            assert viewer.receive_bytes() == b"after attach\r\n"
+    finally:
+        host.__exit__(None, None, None)
+
+
+def test_byot_reconnecting_viewer_gets_the_backlog_then_live_bytes(byot_real_auth):
+    client, auth = byot_real_auth
+    host, byot_id = _connect_real_host(client, auth)
+    try:
+        with client.websocket_connect(f"/api/pty?byot={byot_id}&{auth}") as first:
+            first.receive_json()
+            host.send_bytes(b"one")
+            assert first.receive_bytes() == b"one"
+            host.send_bytes(b"two")
+            assert first.receive_bytes() == b"two"
+        # The first socket is gone; output still accumulates for the next attachment.
+        host.send_bytes(b"three")
+        with client.websocket_connect(f"/api/pty?byot={byot_id}&{auth}") as second:
+            second.receive_json()
+            host.send_bytes(b"four")
+            assert second.receive_bytes() == b"onetwothree"
+            assert second.receive_bytes() == b"four"
+    finally:
+        host.__exit__(None, None, None)
+
+
+def test_byot_replay_is_bounded_and_keeps_the_newest_bytes(byot_real_auth):
+    client, auth = byot_real_auth
+    host, byot_id = _connect_real_host(client, auth)
+    try:
+        host.send_bytes(b"old" * (_byot.BYOT_REPLAY_BYTES // 3 + 100))
+        host.send_bytes(b"NEWEST-MARKER")
+        with client.websocket_connect(f"/api/pty?byot={byot_id}&{auth}") as viewer:
+            viewer.receive_json()
+            host.send_bytes(b"LIVE")
+            replay = viewer.receive_bytes()
+            assert len(replay) <= _byot.BYOT_REPLAY_BYTES
+            assert replay.endswith(b"NEWEST-MARKER")
+    finally:
+        host.__exit__(None, None, None)
+
+
+def test_byot_replay_starts_after_a_truncated_escape_sequence():
+    """A ring snapshot can start inside an SGR sequence; its tail must not paint as text."""
+    from hermes_cli.web_routers.byot import _replayable_tail
+
+    assert _replayable_tail(b"1mRED\x1b[0m plain", truncated=True) == b"\x1b[0m plain"
+    assert _replayable_tail(b"\x1b[31mred", truncated=True) == b"\x1b[31mred"
+    # No boundary within the first bytes: send it unchanged rather than dropping the screen.
+    assert _replayable_tail(b"plain text", truncated=True) == b"plain text"
+    # A snapshot from a never-truncated buffer is a clean stream start.
+    assert _replayable_tail(b"1m-not-an-escape", truncated=False) == b"1m-not-an-escape"
+
+
+def test_byot_attach_asks_the_host_to_redraw(byot_real_auth):
+    """Replaying bytes cannot reconstruct a full-screen app; the host is asked to repaint."""
+    client, auth = byot_real_auth
+    host, byot_id = _connect_real_host(client, auth)
+    try:
+        with client.websocket_connect(f"/api/pty?byot={byot_id}&{auth}") as viewer:
+            viewer.receive_json()
+            viewer.send_bytes(b"k")
+            frames = [host.receive()]
+            # The keystroke is the last frame the server forwards to the host; anything the
+            # attach queued before it is in the same stream.
+            while frames[-1].get("bytes") != b"k" and len(frames) < 5:
+                frames.append(host.receive())
+            controls = [json.loads(frame["text"]) for frame in frames if frame.get("text")]
+            assert {"type": "redraw"} in controls
+    finally:
+        host.__exit__(None, None, None)
