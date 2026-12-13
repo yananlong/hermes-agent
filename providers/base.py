@@ -274,8 +274,9 @@ class ProviderProfile:
     # alphanumeric ``tool_call_id`` (Hermes measures it: ``_mistral_tool_id``). The transport's
     # default heuristics read the host and the model name, but a process route (an ACP provider)
     # can serve ``deepseek-…``/``zai-…`` aliases through that same backend, so it declares the
-    # backend itself instead of being guessed wrong from the alias.
-    requires_mistral_tool_ids: bool = False
+    # backend itself instead of being guessed wrong from the alias. Keyword-only so plugin
+    # subclasses' positional fields keep their slots.
+    requires_mistral_tool_ids: bool = field(default=False, kw_only=True)
 
     # Longest prompt-cache tier this route actually keeps ("5m" | "1h"). Hermes clamps the requested
     # tier to it, and the prompt-cache clock declares the sent tier up to it; None leaves a 1h ask on
