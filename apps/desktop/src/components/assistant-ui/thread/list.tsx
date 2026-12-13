@@ -309,9 +309,19 @@ export function buildGroups(signature: string): MessageGroup[] {
   }
 
   const messages = signature.split('\n').map(row => {
-    const [index, id, role, weight] = row.split(':')
+    // Rows are `index:id:role` (and `index:id:role:weight` in older fixtures). A linked
+    // Codex message id is `codex:<native row>` and carries its own colon, so the id is
+    // everything between the leading index and the trailing role, never a single split field.
+    const fields = row.split(':')
+    const index = Number(fields[0])
+    const trailing = fields.length > 3 ? Number(fields[fields.length - 1]) : Number.NaN
+    const hasWeight = Number.isFinite(trailing)
+    const weight = hasWeight ? trailing : 1
+    const end = hasWeight ? fields.length - 1 : fields.length
+    const role = fields[end - 1]
+    const id = fields.slice(1, end - 1).join(':')
 
-    return { id, index: Number(index), role, weight: Number(weight) || 1 }
+    return { id, index, role, weight: Number(weight) || 1 }
   })
 
   const groups: MessageGroup[] = []

@@ -171,6 +171,17 @@ describe('buildGroups', () => {
 
     expect(groups).toEqual([{ id: 'a', index: 0, kind: 'standalone', weight: 1 }])
   })
+
+  it('keeps a linked-Codex native message id intact — `codex:` names a row, not a field break', () => {
+    const groups = buildGroups(
+      signature([
+        ['u1', 'user', 1],
+        ['codex:native-1', 'assistant', 2]
+      ])
+    )
+
+    expect(groups).toEqual([{ id: 'u1', ids: ['u1', 'codex:native-1'], indices: [0, 1], kind: 'turn', weight: 3 }])
+  })
 })
 
 describe('resolveThreadScrollTarget', () => {

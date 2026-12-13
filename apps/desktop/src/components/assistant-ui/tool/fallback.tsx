@@ -1044,7 +1044,9 @@ function ToolEntryBody({
       {showInlineDiff && (
         <FileDiffPanel className="-mt-1.5" diff={view.inlineDiff} path={isFileEdit ? view.subtitle : undefined} />
       )}
-      {showDetail && !showPayload && (
+      {/* A Codex-native row keeps its readable detail even though it also carries the
+          payload disclosure: the payload is the full reference, the detail is the output. */}
+      {showDetail && (!showPayload || codexNative) && (
         <ToolDetailBody
           detailSections={detailSections}
           fullHeight={part.toolName === 'cronjob'}
