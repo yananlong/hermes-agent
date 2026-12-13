@@ -34,6 +34,9 @@ Design rules:
 * The registry and the transcript belong to another process: every read is tolerant of a torn
   write, a vanished process and a mid-rewrite file. This module writes only its own reply socket.
 * Liveness is kernel truth, not a filename: PID existence plus the start token, never a stale row.
+* A registry that could not be read completely is UNCERTAIN, never absent: ``--resume`` against a
+  session a live Claude Code process still owns forks its transcript (anthropics/claude-code#97833),
+  so the linked-turn caller refuses instead of guessing.
 * The prompt is delivered verbatim; the receiver wraps it for its own model ("Another Claude
   session sent a message: ..."), which is its contract, not text Hermes invents.
 """
@@ -138,12 +141,45 @@ class LiveClaudeSession:
 
     pid: int
     session_id: str
+    #: ``""`` when the live row carries no usable ``messagingSocketPath`` (2.1.333 normalizes an
+    #: absent socket to the empty string). The session is still OPEN; only the peer route is
+    #: unavailable, and the caller must refuse rather than fall back to a forking ``--resume``.
     socket_path: str
     cwd: str | None
     status: str | None
     kind: str | None
     started_at_ms: int | None
     registry_mtime: float
+
+
+#: Liveness verdicts. ``absent`` is the only state that licenses the sequential ``--resume``;
+#: ``uncertain`` means the registry could not be read completely, and guessing "absent" there
+#: would resume a thread a live Claude Code process still owns (anthropics/claude-code#97833).
+LIVENESS_LIVE = "live"
+LIVENESS_ABSENT = "absent"
+LIVENESS_UNCERTAIN = "uncertain"
+
+
+@dataclass(frozen=True)
+class ClaudeLiveness:
+    """Whether one native Claude session is live, provably absent, or cannot be decided.
+
+    ``uncertain`` is the safety valve the ``--resume`` fork makes necessary: a torn row for a
+    running process, an unlistable registry, or a row past the scan window cannot prove a
+    session is gone, so the linked-turn caller refuses instead of spawning a second CLI.
+    """
+
+    state: str
+    session: LiveClaudeSession | None = None
+    detail: str = ""
+
+
+@dataclass(frozen=True)
+class _RegistryScan:
+    """One pass over the live-session registry: the rows found and why it may be incomplete."""
+
+    rows: list[LiveClaudeSession]
+    uncertain: str
 
 
 @dataclass(frozen=True)
@@ -191,20 +227,13 @@ def list_live_claude_sessions(profile_home: Any = None) -> list[LiveClaudeSessio
     A registry file only proves a session WAS live: the PID must still exist, and its start token
     must match the row (a recycled PID is a different process). Claude removes the row on a clean
     exit, so a remaining row for a dead PID is a crashed session and must not be messaged.
+
+    A live row without a usable ``messagingSocketPath`` is still returned: the session is OPEN,
+    it just cannot be reached over the peer socket. Callers that must choose between the peer
+    route and ``--resume`` use :func:`claude_session_liveness`, which keeps a provably absent
+    session apart from a registry that could not be read completely.
     """
-    if not _posix_sockets():
-        return []
-    try:
-        sessions_dir = resolve_claude_sessions_dir(profile_home)
-    except (OSError, ValueError):
-        return []
-    try:
-        entries = list(sessions_dir.glob("*.json"))[:_MAX_REGISTRY_ROWS]
-    except OSError:
-        return []
-    rows = [row for row in (_read_live_row(path) for path in entries) if row is not None]
-    rows.sort(key=lambda row: (row.started_at_ms or 0, row.registry_mtime), reverse=True)
-    return rows
+    return list(_scan_registry(profile_home).rows)
 
 
 def live_claude_session(session_id: str, profile_home: Any = None) -> LiveClaudeSession | None:
@@ -219,25 +248,92 @@ def live_claude_session(session_id: str, profile_home: Any = None) -> LiveClaude
                  if row.session_id == native), None)
 
 
-def _read_live_row(path: Path) -> LiveClaudeSession | None:
-    """One ``<pid>.json`` registry file as a live-session row, or ``None`` when it is not live."""
-    pid = _registry_pid(path)
-    if pid is None or pid <= 1:
-        return None
-    row = _read_registry_row(path)
-    if row is None or not _same_process(pid, row):
-        return None
+def claude_session_liveness(session_id: str, profile_home: Any = None) -> ClaudeLiveness:
+    """Classify one session as live, provably absent, or uncertain.
+
+    ``absent`` is a claim only a COMPLETE read may make. When the registry cannot be listed, a
+    row belonging to a running process cannot be parsed, or this session's row may sit past the
+    scan window, the honest answer is ``uncertain``: the caller must refuse rather than resume,
+    because resuming a live session starts a copy under a new id.
+    """
+    from hermes_cli.foreign_linked_store import foreign_session_uuid
+
+    try:
+        native = foreign_session_uuid(session_id)
+    except ValueError:
+        return ClaudeLiveness(LIVENESS_ABSENT, detail="not a canonical Claude session id")
+    scan = _scan_registry(profile_home)
+    row = next((row for row in scan.rows if row.session_id == native), None)
+    if row is not None:
+        return ClaudeLiveness(LIVENESS_LIVE, session=row)
+    if scan.uncertain:
+        return ClaudeLiveness(LIVENESS_UNCERTAIN, detail=scan.uncertain)
+    return ClaudeLiveness(LIVENESS_ABSENT)
+
+
+def _scan_registry(profile_home: Any = None) -> _RegistryScan:
+    """Read the profile's live-session registry once, bounded and tolerant of a torn write."""
+    if not _posix_sockets():
+        return _RegistryScan([], "")
+    try:
+        sessions_dir = resolve_claude_sessions_dir(profile_home)
+    except (OSError, ValueError):
+        # No registry directory is the normal state of a host where Claude Code is not running;
+        # it is not a partially-read registry, so it proves nothing about a live row.
+        return _RegistryScan([], "")
+    try:
+        entries = [path for path in sessions_dir.iterdir() if path.suffix == ".json"]
+    except OSError as exc:
+        return _RegistryScan([], "Claude Code's session registry could not be listed "
+                                 f"({_errno_token(exc)})")
+    entries.sort(key=lambda path: path.name)
+    uncertain = ""
+    if len(entries) > _MAX_REGISTRY_ROWS:
+        uncertain = (f"Claude Code's session registry holds {len(entries)} rows, more than the "
+                     f"{_MAX_REGISTRY_ROWS} Hermes scans")
+    rows: list[LiveClaudeSession] = []
+    for path in entries[:_MAX_REGISTRY_ROWS]:
+        pid = _registry_pid(path)
+        if pid is None or pid <= 1:
+            continue
+        row = _read_registry_row(path)
+        if row is None:
+            if _pid_alive(pid):
+                uncertain = uncertain or (f"a Claude session registry row for pid {pid} could "
+                                          "not be read")
+            continue
+        if not _same_process(pid, row):
+            continue
+        session = _live_row_session(pid, row, path)
+        if session is None:
+            # A live process whose row names no usable session id cannot be ruled out as ours.
+            uncertain = uncertain or (f"a Claude session registry row for pid {pid} has no "
+                                      "readable session id")
+            continue
+        rows.append(session)
+    rows.sort(key=lambda row: (row.started_at_ms or 0, row.registry_mtime), reverse=True)
+    return _RegistryScan(rows, uncertain)
+
+
+def _live_row_session(pid: int, row: dict, path: Path) -> LiveClaudeSession | None:
+    """One live registry row as a session, or ``None`` when it names no usable session.
+
+    ``messagingSocketPath`` absent or ``""`` is NOT "not live": Claude Code 2.1.333 normalizes
+    an absent socket to the empty string while the session is still open. The row is returned
+    with an empty path, and the peer send then refuses it as socket-missing instead of letting
+    the turn fall through to a second CLI.
+    """
     session_id = _canonical_session_id(row.get("sessionId"))
-    sock = row.get("messagingSocketPath")
-    if session_id is None or not isinstance(sock, str) or not sock:
+    if session_id is None:
         return None
+    sock = row.get("messagingSocketPath")
     try:
         mtime = path.stat().st_mtime
     except OSError:
         mtime = 0.0
     started = row.get("startedAt")
     return LiveClaudeSession(
-        pid=pid, session_id=session_id, socket_path=sock,
+        pid=pid, session_id=session_id, socket_path=sock if isinstance(sock, str) else "",
         cwd=row.get("cwd") if isinstance(row.get("cwd"), str) else None,
         status=row.get("status") if isinstance(row.get("status"), str) else None,
         kind=row.get("kind") if isinstance(row.get("kind"), str) else None,
