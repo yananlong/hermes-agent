@@ -21,11 +21,12 @@ correction in the profile's store BEFORE the acknowledgement leaves:
   no accepted text is ever lost; entries left by an earlier dead generation (a
   crash mid-settlement) are reconciled the same conservative way.
 - A resume projects the still-undelivered entries of the running generation as the
-  contract's ``inflight.corrections`` (plus zeroed ``correction_offsets``: canonical
-  streams partial assistant text per frame, not as one buffer, so the arrival order
-  of the list is the order the client must paint), and an accepted correction is
-  published to every attached viewer as a replayable ``correction`` event, so other
-  clients see the words live instead of only on the next resume.
+  contract's ``inflight.corrections`` plus the parallel ``inflight.correction_ids``
+  tickets (and zeroed ``correction_offsets``: canonical streams partial assistant
+  text per frame, not as one buffer, so the arrival order of the list is the order
+  the client must paint), and an accepted correction is published to every attached
+  viewer as a replayable ``correction`` event, so other clients see the words live
+  instead of only on the next resume.
 
 Scope: the journal is per session, generation-fenced by the entries' recorded
 ``generation``; the store is the profile's own (``authority_persistence``), so
@@ -355,10 +356,15 @@ async def inflight(authority, ref, live, handle):
         return None
     await ensure_loaded(authority, ref, live)
     with live.event_stream.lock:
-        texts = [entry.text for entry in live.corrections
-                 if entry.generation == handle.execution_generation
-                 and entry.state in (AGENT, LATCHED)]
-    if not texts:
+        entries = [entry for entry in live.corrections
+                   if entry.generation == handle.execution_generation
+                   and entry.state in (AGENT, LATCHED)]
+    if not entries:
         return None
+    # ``correction_ids`` is parallel to ``corrections``: the ticket is the identity the
+    # client dedupes a replayed ``accepted`` frame with (the attach watermark and this
+    # journal read are two moments, so a correction accepted between them is in both).
     return {'assistant': '', 'user': '', 'streaming': True,
-            'corrections': texts, 'correction_offsets': [0] * len(texts)}
+            'corrections': [entry.text for entry in entries],
+            'correction_ids': [entry.id for entry in entries],
+            'correction_offsets': [0] * len(entries)}

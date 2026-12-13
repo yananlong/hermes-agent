@@ -10,7 +10,7 @@ import { markSessionPersisted } from '../lib/programResume.js'
 import type { Msg } from '../types.js'
 
 import { takePastes } from './pasteStore.js'
-import { markBubbleShown } from './pendingBubbles.js'
+import { correctionShown, markBubbleShown, markCorrectionShown } from './pendingBubbles.js'
 import { retireCanonicalControls } from './slash/canonicalSessionControls.js'
 import { captureDestination, isCurrentDestination, type SubmissionDestination } from './submissionDestination.js'
 import { turnController } from './turnController.js'
@@ -187,7 +187,7 @@ function settleControlReply(
     return true
   }
 
-  const control = r as PromptSubmitResponse & { delivered?: false; execution_generation?: number }
+  const control = r as PromptSubmitResponse & { correction_id?: null | string; delivered?: false; execution_generation?: number }
 
   // Only a 'rejected' the owner marks undelivered (no live agent took it) becomes the next prompt. A
   // plain 'rejected' can follow delivery (a Codex steer whose ACK timed out): re-sending it would
@@ -206,22 +206,30 @@ function settleControlReply(
   item.settle?.(accepted)
 
   if (focused()) {
-    // The authority answers an accepted correction in this reply only — no live fanout
-    // event carries the words — so the client paints them or the turn steers invisibly.
-    // Placement first: seal the streamed output the user already watched into the
-    // transcript, so the correction lands after it and the model's next words stream
-    // below (the desktop sealAcceptedCorrection contract). This paint is the client's
+    // The authority publishes an `accepted` correction frame to every attached viewer, this
+    // socket included, before it answers this RPC; whichever of the two lands first paints and
+    // the journal ticket makes the other a no-op (gateway/session_corrections.py,
+    // app/correctionFanout.ts). Placement first: seal the streamed output the user already
+    // watched into the transcript, so the correction lands after it and the model's next words
+    // stream below (the desktop sealAcceptedCorrection contract). This paint is the client's
     // own row, not a durability claim — the authority's durable rows are what a resume
-    // replays, and until they exist this bubble is the only place the words appear.
+    // replays, and until they exist this bubble and the journaled correction are the only
+    // places the words appear.
     if (accepted && show) {
-      turnController.sealLiveArchive(deps.appendMessage)
+      // The authority publishes the accepted frame BEFORE it answers this RPC, and both
+      // travel the same socket, so the fanout usually painted these words already — never
+      // paint them a second time from the reply.
+      if (!correctionShown(control.correction_id)) {
+        markCorrectionShown(control.correction_id)
+        turnController.sealLiveArchive(deps.appendMessage)
 
-      const pastes = takePastes(item.preparedText ?? item.text)
-      deps.appendMessage({
-        role: 'user',
-        text: pastes?.display ?? item.display,
-        ...(pastes && { pastes: pastes.pastes })
-      })
+        const pastes = takePastes(item.preparedText ?? item.text)
+        deps.appendMessage({
+          role: 'user',
+          text: pastes?.display ?? item.display,
+          ...(pastes && { pastes: pastes.pastes })
+        })
+      }
     }
 
     deps.sys(accepted ? t('canonical.submit.correction', control.status) : t('canonical.submit.correctionRejected'))

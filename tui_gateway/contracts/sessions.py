@@ -36,6 +36,11 @@ class InflightTurn(Result):
     display_kind: str | None = None
     display_metadata: dict[str, JsonValue] | None = None
     corrections: list[str] | None = None
+    # Parallel to ``corrections``: the journal tickets. A reconnecting client paints the
+    # snapshot's rows and marks these ids shown, so a held/replayed ``accepted`` frame for
+    # a correction accepted between the snapshot watermark and the journal read is a no-op
+    # instead of a second bubble.
+    correction_ids: list[str] | None = None
     correction_offsets: list[int] | None = None
     error: str | None = None
     status: str | None = None

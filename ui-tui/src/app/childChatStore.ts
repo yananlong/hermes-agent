@@ -117,10 +117,15 @@ const patchChat = (subagentId: string, patch: (state: ChildChatState) => ChildCh
   $childChats.setKey(subagentId, patch(current[subagentId]!))
 }
 
+/** Monotonic across the process, NOT per chat entry: releasing a chat deletes its state,
+ * and a generation reused by the next registration would let an in-flight read for the
+ * closed chat (same child id) pass the fence and populate the reopened one. */
+let nextGeneration = 0
+
 /** Open a chat: creates the fenced loading state. Live deltas and pages for a
  * child nobody registered are dropped, so memory stays bounded to open chats. */
 export const registerChildChat = (subagentId: string): number => {
-  const generation = (getChildChat(subagentId)?.generation ?? 0) + 1
+  const generation = ++nextGeneration
   $childChats.setKey(subagentId, initialState(generation))
 
   return generation
@@ -313,7 +318,10 @@ export const applyChildChatPage = (subagentId: string, page: ChildChatPage) => {
       liveTextTruncated,
       liveTools: running === false ? [] : liveTools,
       running,
-      status: !available ? 'unavailable' : 'ready'
+      // An unavailable read is only a dead end once the child stopped: a child the roster
+      // knows but whose own session does not exist yet (queued behind the concurrency cap)
+      // answers unavailable WHILE RUNNING, and the view must keep polling it into existence.
+      status: !available ? (running === false ? 'unavailable' : 'loading') : 'ready'
     }
   })
 }

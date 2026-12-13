@@ -3676,6 +3676,7 @@ export interface InflightTurn {
   display_kind?: string | null
   display_metadata?: Record<string, unknown> | null
   corrections?: string[] | null
+  correction_ids?: string[] | null
   correction_offsets?: number[] | null
   error?: string | null
   status?: string | null

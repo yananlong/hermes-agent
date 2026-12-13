@@ -9,7 +9,10 @@ import { useStore } from '@nanostores/react'
 import React from 'react'
 import { expect, it, vi } from 'vitest'
 
+import { applyCorrectionFanout } from '../app/correctionFanout.js'
 import { createGatewayEventHandler } from '../app/createGatewayEventHandler.js'
+import { stagePastes, takePastes } from '../app/pasteStore.js'
+import { markCorrectionShown, resetBubbleLedger, wasAdmissionShown } from '../app/pendingBubbles.js'
 import { turnController } from '../app/turnController.js'
 import { getTurnState } from '../app/turnStore.js'
 import { $uiState, patchUiState, resetUiState } from '../app/uiStore.js'
@@ -242,6 +245,246 @@ it('does not repaint the accepted correction from the pending-submissions fanout
     ])
     expect(h.userRows('redirect correction')).toHaveLength(1)
   } finally { h.cleanup() }
+})
+
+// A correction is accepted on ONE client, but every attached viewer must see the words live:
+// the authority journals them and publishes an `accepted` frame (gateway/session_corrections.py).
+// Before the fanout was handled, the other viewers showed the words only after a reconnect.
+it('paints an accepted correction another client submitted, at the same arrival boundary', () => {
+  const h = mount('interrupt')
+
+  try {
+    streamedLiveTurn(h)
+    h.event('correction', {
+      correction_id: 'c-other',
+      execution_generation: 1,
+      status: 'accepted',
+      text: 'steered from the other client',
+      verb: 'steer'
+    })
+
+    expect(h.lines()).toEqual(['assistant:Running the slow probe first.', 'user:steered from the other client'])
+    // The seal archived the streamed narration; the turn itself keeps running below the words.
+    expect(getTurnState().streamSegments).toEqual([])
+    expect($uiState.get()).toMatchObject({ busy: true })
+  } finally {
+    h.cleanup()
+  }
+})
+
+it('paints every accepted correction in arrival order and never twice when a frame replays', () => {
+  const h = mount('interrupt')
+
+  try {
+    streamedLiveTurn(h)
+    const frame = {
+      correction_id: 'c-1',
+      execution_generation: 1,
+      status: 'accepted',
+      text: 'first steer',
+      verb: 'steer'
+    }
+
+    h.event('correction', frame)
+    h.event('correction', { ...frame, correction_id: 'c-2', text: 'second steer' })
+    h.event('correction', frame)
+
+    expect(h.lines().filter(line => line.startsWith('user:'))).toEqual(['user:first steer', 'user:second steer'])
+  } finally {
+    h.cleanup()
+  }
+})
+
+it('does not repaint the correction this client submitted and already painted optimistically', () => {
+  const h = mount('interrupt')
+
+  try {
+    streamedLiveTurn(h)
+    // What settleControlReply records when it paints its own accepted reply.
+    markCorrectionShown('c-own')
+    h.event('correction', {
+      correction_id: 'c-own',
+      execution_generation: 1,
+      status: 'accepted',
+      text: 'my own correction',
+      verb: 'redirect'
+    })
+
+    expect(h.userRows('my own correction')).toHaveLength(0)
+  } finally {
+    h.cleanup()
+  }
+})
+
+it('never paints a requeued correction again when it was already painted — the queued admission owns that row', () => {
+  const h = mount('interrupt')
+
+  try {
+    streamedLiveTurn(h)
+    // The words were painted before the turn ended (at submit, or from the accepted
+    // fanout frame): the requeue keeps the admission from painting a second bubble.
+    markCorrectionShown('c-lost')
+    h.event('correction', {
+      admission_id: 'adm-requeued',
+      correction_id: 'c-lost',
+      // An older generation: the requeue frame only names the queued admission, so the
+      // generation fence that guards painting must not drop the bookkeeping.
+      execution_generation: 0,
+      status: 'requeued',
+      text: 'undelivered words',
+      verb: 'steer'
+    })
+
+    expect(h.userRows('undelivered words')).toHaveLength(0)
+    // The admission named by the frame is marked so the queue's start paints no second bubble.
+    expect(wasAdmissionShown('adm-requeued')).toBe(true)
+  } finally {
+    h.cleanup()
+  }
+})
+
+it('paints a requeued correction this client never saw when its admission starts', async () => {
+  const h = mount('interrupt')
+
+  try {
+    streamedLiveTurn(h)
+    // Only the requeue frame reached this client (the accepted frame is outside its replay
+    // window): nothing painted the words, so the admission's start must.
+    h.event('correction', {
+      admission_id: 'adm-unpainted',
+      correction_id: 'c-unpainted',
+      execution_generation: 0,
+      status: 'requeued',
+      text: 'never painted words',
+      verb: 'steer'
+    })
+
+    expect(h.userRows('never painted words')).toHaveLength(0)
+    // Not marked: the still-unpainted correction must reach the screen at the start.
+    expect(wasAdmissionShown('adm-unpainted')).toBe(false)
+
+    const follower = (status: string) => h.event('session.info', { stored_session_id: 'stored-owner', running: true,
+      execution_generation: 1, revision: 4, execution_epoch: '1',
+      pending: [{ admission_id: 'adm-unpainted', input_id: 'in-unpainted', text: 'never painted words', status,
+        sequence: 1, outcome: null, authority_epoch: 1, execution_generation: null,
+        ref: { profile_id: '/tmp/profile', session_id: 'stored-owner' } }] })
+    follower('queued')
+    follower('started')
+
+    await expect.poll(() => h.userRows('never painted words')).toHaveLength(1)
+    expect(h.lines()).toEqual(['user:never painted words'])
+  } finally {
+    h.cleanup()
+  }
+})
+
+it('paints a requeued correction once when its accepted frame lands before the admission starts', async () => {
+  const h = mount('interrupt')
+
+  try {
+    streamedLiveTurn(h)
+    h.event('correction', {
+      admission_id: 'adm-late',
+      correction_id: 'c-late',
+      execution_generation: 1,
+      status: 'requeued',
+      text: 'late words',
+      verb: 'steer'
+    })
+    // The accepted frame was buffered (or replayed) after the requeue frame: it paints.
+    h.event('correction', {
+      correction_id: 'c-late',
+      execution_generation: 1,
+      status: 'accepted',
+      text: 'late words',
+      verb: 'steer'
+    })
+    expect(h.userRows('late words')).toHaveLength(1)
+
+    const follower = (status: string) => h.event('session.info', { stored_session_id: 'stored-owner', running: true,
+      execution_generation: 1, revision: 4, execution_epoch: '1',
+      pending: [{ admission_id: 'adm-late', input_id: 'in-late', text: 'late words', status,
+        sequence: 1, outcome: null, authority_epoch: 1, execution_generation: null,
+        ref: { profile_id: '/tmp/profile', session_id: 'stored-owner' } }] })
+    follower('queued')
+    follower('started')
+
+    await expect.poll(() => h.userRows('late words')).toHaveLength(1)
+  } finally {
+    h.cleanup()
+  }
+})
+
+it('paints the submitter’s paste chip display from the accepted fanout and consumes the bodies', () => {
+  resetBubbleLedger()
+  turnController.fullReset()
+  const display = 'review [[PASTE:12]]'
+  const body = 'review long pasted body'
+  stagePastes(display, body, [{ kind: 'paste', label: '[[PASTE:12]]', text: 'long pasted body' }])
+
+  const rows: any[] = []
+  const painted = applyCorrectionFanout({
+    correction_id: 'c-paste',
+    execution_generation: 1,
+    status: 'accepted',
+    text: body,
+    verb: 'steer'
+  }, msg => rows.push(msg))
+
+  expect(painted).toBe(true)
+  expect(rows).toHaveLength(1)
+  // The authority only ever saw the model text; this client's own staged bodies keep its row
+  // as typed (chips), and taking them here stops the suppressed own-reply paint from leaking
+  // them into a later identical submission.
+  expect(rows[0].text).toBe(display)
+  expect(rows[0].pastes).toEqual([{ label: '[[PASTE:12]]', text: 'long pasted body' }])
+  expect(takePastes(body)).toBeUndefined()
+})
+
+it('ignores a correction frame from an older generation (it already settled into the FIFO)', () => {
+  const h = mount('interrupt')
+
+  try {
+    streamedLiveTurn(h)
+    h.event('correction', {
+      correction_id: 'c-stale',
+      execution_generation: 0,
+      status: 'accepted',
+      text: 'stale words',
+      verb: 'steer'
+    })
+
+    expect(h.lines()).toEqual([])
+  } finally {
+    h.cleanup()
+  }
+})
+
+it('paints once when the accepted fanout frame arrives before this client’s own reply', async () => {
+  const h = mount('interrupt', () =>
+    Promise.resolve({ correction_id: 'c-race', execution_generation: 1, status: 'redirected' })
+  )
+
+  try {
+    streamedLiveTurn(h)
+    // The authority publishes the journaled frame before it answers the RPC, and both travel
+    // this one socket: the fanout lands first and the reply must not paint the words again.
+    h.event('correction', {
+      correction_id: 'c-race',
+      execution_generation: 1,
+      status: 'accepted',
+      text: 'redirect correction',
+      verb: 'redirect'
+    })
+    h.submission.dispatchSubmission('redirect correction')
+    await expect.poll(() => h.calls.filter(c => c.method === 'session.redirect').length).toBe(1)
+    await new Promise(resolve => setImmediate(resolve))
+
+    expect(h.userRows('redirect correction')).toHaveLength(1)
+    expect(h.lines()).toEqual(['assistant:Running the slow probe first.', 'user:redirect correction'])
+  } finally {
+    h.cleanup()
+  }
 })
 
 it('does not seal or paint when the correction is refused', async () => {

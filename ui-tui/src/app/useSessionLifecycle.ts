@@ -33,6 +33,7 @@ import { applyConnectionRequest, clearConnectionOperation } from './connectionOp
 import type { ComposerActions, GatewayRpc, StateSetter } from './interfaces.js'
 import { type HistoryRequest, linkedHistoryPage, LinkedHistoryWindow } from './linkedHistory.js'
 import { patchOverlayState } from './overlayStore.js'
+import { markCorrectionShown } from './pendingBubbles.js'
 import { scheduleResumeScrollToBottom } from './sessionResumeView.js'
 import { renameCanonicalSession } from './slash/canonicalSessionCommands.js'
 import { captureDestination } from './submissionDestination.js'
@@ -148,14 +149,19 @@ export const writeActiveSessionFile = (sessionId: null | string, file = process.
 export interface InflightCorrectionPlan {
   rows: Array<{ role: 'assistant' | 'user'; text: string }>
   tail: string
+  /** Journal tickets this snapshot account for: their words are either already durable in
+   *  history or painted by `rows`. A held/replayed `accepted` frame for any of them is a
+   *  duplicate of what this snapshot already shows. Empty when the gateway sent no ids. */
+  correctionIds: string[]
 }
 
 /** How many LEADING journal corrections already have their durable user row in *messages*.
- *  Corrections persist in arrival order, so only a prefix of the journal can be on disk; the
- *  turn's trailing user rows (walk back over the user/assistant rows a live turn appends,
- *  stop at any other kind) must equal that prefix exactly — text and order — before a
- *  correction is treated as already painted. A reload that lands after the loop flushed one
- *  correction therefore shows it once (from history), never twice. */
+ *  Corrections persist in arrival order, so only a prefix of the journal can be on disk. A
+ *  durable row counts only when the projection tagged it as a correction row
+ *  (`correction: true` — a steer row's `display_kind`, a redirect row's interrupted-response
+ *  sidecar): an ordinary user row is the turn's opening prompt and a boundary, even when its
+ *  text happens to equal the correction's words. Comparing text alone let a correction that
+ *  repeated the prompt disappear on resume. */
 export const persistedCorrectionPrefix = (corrections: string[], messages: Msg[] = []): number => {
   if (!corrections.length || !messages.length) {
     return 0
@@ -166,13 +172,13 @@ export const persistedCorrectionPrefix = (corrections: string[], messages: Msg[]
   for (let index = messages.length - 1; index >= 0 && run.length < corrections.length; index -= 1) {
     const message = messages[index]!
 
-    if (message.role === 'user') {
-      run.unshift(String(message.text ?? '').trim())
-
+    if (message.role === 'assistant') {
       continue
     }
 
-    if (message.role === 'assistant') {
+    if (message.role === 'user' && message.correction === true) {
+      run.unshift(String(message.text ?? '').trim())
+
       continue
     }
 
@@ -190,9 +196,26 @@ export const persistedCorrectionPrefix = (corrections: string[], messages: Msg[]
   return 0
 }
 
+/** Journal tickets parallel to `corrections`, or [] when the snapshot is not aligned. */
+const snapshotCorrectionIds = (inflight?: null | InflightTurn): string[] => {
+  const texts = inflight?.corrections ?? []
+  const raw = inflight?.correction_ids
+
+  if (!Array.isArray(raw) || raw.length !== texts.length) {
+    return []
+  }
+
+  return raw.every(id => typeof id === 'string' && id.length > 0) ? raw.map(id => String(id)) : []
+}
+
 export const planInflightCorrections = (inflight?: null | InflightTurn, messages: Msg[] = []): InflightCorrectionPlan => {
   const assistant = String(inflight?.assistant ?? '')
   const all = (inflight?.corrections ?? []).map(text => String(text ?? '').trim()).filter(Boolean)
+  const correctionIds = snapshotCorrectionIds(inflight)
+  // A dropped blank entry would misalign texts and tickets; claim no ids for such a snapshot.
+  const ids = correctionIds.length === (inflight?.corrections ?? []).length && all.length === correctionIds.length
+    ? correctionIds
+    : []
   const persisted = persistedCorrectionPrefix(all, messages)
   const corrections = all.slice(persisted)
   const rawOffsets = inflight?.correction_offsets
@@ -202,11 +225,11 @@ export const planInflightCorrections = (inflight?: null | InflightTurn, messages
 
   if (!corrections.length) {
     // Everything the journal carries is already on disk: history alone rebuilds the turn.
-    return { rows: [], tail: assistant }
+    return { correctionIds: ids, rows: [], tail: assistant }
   }
 
   if (!paired) {
-    return { rows: corrections.map(text => ({ role: 'user' as const, text })), tail: assistant }
+    return { correctionIds: ids, rows: corrections.map(text => ({ role: 'user' as const, text })), tail: assistant }
   }
 
   // The persisted prefix's own boundary is where this projection starts: the assistant text
@@ -231,11 +254,19 @@ export const planInflightCorrections = (inflight?: null | InflightTurn, messages
     cursor = boundary
   }
 
-  return { rows, tail: remaining.slice(cursor) }
+  return { correctionIds: ids, rows, tail: remaining.slice(cursor) }
 }
 
 export const liveSessionInflightMessages = (inflight?: null | InflightTurn, messages: Msg[] = []): Msg[] => {
   const user = String(inflight?.user ?? '').trim()
+  const plan = planInflightCorrections(inflight, messages)
+
+  // The snapshot's corrections are on screen now (durable rows or the rows below). Their
+  // tickets are the identity that makes a buffered `accepted` frame for the same
+  // correction — accepted between the attach watermark and the journal read — a no-op.
+  for (const id of plan.correctionIds) {
+    markCorrectionShown(id)
+  }
 
   return toTranscriptMessages([
     ...(user
@@ -246,7 +277,7 @@ export const liveSessionInflightMessages = (inflight?: null | InflightTurn, mess
           ...(inflight?.display_metadata ? { display_metadata: inflight.display_metadata } : {})
         }]
       : []),
-    ...planInflightCorrections(inflight, messages).rows
+    ...plan.rows
   ])
 }
 

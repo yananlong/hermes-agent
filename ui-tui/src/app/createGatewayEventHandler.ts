@@ -39,6 +39,7 @@ import {
   noteSubagentToolStart
 } from './childChatEvents.js'
 import { applyConnectionRequest, applyConnectionUpdate } from './connectionOperationStore.js'
+import { applyCorrectionFanout } from './correctionFanout.js'
 import { applyDelegationStatus, getDelegationState } from './delegationStore.js'
 import { createBillingVerificationPresenter, createFreeTierChallengePresenter } from './gatewayBrowserLinks.js'
 import {
@@ -53,7 +54,7 @@ import type { GatewayEventHandlerContext, NoticeLevel } from './interfaces.js'
 import { applyControlSnapshot } from './loopStatus.js'
 import { getOverlayState, patchOverlayState, SENSITIVE_PROMPTS } from './overlayStore.js'
 import { takePastes } from './pasteStore.js'
-import { markBubbleShown, newlyStartedRows } from './pendingBubbles.js'
+import { markAdmissionPainted, markBubbleShown, newlyStartedRows } from './pendingBubbles.js'
 import { flashGoodVibes, flashPet } from './petFlashStore.js'
 import { forgetServerRequest } from './serverRequestStore.js'
 import { noteCanonicalCompletion } from './slash/canonicalSessionCommands.js'
@@ -690,6 +691,9 @@ function applySessionInfo(payload: unknown, { appendMessage, setHistoryItems, se
   // authority starts it, so it lands after the previous assistant reply.
   for (const started of newlyStartedRows(current?.pending_submissions, incoming.pending_submissions)) {
     markBubbleShown(started.input_id)
+    // A requeued correction deferred its bubble here (this client never painted it): the
+    // start paints it now, and the ticket closes so a replayed accepted frame cannot.
+    markAdmissionPainted(started.admission_id)
     // Submitted here: show it as it was typed, chips and their sections.
     const pastes = started.user ? takePastes(started.user) : undefined
     appendMessage({ role: 'user', text: pastes?.display ?? started.user, ...(pastes && { pastes: pastes.pastes }) })
@@ -1428,6 +1432,28 @@ export function createGatewayEventHandler(ctx: GatewayEventHandlerContext): (ev:
         applyControlSnapshot(sid, ev.payload?.control)
 
         return
+
+      case 'correction': {
+        // The authority's journaled fanout for an accepted steer/redirect (re-delivered to the
+        // submitter too, deduped by ticket). Only an ACCEPTED frame paints, and never one from a
+        // generation that already settled; a `requeued` frame just names the admission now
+        // owning the words.
+        const p = ev.payload
+        const current = getUiState().info
+
+        if (
+          p?.status === 'accepted' &&
+          typeof p.execution_generation === 'number' &&
+          typeof current?.execution_generation === 'number' &&
+          p.execution_generation < current.execution_generation
+        ) {
+          return
+        }
+
+        applyCorrectionFanout(p, appendMessage)
+
+        return
+      }
 
       case 'message.start':
         resetAgentsNudgeTurnState()

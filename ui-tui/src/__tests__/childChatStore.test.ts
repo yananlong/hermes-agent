@@ -341,6 +341,41 @@ describe('childChatStore', () => {
     expect(state.running).toBe(false)
   })
 
+  it('keeps polling a child that is not readable yet but still running', async () => {
+    registerChildChat('sa-queued')
+
+    let calls = 0
+    const client = {
+      request: vi.fn(async () => {
+        calls++
+
+        // The roster knows the child, but its own session does not exist yet (queued behind
+        // the concurrency cap): the read is unavailable while the child still runs.
+        if (calls === 1) {
+          return { available: false, next_cursor: null, reset: true, rows: [], running: true }
+        }
+
+        return {
+          available: true,
+          next_cursor: 'c1',
+          reset: true,
+          rows: [{ role: 'user', row_id: 1, text: 'queued task started' }],
+          running: true
+        }
+      })
+    }
+
+    await loadChildChat(client, 'sess', 'sa-queued')
+    // Not a dead end: the chat is still loading, so the view's poll keeps asking.
+    expect(getChildChat('sa-queued')!.status).toBe('loading')
+
+    await pollChildChat(client, 'sess', 'sa-queued')
+
+    const state = getChildChat('sa-queued')!
+    expect(state.status).toBe('ready')
+    expect(state.entries.map(entry => entry.text)).toEqual(['queued task started'])
+  })
+
   it('reports an unavailable child read and a failed read without corrupting state', async () => {
     registerChildChat('sa-1')
     const unavailable = {
@@ -412,5 +447,61 @@ describe('childChatStore', () => {
     expect(stripLiveCovered('abc', 'abc')).toBe('')
     expect(stripLiveCovered('abc', '')).toBe('abc')
     expect(stripLiveCovered('xyz', 'abc')).toBeNull()
+  })
+
+  it('fences a released chat’s in-flight page out of the reopened chat', async () => {
+    // A slow read for generation N resolves after the chat closed and reopened. The
+    // reopened chat is a NEW chat even under the same child id: its generation must
+    // not repeat N, or the old parent's rows populate it.
+    let release!: (value: unknown) => void
+    const slow = {
+      request: vi.fn(() => new Promise(resolve => {
+        release = resolve
+      }))
+    }
+
+    registerChildChat('sa-reopen')
+    const flight = loadChildChat(slow, 'sess', 'sa-reopen')
+    releaseChildChat('sa-reopen')
+    const reopened = registerChildChat('sa-reopen')
+
+    expect(reopened).toBeGreaterThan(1)
+
+    release({
+      available: true,
+      next_cursor: null,
+      reset: true,
+      rows: [{ role: 'user', row_id: 1, text: 'old-parent-transcript' }],
+      running: true
+    })
+    await flight
+
+    const state = getChildChat('sa-reopen')!
+    expect(state.generation).toBe(reopened)
+    expect(state.entries).toEqual([])
+    expect(state.status).toBe('loading')
+  })
+
+  it('renders a terminal tool result envelope as its readable output, not raw JSON', () => {
+    const entries = toChildChatEntries([
+      {
+        content: '{"output":"a\\nb\\n","exit_code":0,"error":null}',
+        name: 'terminal',
+        role: 'tool',
+        row_id: 1
+      }
+    ])
+
+    expect(entries[0]?.toolResult).toBe('a\nb\n')
+  })
+
+  it('keeps an error-only terminal envelope readable and leaves other JSON verbatim', () => {
+    const entries = toChildChatEntries([
+      { content: '{"output":"","exit_code":2,"error":"boom"}', name: 'terminal', role: 'tool', row_id: 1 },
+      { content: { ok: true, path: 'a.ts' }, name: 'read_file', role: 'tool', row_id: 2 }
+    ])
+
+    expect(entries[0]?.toolResult).toBe('boom\n[exit 2]')
+    expect(entries[1]?.toolResult).toBe('{\n  "ok": true,\n  "path": "a.ts"\n}')
   })
 })
