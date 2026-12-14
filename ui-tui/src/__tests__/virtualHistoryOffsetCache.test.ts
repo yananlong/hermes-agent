@@ -622,6 +622,35 @@ describe('useVirtualHistory offset cache reuse', () => {
     }
   })
 
+  it('jumps to mounted tail immediately after a manual scroll', async () => {
+    const items = Array.from({ length: 400 }, (_, index) => ({ height: 2, key: `item-${index}` }))
+    const expose = { current: null as Exposed | null }
+    const streams = makeStreams()
+    const instance = renderSync(React.createElement(Harness, { expose, items }), {
+      patchConsole: false,
+      stderr: streams.stderr,
+      stdin: streams.stdin,
+      stdout: streams.stdout
+    })
+
+    try {
+      await delay(30)
+      expose.current!.scroll!.scrollTo(5)
+      await delay(30)
+      expose.current!.scroll!.scrollToBottom()
+      await delay(150)
+
+      const { scroll, virtualHistory } = expose.current!
+      expect(scroll!.isSticky()).toBe(true)
+      expect(virtualHistory.end).toBe(items.length)
+      expect(viewportIsMounted(items, virtualHistory, scroll!)).toBe(true)
+      expect(scroll!.getScrollTop()).toBeGreaterThan(700)
+    } finally {
+      instance.unmount()
+      instance.cleanup()
+    }
+  })
+
   it('ignores stale reused offset-array entries after the item count shrinks', async () => {
     const beforeShrink = Array.from({ length: 1400 }, (_, index) => ({ height: 1, key: `old${index}` }))
     const afterShrink = Array.from({ length: MAX_HISTORY }, (_, index) => ({ height: 7, key: `new${index}` }))

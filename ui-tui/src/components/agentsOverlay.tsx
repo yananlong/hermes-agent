@@ -16,6 +16,7 @@ import {
 } from '../app/delegationStore.js'
 import { patchOverlayState } from '../app/overlayStore.js'
 import { type ProcessRow, useProcessRows } from '../app/processRoster.js'
+import { isTranscriptEndKey } from '../app/scroll.js'
 import { $spawnDiff, $spawnHistory, clearDiffPair, type SpawnSnapshot } from '../app/spawnHistoryStore.js'
 import { $uiState } from '../app/uiStore.js'
 import type { GatewayClient } from '../gatewayClient.js'
@@ -994,6 +995,10 @@ export function AgentsOverlay({ gw, initialHistoryIndex = 0, onClose, t }: Agent
 
       if (key.downArrow || ch === 'j') {
         return scrollDetail(2)
+      }
+
+      if (isTranscriptEndKey(ch, key)) {
+        return detailScrollRef.current?.scrollToBottom?.()
       }
 
       if (ch === 'g') {

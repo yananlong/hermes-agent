@@ -154,6 +154,43 @@ describe('agents overlay child chat', () => {
     }
   })
 
+  it('jumps to the end with Ctrl+Shift+G after scrolling to the start', async () => {
+    patchTurnState({ subagents: [liveChild('sa-live')] })
+    const rows = Array.from({ length: 80 }, (_, index) => ({
+      role: 'assistant',
+      row_id: index + 1,
+      text: `child transcript item ${String(index).padStart(2, '0')}`
+    }))
+    const gw = buildGateway({ transcript: { available: true, next_cursor: 'c1', reset: false, rows, running: false } })
+    const harness = await mount(gw, 20)
+
+    try {
+      await vi.waitFor(() => expect(harness.output()).toContain('Audit the sa-live wire contract'))
+      harness.stdin.write('\r')
+      await vi.waitFor(() => expect(harness.output()).toContain('child transcript item 79'))
+
+      const afterLoad = harness.output().length
+      harness.stdin.write('g')
+      await vi.waitFor(() => expect(harness.output().slice(afterLoad)).toContain('child transcript item 00'))
+
+      const afterOpening = harness.output().length
+      harness.stdin.write('\x1b[7;2u')
+      await vi.waitFor(() => expect(harness.output().slice(afterOpening)).toContain('child transcript item 79'))
+
+      const afterJump = harness.output().length
+      harness.stdin.write('g')
+      await vi.waitFor(() => expect(harness.output().slice(afterJump)).toContain('child transcript item 00'))
+
+      const afterTop = harness.output().length
+      harness.stdin.write('G')
+      await vi.waitFor(() => expect(harness.output().slice(afterTop)).toContain('child transcript item 79'))
+    } finally {
+      harness.view.unmount()
+      harness.view.cleanup()
+      releaseAllChildChats()
+    }
+  })
+
   it('renders the live reply and reasoning lanes before the child’s rows flush', async () => {
     patchTurnState({ subagents: [liveChild('sa-live')] })
     patchUiState({ showReasoning: true })

@@ -18,6 +18,15 @@ function parseOne(sequence: string): ParsedKey {
 }
 
 describe('enhanced keyboard modifier parsing', () => {
+  it('recognizes the Ctrl+Shift+G sequence emitted by tmux 3.2', () => {
+    const event = new InputEvent(parseOne('\u001b[7;2u'))
+
+    expect(event.key.ctrl).toBe(true)
+    expect(event.key.shift).toBe(true)
+    expect(event.input).toBe('g')
+    expect(event.isControlChord).toBe(true)
+  })
+
   it('detects modified Enter sequences for multiline composer shortcuts', () => {
     const shiftEnter = new InputEvent(parseOne('\u001b[13;2u'))
     const ctrlEnter = new InputEvent(parseOne('\u001b[13;5u'))
