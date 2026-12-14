@@ -209,3 +209,102 @@ def test_retry_repeats_the_same_collision_free_assignment():
 
     assert first == second
     assert len(set(first[0])) == 2
+
+
+# --- A pruned call's result versus a live call's *wire* id ------------------------------------
+#
+# ``test_an_orphaned_result_cannot_take_a_live_call_id`` covers one direction only: an orphan
+# whose *raw* id hashes onto a live call's id. The other direction is the mirror image and was
+# still open: the orphan's raw id is already a legal nine-character id that happens to be a live
+# call's wire id, so the pass-through branch kept it, and the request held two results carrying
+# the live call's id. Vibe resolves a result's tool by id alone, so it named the stray result
+# after the live call and the wrong output ran as it.
+
+
+def _live_call_plus_orphan(call_id: str, name: str, orphan_id: str):
+    """One live call, its own result, and a pruned call's result that spells ``orphan_id``."""
+    return [
+        {"role": "user", "content": "delegate and run"},
+        {"role": "assistant", "content": "", "tool_calls": [_call(call_id, name)]},
+        {"role": "tool", "content": f"pruned {name} payload", "tool_call_id": orphan_id},
+        {"role": "tool", "content": f"{name} output", "tool_call_id": call_id},
+    ]
+
+
+def test_an_orphan_result_spelling_a_live_calls_wire_id_is_not_passed_through():
+    """``call_foo`` maps to ``Ke3wpZxZr``; a stray result already spelling it must move aside."""
+    history = _live_call_plus_orphan("call_foo", "terminal", COLLIDING_LITERAL_ID)
+    call_ids, result_ids, _ = _wire_pairs(history)
+
+    assert call_ids == [COLLIDING_LITERAL_ID]
+    assert result_ids[1] == COLLIDING_LITERAL_ID
+    assert result_ids[0] != COLLIDING_LITERAL_ID
+    assert MISTRAL_ID.fullmatch(result_ids[0]), result_ids[0]
+    assert len(set(result_ids)) == 2
+
+
+def test_orphan_results_never_share_an_id_with_each_other():
+    """A legal id kept as itself is claimed too, so a later orphan's digest has to dodge it."""
+    history = [
+        {"role": "user", "content": "x"},
+        {"role": "assistant", "content": "", "tool_calls": [_call("call_bar", "read_file")]},
+        {"role": "tool", "content": "pruned but already legal", "tool_call_id": COLLIDING_LITERAL_ID},
+        {"role": "tool", "content": "pruned raw id", "tool_call_id": "call_foo"},
+    ]
+    call_ids, result_ids, _ = _wire_pairs(history)
+
+    assert call_ids == [_mistral_tool_id("call_bar")]
+    assert result_ids[0] == COLLIDING_LITERAL_ID
+    assert result_ids[1] != COLLIDING_LITERAL_ID
+    assert MISTRAL_ID.fullmatch(result_ids[1]), result_ids[1]
+    assert len(set(result_ids)) == 2
+
+
+def test_several_orphans_each_colliding_with_a_live_call_all_move_aside():
+    """Every stray result has to dodge every live id, not just the first collision found."""
+    terminal_id, read_id = _mistral_tool_id("call_foo"), _mistral_tool_id("call_bar")
+    history = [
+        {"role": "user", "content": "run both"},
+        {"role": "assistant", "content": "", "tool_calls": [
+            _call("call_foo", "terminal"), _call("call_bar", "read_file"),
+        ]},
+        {"role": "tool", "content": "stray terminal payload", "tool_call_id": terminal_id},
+        {"role": "tool", "content": "stray file payload", "tool_call_id": read_id},
+        {"role": "tool", "content": "terminal output", "tool_call_id": "call_foo"},
+        {"role": "tool", "content": "file output", "tool_call_id": "call_bar"},
+    ]
+    call_ids, result_ids, _ = _wire_pairs(history)
+
+    assert call_ids == [terminal_id, read_id]
+    assert result_ids[2:] == call_ids
+    assert set(result_ids[:2]).isdisjoint(call_ids), result_ids
+    assert all(MISTRAL_ID.fullmatch(result_id) for result_id in result_ids)
+    assert len(set(call_ids + result_ids)) == 4
+
+
+def test_orphan_collision_assignment_is_repeated_by_a_retry():
+    """Same request, same ids: a retry must not reshuffle a stray result onto the live call."""
+    history = _live_call_plus_orphan("call_foo", "terminal", COLLIDING_LITERAL_ID)
+    first = _wire_pairs(history)[:2]
+    second = _wire_pairs(history)[:2]
+
+    assert first == second
+    assert len(set(first[1])) == len(first[1])
+
+
+def test_orphan_collision_assignment_survives_the_next_tool_round():
+    """History is append-only: one more round may not move a mapping the prefix already sent."""
+    first_turn = _live_call_plus_orphan("call_foo", "terminal", COLLIDING_LITERAL_ID)
+    call_ids, result_ids, _ = _wire_pairs(first_turn)
+
+    grown = first_turn + [
+        {"role": "assistant", "content": "", "tool_calls": [_call("call_baz", "read_file")]},
+        {"role": "tool", "content": "data", "tool_call_id": "call_baz"},
+        {"role": "user", "content": "summarize"},
+    ]
+    grown_calls, grown_results, _ = _wire_pairs(grown)
+
+    assert grown_calls[:1] == call_ids
+    assert grown_results[:2] == result_ids
+    assert grown_results[2] == grown_calls[1]
+    assert len(set(grown_results)) == 3
