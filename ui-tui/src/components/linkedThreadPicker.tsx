@@ -131,7 +131,7 @@ export function LinkedThreadPicker({ gw, initialAgent, maxWidth, onCancel, onRes
       (sections ?? []).reduce<PickerRow[]>(
         (acc, section) =>
           section.readable
-            ? [...acc, ...section.threads.map(thread => ({ agent: section.agent, index: acc.length, thread }))]
+            ? [...acc, ...section.threads.map((thread, index) => ({ agent: section.agent, index: acc.length + index, thread }))]
             : acc,
         []
       ),
@@ -195,7 +195,7 @@ export function LinkedThreadPicker({ gw, initialAgent, maxWidth, onCancel, onRes
       return setIdx(current => Math.max(0, current - 1))
     }
 
-    if (key.downArrow) {
+    if (key.downArrow && rows.length > 0) {
       return setIdx(current => Math.min(rows.length - 1, current + 1))
     }
 

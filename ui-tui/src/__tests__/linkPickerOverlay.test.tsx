@@ -1,6 +1,7 @@
 import { PassThrough } from 'node:stream'
 
 import { renderSync } from '@hermes/ink'
+import { stripAnsi } from '@hermes/shared/ansi'
 import React from 'react'
 import { expect, it, vi } from 'vitest'
 
@@ -91,6 +92,73 @@ it('lists a readable agent, links the selected thread and resumes it', async () 
     )
     await vi.waitFor(() => expect(picker.onResume).toHaveBeenCalledWith('hermes-linked'))
     expect(picker.onCancel).not.toHaveBeenCalled()
+  } finally {
+    picker.instance.unmount()
+  }
+})
+
+it('shows exactly one cursor while moving between threads in the same and different stores', async () => {
+  const picker = mount(async (method: string) => {
+    if (method === 'session.foreign.status') {
+      return { agents: [agentRow('codex'), agentRow('claude'), agentRow('mistral', false, 'unavailable')], host: 'test' }
+    }
+    if (method === 'session.codex.list') {
+      return { next_cursor: null, threads: [
+        { id: 'first-codex', title: 'First Codex', updated_at: 3 },
+        { id: 'second-codex', title: 'Second Codex', updated_at: 2 }
+      ] }
+    }
+    if (method === 'session.claude.list') {
+      return { next_cursor: null, threads: [{ id: 'only-claude', title: 'Claude thread', updated_at: 1 }] }
+    }
+    if (method === 'session.claude.link') {
+      return { session_id: 'linked-claude' }
+    }
+    throw new Error(`unknown method: ${method}`)
+  })
+
+  try {
+    await vi.waitFor(() => expect(stripAnsi(picker.out.text)).toContain('▸ First Codex'))
+    expect(stripAnsi(picker.out.text)).not.toContain('▸ Second Codex')
+    expect(stripAnsi(picker.out.text)).not.toContain('▸ Claude thread')
+
+    picker.out.text = ''
+    picker.stdin.write('\u001B[B')
+    await vi.waitFor(() => expect(stripAnsi(picker.out.text)).toContain('▸ Second Codex'))
+    expect(stripAnsi(picker.out.text)).not.toContain('▸ First Codex')
+    expect(stripAnsi(picker.out.text)).not.toContain('▸ Claude thread')
+
+    picker.out.text = ''
+    picker.stdin.write('\u001B[B')
+    await vi.waitFor(() => expect(stripAnsi(picker.out.text)).toContain('▸ Claude thread'))
+    expect(stripAnsi(picker.out.text)).not.toContain('▸ Second Codex')
+    picker.stdin.write('\r')
+    await vi.waitFor(() => expect(picker.gw.request).toHaveBeenCalledWith('session.claude.link', { session_id: 'only-claude' }))
+    await vi.waitFor(() => expect(picker.onResume).toHaveBeenCalledWith('linked-claude'))
+  } finally {
+    picker.instance.unmount()
+  }
+})
+
+it('keeps the first session selected when down is pressed before the list loads', async () => {
+  let finishList!: (value: unknown) => void
+  const pendingList = new Promise(resolve => { finishList = resolve })
+  const picker = mount(async (method: string) => {
+    if (method === 'session.foreign.status') {
+      return { agents: [agentRow('codex'), agentRow('claude', false, 'unavailable'), agentRow('mistral', false, 'unavailable')], host: 'test' }
+    }
+    if (method === 'session.codex.list') {
+      return pendingList
+    }
+    throw new Error(`unknown method: ${method}`)
+  })
+
+  try {
+    await vi.waitFor(() => expect(picker.gw.request).toHaveBeenCalledWith('session.codex.list', { limit: 100 }))
+    picker.stdin.write('\u001B[B')
+    await new Promise(resolve => setImmediate(resolve))
+    finishList({ next_cursor: null, threads: [{ id: 'first-codex', title: 'First Codex', updated_at: 1 }] })
+    await vi.waitFor(() => expect(stripAnsi(picker.out.text)).toContain('▸ First Codex'))
   } finally {
     picker.instance.unmount()
   }
