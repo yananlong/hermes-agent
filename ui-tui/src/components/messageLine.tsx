@@ -1,6 +1,6 @@
 import { Ansi, Box, NoSelect, Text } from '@hermes/ink'
 import { hasAnsi, sanitizeAnsiForRender, stripAnsi } from '@hermes/shared/ansi'
-import { memo, useState } from 'react'
+import { memo, useEffect, useState } from 'react'
 
 import { TERMUX_TUI_MODE } from '../config/env.js'
 import { LONG_MSG } from '../config/limits.js'
@@ -11,10 +11,10 @@ import { userDisplay } from '../domain/messages.js'
 import { ROLE } from '../domain/roles.js'
 import { useT } from '../i18n/useT.js'
 import { transcriptBodyWidth, transcriptGutterWidth } from '../lib/inputMetrics.js'
-import { boundedLiveRenderText, compactPreview, isPasteBackedText } from '../lib/text.js'
+import { boundedLiveRenderText, compactPreview, formatToolCall, isPasteBackedText } from '../lib/text.js'
 import { type GaugeStyle, hasUsageGauge, splitUsageGaugeLine } from '../lib/usageGauge.js'
 import type { Theme } from '../theme.js'
-import type { ActiveTool, DetailsMode, Msg, SectionVisibility } from '../types.js'
+import type { ActiveTool, DetailsMode, LinkedToolActivity, Msg, SectionVisibility } from '../types.js'
 
 import { MessageImages } from './inlineImage.js'
 import { Md } from './markdown.js'
@@ -46,18 +46,89 @@ export const fmtMsgTimestamp = (createdAt: number | undefined): null | string =>
   return `[${hh}:${mm}]`
 }
 
-/** A linked Codex thread's tool row: already projected by the backend's display policy, so it is
- *  rendered verbatim rather than re-derived through the local tool-call formatter. */
-function LinkedHistoryToolRow({ theme, text }: { theme: Theme; text: string }) {
+/** A linked history tool call keeps its full data while showing a compact, expandable activity row. */
+function LinkedHistoryToolRow({
+  expandDetails,
+  showPreview,
+  theme,
+  tool
+}: {
+  expandDetails: boolean
+  showPreview: boolean
+  theme: Theme
+  tool: LinkedToolActivity
+}) {
+  const [expanded, setExpanded] = useState(expandDetails)
+
+  useEffect(() => setExpanded(expandDetails), [expandDetails])
+
+  const status = !tool.complete ? '?' : tool.error ? '✗' : tool.succeeded ? '✓' : '·'
+  const statusColor = tool.error ? theme.color.error : tool.succeeded ? theme.color.ok : theme.color.muted
+  const call = formatToolCall(tool.name, tool.context)
+  const preview = compactPreview(tool.result ?? '', 180)
+
   return (
-    <Box alignSelf="flex-start" borderColor={theme.color.muted} borderStyle="round" marginLeft={3} paddingX={1}>
-      <Text color={theme.color.muted}>{sanitizeAnsiForRender(text)}</Text>
+    <Box
+      alignSelf="flex-start"
+      borderColor={tool.error ? theme.color.error : theme.color.muted}
+      borderStyle="round"
+      flexDirection="column"
+      marginLeft={3}
+      paddingX={1}
+    >
+      <Box onClick={() => setExpanded(value => !value)}>
+        <Text color={statusColor}>
+          {expanded ? '▾ ' : '▸ '}⚙ {sanitizeAnsiForRender(call)} {status}
+        </Text>
+        <Text color={theme.color.muted} dim>
+          {`  ${expanded ? 'hide details' : 'click for details'}`}
+        </Text>
+      </Box>
+      {!expanded && showPreview && preview ? (
+        <Text color={theme.color.muted} wrap="wrap">
+          {`↳ ${sanitizeAnsiForRender(preview)}`}
+        </Text>
+      ) : null}
+      {expanded ? (
+        <Box flexDirection="column" marginLeft={2}>
+          {tool.args ? (
+            <Text color={theme.color.muted} wrap="wrap">
+              {`Arguments:\n${sanitizeAnsiForRender(tool.args)}`}
+            </Text>
+          ) : null}
+          {tool.result !== undefined ? (
+            <Text color={tool.error ? theme.color.error : theme.color.muted} wrap="wrap">
+              {`Result:\n${sanitizeAnsiForRender(tool.result) || '(no output)'}`}
+            </Text>
+          ) : null}
+          {!tool.complete ? (
+            <Text color={theme.color.muted} wrap="wrap">
+              Result is not present in this history window; outcome is unknown.
+            </Text>
+          ) : !tool.paired ? (
+            <Text color={theme.color.muted} wrap="wrap">
+              No matching tool call is present in this history window.
+            </Text>
+          ) : null}
+          {tool.truncated ? (
+            <Text color={theme.color.muted} wrap="wrap">
+              Result was truncated by the gateway.
+            </Text>
+          ) : null}
+        </Box>
+      ) : null}
     </Box>
   )
 }
 
 /** A completed tool result: a rounded dim box, one truncated line. */
-function ToolRow({ compact, cols, msg, theme, emptyLabel }: {
+function ToolRow({
+  compact,
+  cols,
+  msg,
+  theme,
+  emptyLabel
+}: {
   compact?: boolean
   cols: number
   msg: Msg
@@ -65,7 +136,13 @@ function ToolRow({ compact, cols, msg, theme, emptyLabel }: {
   emptyLabel: string
 }) {
   if (msg.linkedHistory) {
-    return <LinkedHistoryToolRow text={msg.text} theme={theme} />
+    return (
+      <Box alignSelf="flex-start" borderColor={theme.color.muted} borderStyle="round" marginLeft={3} paddingX={1}>
+        <Text color={theme.color.muted} wrap="truncate-end">
+          {sanitizeAnsiForRender(msg.text)}
+        </Text>
+      </Box>
+    )
   }
   const maxChars = Math.max(24, cols - 14)
   const stripped = hasAnsi(msg.text) ? stripAnsi(msg.text) : msg.text
@@ -170,6 +247,17 @@ export const MessageLine = memo(function MessageLine({
   }
 
   if (msg.role === 'tool') {
+    if (msg.linkedTool) {
+      return toolsMode === 'hidden' ? null : (
+        <LinkedHistoryToolRow
+          expandDetails={toolsMode === 'expanded' && (detailsModeCommandOverride || sections?.tools === 'expanded')}
+          showPreview={toolsMode === 'expanded'}
+          theme={t}
+          tool={msg.linkedTool}
+        />
+      )
+    }
+
     return <ToolRow cols={cols} compact={compact} emptyLabel={T.emptyToolResult} msg={msg} theme={t} />
   }
 

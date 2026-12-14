@@ -235,6 +235,110 @@ describe('MessageLine', () => {
     expect(rendered).toContain('step one')
     expect(rendered).toContain('step two')
   })
+
+  it('renders linked native tool history as readable activity with a result preview', () => {
+    const stdout = new PassThrough()
+    const stdin = new PassThrough()
+    const stderr = new PassThrough()
+    let output = ''
+
+    Object.assign(stdout, { columns: 100, isTTY: false, rows: 24 })
+    Object.assign(stdin, { isTTY: false })
+    Object.assign(stderr, { isTTY: false })
+    stdout.on('data', chunk => {
+      output += chunk.toString()
+    })
+
+    const instance = renderSync(
+      React.createElement(MessageLine, {
+        cols: 100,
+        msg: {
+          linkedHistory: true,
+          linkedTool: {
+            args: '{\n  "command": "rg hello src"\n}',
+            callId: 'call-1',
+            complete: true,
+            context: 'rg hello src',
+            name: 'exec_command',
+            paired: true,
+            result: 'src/app.ts: hello\n',
+            succeeded: true
+          },
+          role: 'tool',
+          text: 'Exec Command("rg hello src")'
+        },
+        t: DEFAULT_THEME
+      }),
+      {
+        patchConsole: false,
+        stderr: stderr as unknown as NodeJS.WriteStream,
+        stdin: stdin as unknown as NodeJS.ReadStream,
+        stdout: stdout as unknown as NodeJS.WriteStream
+      }
+    )
+
+    instance.unmount()
+    instance.cleanup()
+
+    const rendered = stripAnsi(output)
+
+    expect(rendered).toContain('Exec Command("rg hello src")')
+    expect(rendered).toContain('src/app.ts: hello')
+    expect(rendered).toContain('click for details')
+    expect(rendered).not.toContain('Arguments:')
+    expect(rendered).not.toContain('"exit_code"')
+  })
+
+  it('shows full linked tool details when the tools section is explicitly expanded', () => {
+    const stdout = new PassThrough()
+    const stdin = new PassThrough()
+    const stderr = new PassThrough()
+    let output = ''
+
+    Object.assign(stdout, { columns: 100, isTTY: false, rows: 24 })
+    Object.assign(stdin, { isTTY: false })
+    Object.assign(stderr, { isTTY: false })
+    stdout.on('data', chunk => {
+      output += chunk.toString()
+    })
+
+    const instance = renderSync(
+      React.createElement(MessageLine, {
+        cols: 100,
+        sections: { tools: 'expanded' },
+        msg: {
+          linkedHistory: true,
+          linkedTool: {
+            args: '{\n  "command": "rg hello src"\n}',
+            complete: true,
+            context: 'rg hello src',
+            name: 'exec_command',
+            paired: true,
+            result: 'first line\nfull result marker',
+            succeeded: true
+          },
+          role: 'tool',
+          text: 'Exec Command("rg hello src")'
+        },
+        t: DEFAULT_THEME
+      }),
+      {
+        patchConsole: false,
+        stderr: stderr as unknown as NodeJS.WriteStream,
+        stdin: stdin as unknown as NodeJS.ReadStream,
+        stdout: stdout as unknown as NodeJS.WriteStream
+      }
+    )
+
+    instance.unmount()
+    instance.cleanup()
+
+    const rendered = stripAnsi(output)
+
+    expect(rendered).toContain('Arguments:')
+    expect(rendered).toContain('"command": "rg hello src"')
+    expect(rendered).toContain('full result marker')
+  })
 })
 
 describe('upsert', () => {
