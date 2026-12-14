@@ -34,7 +34,7 @@ The packaged `vibe-acp-local` launcher finds the Python interpreter from the ins
 
 ## Structured request contract
 
-The child supports text messages, assistant function calls and tool results, JSON Schema function definitions, Chat Completions `tool_choice`, temperature, output-token limits, reasoning effort, streaming deltas, and Vibe's reported token usage. Images, audio, redacted reasoning, legacy function calls, and malformed tool calls are rejected before inference; the adapter does not flatten or silently omit them.
+The child supports text messages, assistant function calls and tool results, JSON Schema function definitions, Chat Completions `tool_choice`, temperature, output-token limits, reasoning effort, streaming deltas, and Vibe's reported token usage. Images, audio, redacted reasoning, legacy function calls, and malformed tool calls — a call id repeated, a result that names no call in the history, a second result for one call — are rejected before inference; the adapter does not flatten or silently omit them.
 
 Model and reasoning picks go through ACP's session config options. The child patches Vibe's model-write seam to always send `session_only=True`, then confirms the selected model and effort in the live session and active Unified Harness route before calling the backend. Unsupported model or effort values fail closed. Hermes and Vibe retain separate tool loops: the extension calls Vibe 3's structured `execute_completion` directly, never its agent loop or dispatcher.
 

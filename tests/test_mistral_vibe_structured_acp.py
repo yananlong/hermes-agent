@@ -623,6 +623,60 @@ def test_wire_rejects_duplicate_tool_call_ids_instead_of_overwriting_the_first_n
         normalized_messages(history)
 
 
+def test_wire_rejects_a_second_result_for_one_call():
+    """One call has one outcome: a duplicated result id hands the model two, one mislabelled.
+
+    This is what a wire id collision looks like by the time it reaches the provider — two
+    results carrying the live call's id. Vibe matches results to calls by id alone, so
+    neither the model nor the adapter can tell which output belongs to the call.
+    """
+    _plugin_package()
+    from hermes_vibe_acp.wire import UnsupportedPayload, normalized_messages
+
+    history = [
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "Ke3wpZxZr", "type": "function", "function": {"name": "terminal", "arguments": "{}"}},
+        ]},
+        {"role": "tool", "tool_call_id": "Ke3wpZxZr", "content": "pruned delegate payload"},
+        {"role": "tool", "tool_call_id": "Ke3wpZxZr", "content": "terminal output"},
+    ]
+    with pytest.raises(UnsupportedPayload, match="more than once"):
+        normalized_messages(history)
+
+
+def test_wire_rejects_a_result_whose_call_is_missing_even_when_it_names_its_tool():
+    """``name`` cannot stand in for the call: a result no call asked for is unrepresentable."""
+    _plugin_package()
+    from hermes_vibe_acp.wire import UnsupportedPayload, normalized_messages
+
+    history = [
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "Ke3wpZxZr", "type": "function", "function": {"name": "terminal", "arguments": "{}"}},
+        ]},
+        {"role": "tool", "name": "delegate_task", "tool_call_id": "q3EMKEkSB", "content": "pruned"},
+        {"role": "tool", "tool_call_id": "Ke3wpZxZr", "content": "terminal output"},
+    ]
+    with pytest.raises(UnsupportedPayload, match="no matching assistant tool call"):
+        normalized_messages(history)
+
+
+def test_wire_keeps_one_result_per_distinct_call():
+    """The refusals are narrow: distinct calls keep their own results, named or not."""
+    _plugin_package()
+    from hermes_vibe_acp.wire import normalized_messages
+
+    history = [
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "call-one", "type": "function", "function": {"name": "terminal", "arguments": "{}"}},
+            {"id": "call-two", "type": "function", "function": {"name": "read_file", "arguments": "{}"}},
+        ]},
+        {"role": "tool", "tool_call_id": "call-one", "content": "out"},
+        {"role": "tool", "name": "read_file", "tool_call_id": "call-two", "content": "data"},
+    ]
+    results = [(row["tool_call_id"], row["name"]) for row in normalized_messages(history) if row["role"] == "tool"]
+    assert results == [("call-one", "terminal"), ("call-two", "read_file")]
+
+
 def test_real_vibe_child_does_not_require_native_package_in_hermes_parent(tmp_path: Path, monkeypatch):
     if not VIBE_BINARY:
         pytest.skip("vibe-acp executable is not on PATH")

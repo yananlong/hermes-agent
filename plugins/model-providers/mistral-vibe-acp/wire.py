@@ -79,6 +79,7 @@ def normalized_messages(rows: list[Any]) -> list[dict[str, Any]]:
     """Validate in Hermes and describe the Vibe messages using plain JSON values."""
     out: list[dict[str, Any]] = []
     call_names: dict[str, str] = {}
+    result_ids: set[str] = set()
     for index, raw_row in enumerate(rows):
         row = _mapping(raw_row, f"message {index}")
         role = row.get("role")
@@ -133,31 +134,45 @@ def normalized_messages(rows: list[Any]) -> list[dict[str, Any]]:
                 parts.append({"type": "text", "text": ""})
             out.append({"role": "assistant", "content": parts})
         elif role == "tool":
-            _reject_fields(
-                row,
-                {"role", "content", "name", "tool_call_id", "is_error"},
-                "tool result",
-            )
-            call_id = row.get("tool_call_id")
-            if not isinstance(call_id, str) or not call_id:
-                raise UnsupportedPayload("Tool results require a tool_call_id")
-            if "is_error" in row and not isinstance(row["is_error"], bool):
-                raise UnsupportedPayload("Tool result is_error must be a boolean")
-            name = row.get("name") or call_names.get(call_id)
-            if not isinstance(name, str) or not name:
-                raise UnsupportedPayload(f"Tool result {call_id!r} has no matching assistant tool call")
-            if call_id in call_names and name != call_names[call_id]:
-                raise UnsupportedPayload(f"Tool result {call_id!r} names a different function than its call")
-            out.append({
-                "role": "tool", "tool_call_id": call_id, "name": name,
-                "outcome": "failure" if row.get("is_error") is True else "success",
-                "content": [{"type": "text", "text": _text(content, "tool result")}],
-            })
+            out.append(_tool_result(row, content, call_names, result_ids))
         else:
             raise UnsupportedPayload(f"Unsupported Hermes message role: {role!r}")
     if not out:
         raise UnsupportedPayload("Hermes request has no messages")
     return out
+
+
+def _tool_result(
+    row: Mapping[str, Any], content: Any, call_names: dict[str, str], result_ids: set[str],
+) -> dict[str, Any]:
+    """One validated tool result, paired with the single call in this history that asked for it.
+
+    Vibe matches a result to a call by id alone, so the id has to name a call here and name it
+    only once. Both refusals matter: a result the history never asked for (a pruned call, or a
+    wire id that hashed onto nothing) would reach the model as some live call's output, and a
+    second result for one call hands it two outcomes with no way to tell which is authoritative.
+    A host-supplied ``name`` cannot stand in for the missing call — that is exactly how the
+    stray result used to be adopted by the live call it collided with.
+    """
+    _reject_fields(row, {"role", "content", "name", "tool_call_id", "is_error"}, "tool result")
+    call_id = row.get("tool_call_id")
+    if not isinstance(call_id, str) or not call_id:
+        raise UnsupportedPayload("Tool results require a tool_call_id")
+    if "is_error" in row and not isinstance(row["is_error"], bool):
+        raise UnsupportedPayload("Tool result is_error must be a boolean")
+    if call_id not in call_names:
+        raise UnsupportedPayload(f"Tool result {call_id!r} has no matching assistant tool call")
+    if call_id in result_ids:
+        raise UnsupportedPayload(f"Tool result id {call_id!r} appears more than once in the history")
+    name = row.get("name")
+    if name and name != call_names[call_id]:
+        raise UnsupportedPayload(f"Tool result {call_id!r} names a different function than its call")
+    result_ids.add(call_id)
+    return {
+        "role": "tool", "tool_call_id": call_id, "name": call_names[call_id],
+        "outcome": "failure" if row.get("is_error") is True else "success",
+        "content": [{"type": "text", "text": _text(content, "tool result")}],
+    }
 
 
 def messages_to_vibe(rows: list[Any]) -> list[Any]:

@@ -55,7 +55,7 @@ Do not copy it into the Hermes source tree's `plugins/model-providers/`: bundled
 hermes chat --provider mistral-vibe-acp --model mistral-large-4-0
 ```
 
-`hermes model` also lists it as **Mistral Vibe (structured ACP)**, and the model picker reads the model list Vibe itself offers over ACP. The provider accepts text messages, JSON Schema function definitions, `tool_choice`, temperature, output-token limits, reasoning effort and streaming; images, audio, redacted reasoning and malformed tool calls are rejected before inference instead of being silently dropped.
+`hermes model` also lists it as **Mistral Vibe (structured ACP)**, and the model picker reads the model list Vibe itself offers over ACP. The provider accepts text messages, JSON Schema function definitions, `tool_choice`, temperature, output-token limits, reasoning effort and streaming; images, audio, redacted reasoning and malformed tool calls — a call id repeated, a result that names no call in the history, a second result for one call — are rejected before inference instead of being silently dropped.
 
 Vibe's extension only completes on its Mistral backend, so every alias this route offers — including `deepseek-…` and `zai-…` ids — is executed through Mistral's API. Mistral accepts only a nine-character alphanumeric tool-call id, so the profile declares the backend (`requires_mistral_tool_ids`) and Hermes rewrites the id on the outgoing copy while keeping each call paired with its tool result. Hermes still executes every call; the id a model returns is the id Hermes records and replays.
 
