@@ -165,9 +165,26 @@ export interface PasteSection {
   text: string
 }
 
+/** A linked native tool call with its redacted arguments and paired result, when available. */
+export interface LinkedToolActivity {
+  args?: string
+  callId?: string
+  complete: boolean
+  context: string
+  error?: boolean
+  exitCode?: number
+  name: string
+  paired: boolean
+  result?: string
+  succeeded?: boolean
+  truncated?: boolean
+}
+
 export interface Msg {
   /** Display-only rows owned by the linked native-history window. */
   linkedHistory?: boolean
+  /** Structured detail for a tool activity projected from linked native history. */
+  linkedTool?: LinkedToolActivity
   info?: SessionInfo
   kind?: 'diff' | 'event' | 'image' | 'intro' | 'panel' | 'slash' | 'trail'
   // Local image paths shown inline under the row: a user turn's attachments,

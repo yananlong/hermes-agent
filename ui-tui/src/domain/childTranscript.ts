@@ -49,8 +49,15 @@ const assistantReasoning = (row: ChildTranscriptRow): string | undefined => {
 
 /** A terminal tool's stored result envelope (`{"output", "exit_code", "error"}`,
  *  `tools/terminal_tool_result.py` / `terminal_tool._error_json`). Its raw JSON is a
- *  protocol body, not something a reader wants to see: the child chat shows the output. */
-const terminalEnvelopeText = (value: unknown): string | undefined => {
+ *  protocol body, not something a reader wants to see: show output and status details. */
+export interface ToolResultDetails {
+  error?: boolean
+  exitCode?: number
+  succeeded?: boolean
+  text?: string
+}
+
+const terminalEnvelope = (value: unknown): ToolResultDetails | undefined => {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     return undefined
   }
@@ -71,30 +78,144 @@ const terminalEnvelopeText = (value: unknown): string | undefined => {
 
   if (error && !record.output.includes(error)) {
     parts.push(error)
+  } else if (record.error != null && record.error !== false && typeof record.error !== 'string') {
+    parts.push(`error: ${JSON.stringify(record.error, null, 2) ?? String(record.error)}`)
   }
 
   const exit = record.exit_code
+  const exitCode = typeof exit === 'number' && Number.isFinite(exit) ? exit : undefined
 
-  if (typeof exit === 'number' && Number.isFinite(exit) && exit !== 0) {
-    parts.push(`[exit ${exit}]`)
+  if (exitCode !== undefined && exitCode !== 0) {
+    parts.push(`[exit ${exitCode}]`)
+  } else if (exitCode === undefined && record.exit_code != null) {
+    parts.push(`exit code: ${String(record.exit_code)}`)
   }
 
-  return parts.length ? parts.join('\n') : undefined
+  for (const [key, extra] of Object.entries(record)) {
+    if (key === 'output' || key === 'error' || key === 'exit_code' || extra == null || extra === '') {
+      continue
+    }
+
+    const label = key.replaceAll('_', ' ')
+    let text: string
+
+    try {
+      text = typeof extra === 'string' ? extra : (JSON.stringify(extra, null, 2) ?? String(extra))
+    } catch {
+      text = String(extra)
+    }
+
+    parts.push(`${label}: ${text}`)
+  }
+
+  const status = typeof record.status === 'string' ? record.status.toLowerCase() : ''
+  const hasError = typeof record.error === 'string' ? error.length > 0 : Boolean(record.error)
+  const explainedExit = typeof record.exit_code_meaning === 'string' && record.exit_code_meaning.trim().length > 0
+  const failed =
+    hasError ||
+    (exitCode !== undefined && exitCode !== 0 && !explainedExit) ||
+    ['error', 'failed', 'blocked'].includes(status)
+
+  return {
+    ...(exitCode !== undefined && { exitCode }),
+    ...(failed && { error: true }),
+    ...(exitCode !== undefined && { succeeded: exitCode === 0 && !failed }),
+    text: parts.join('\n')
+  }
+}
+
+const RESULT_METADATA_LABELS: Record<string, string> = {
+  _meta: 'Result metadata',
+  structuredContent: 'Structured result'
+}
+
+const isTextBlock = (block: unknown): block is Record<string, unknown> =>
+  Boolean(block && typeof block === 'object' && !Array.isArray(block)) &&
+  (block as Record<string, unknown>).type === 'text' &&
+  typeof (block as Record<string, unknown>).text === 'string'
+
+const typedTextResult = (value: unknown): ToolResultDetails | undefined => {
+  const record =
+    value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined
+  const candidates: { blocks: unknown[]; source?: string }[] = []
+
+  if (Array.isArray(value)) {
+    candidates.push({ blocks: value })
+  } else if (record) {
+    if (Array.isArray(record.content)) {
+      candidates.push({ blocks: record.content, source: 'content' })
+    }
+
+    if (Array.isArray(record.output)) {
+      candidates.push({ blocks: record.output, source: 'output' })
+    }
+
+    if (isTextBlock(record)) {
+      candidates.push({ blocks: [record], source: 'direct' })
+    }
+  }
+
+  const candidate = candidates.find(({ blocks }) => blocks.some(isTextBlock))
+
+  if (!candidate) {
+    return undefined
+  }
+
+  const { blocks, source } = candidate
+  const textBlocks = blocks.filter(isTextBlock)
+
+  const parts = textBlocks.map(block => String(block.text))
+  const additionalBlocks = blocks.filter(block => !textBlocks.includes(block as Record<string, unknown>))
+
+  if (additionalBlocks.length) {
+    parts.push(`Additional content:\n${JSON.stringify(additionalBlocks, null, 2) ?? String(additionalBlocks)}`)
+  }
+
+  for (const block of textBlocks) {
+    const annotations = Object.fromEntries(Object.entries(block).filter(([key]) => key !== 'type' && key !== 'text'))
+
+    if (Object.keys(annotations).length) {
+      parts.push(`Text metadata:\n${JSON.stringify(annotations, null, 2)}`)
+    }
+  }
+
+  if (record) {
+    for (const [key, metadata] of Object.entries(record)) {
+      if (
+        key === source ||
+        key === 'isError' ||
+        key === 'is_error' ||
+        (source === 'direct' && (key === 'type' || key === 'text' || key === 'annotations')) ||
+        metadata == null
+      ) {
+        continue
+      }
+
+      const label = RESULT_METADATA_LABELS[key] ?? `${key.replace(/([A-Z])/g, ' $1').replaceAll('_', ' ')}: `
+      const body = typeof metadata === 'string' ? metadata : (JSON.stringify(metadata, null, 2) ?? String(metadata))
+      parts.push(`${label}${label.endsWith(': ') ? '' : ':'}\n${body}`)
+    }
+  }
+
+  const error = record?.isError === true || record?.is_error === true || Boolean(record?.error)
+
+  return { ...(error && { error: true, succeeded: false }), text: parts.join('\n') }
 }
 
 /** A tool result body the chat can show. The gateway's child read already
  * redacts and bounds it (`include_tool_results`); non-text content shapes ride
  * as their JSON form so the chat never renders `[object Object]`. A terminal
  * envelope is unwrapped to its readable output first. */
-export const toolResultText = (content: unknown): string | undefined => {
+export const toolResultDetails = (content: unknown): ToolResultDetails => {
   if (typeof content === 'string') {
     if (!content.length) {
-      return undefined
+      return {}
     }
 
     // Stored tool content is usually the tool's JSON result string.
     try {
-      const readable = terminalEnvelopeText(JSON.parse(content))
+      const parsed = JSON.parse(content)
+      const readable = terminalEnvelope(parsed) ?? typedTextResult(parsed)
 
       if (readable !== undefined) {
         return readable
@@ -103,27 +224,31 @@ export const toolResultText = (content: unknown): string | undefined => {
       // Not JSON: it is the tool's own text output.
     }
 
-    return content
+    return { text: content }
   }
 
-  const readable = terminalEnvelopeText(content)
+  const readable = terminalEnvelope(content) ?? typedTextResult(content)
 
   if (readable !== undefined) {
     return readable
   }
 
   if (content == null) {
-    return undefined
+    return {}
   }
 
   try {
     const asJson = JSON.stringify(content, null, 2)
 
-    return asJson && asJson !== '""' ? asJson : undefined
+    return asJson && asJson !== '""' ? { text: asJson } : {}
   } catch {
-    return undefined
+    return { text: String(content) }
   }
 }
+
+/** A tool result body the chat can show. Terminal envelopes are unwrapped without
+ * treating an empty successful command as its raw protocol JSON. */
+export const toolResultText = (content: unknown): string | undefined => toolResultDetails(content).text
 
 const toToolEntry = (r: ChildTranscriptRow, id: string, createdAt?: number): ChildChatEntry => ({
   createdAt,
@@ -145,7 +270,9 @@ const toMessageEntry = (r: ChildTranscriptRow, id: string, createdAt?: number): 
     const reasoning = assistantReasoning(r)
 
     // Keep reasoning-only responses: the child thought without replying.
-    return text || reasoning ? { createdAt, id, reasoning, role: 'assistant', text, truncated: Boolean(r.truncated) } : null
+    return text || reasoning
+      ? { createdAt, id, reasoning, role: 'assistant', text, truncated: Boolean(r.truncated) }
+      : null
   }
 
   // Hidden scaffolding rows (display_kind 'hidden', [System: markers) are already filtered

@@ -498,10 +498,12 @@ describe('childChatStore', () => {
   it('keeps an error-only terminal envelope readable and leaves other JSON verbatim', () => {
     const entries = toChildChatEntries([
       { content: '{"output":"","exit_code":2,"error":"boom"}', name: 'terminal', role: 'tool', row_id: 1 },
-      { content: { ok: true, path: 'a.ts' }, name: 'read_file', role: 'tool', row_id: 2 }
+      { content: { ok: true, path: 'a.ts' }, name: 'read_file', role: 'tool', row_id: 2 },
+      { content: '{"output":"","exit_code":0,"error":null}', name: 'terminal', role: 'tool', row_id: 3 }
     ])
 
     expect(entries[0]?.toolResult).toBe('boom\n[exit 2]')
     expect(entries[1]?.toolResult).toBe('{\n  "ok": true,\n  "path": "a.ts"\n}')
+    expect(entries[2]?.toolResult).toBe('')
   })
 })
