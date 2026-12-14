@@ -557,3 +557,196 @@ def test_text_only_reset_without_a_hook_continues_when_only_reasoning_was_shown(
     assert message.content == "final text"
     assert message.reasoning_content == "pane thought  more thought"
     assert reasoning == ["pane thought ", " more thought"]
+
+
+# ── the asynchronous auxiliary aggregator honours the same withdrawal ───────────────────
+#
+# The sync aggregator applies a withdrawal through ``consume_chat_stream``; the async twin must
+# apply the identical rule. These drive the REAL async aggregator with a real event loop, so a
+# consumer that drops the reset (printing ``withdrawn final``) fails here.
+
+
+class _AsyncChunks:
+    """Async chunk iterator exposing ``close`` like an SDK stream (one-shot, records the close)."""
+
+    def __init__(self, items):
+        self._items = list(items)
+        self.closed = 0
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if not self._items:
+            raise StopAsyncIteration
+        return self._items.pop(0)
+
+    def close(self):
+        self.closed += 1
+
+
+class _ACloseOnlyChunks:
+    """Async-only stream: ``_close_chunk_stream(..., allow_aclose=True)`` must await ``aclose``."""
+
+    def __init__(self, items):
+        self._items = list(items)
+        self.closed = 0
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if not self._items:
+            raise StopAsyncIteration
+        return self._items.pop(0)
+
+    async def aclose(self):
+        self.closed += 1
+
+
+def _aggregate_async(chunks):
+    import asyncio
+
+    from agent.auxiliary_client import _aggregate_chat_stream_async
+
+    return asyncio.run(_aggregate_chat_stream_async(chunks, model="m"))
+
+
+def test_async_aux_aggregator_honours_a_withdrawal():
+    """The reported defect: a reset between two content chunks must leave only the restatement."""
+    stream = _AsyncChunks([
+        _chunk(content="withdrawn "),
+        build_stream_reset_chunk("m", message_id="message-1"),
+        _chunk(content="final"),
+    ])
+    response = _aggregate_async(stream)
+    assert response.choices[0].message.content == "final"
+    assert stream.closed == 1
+
+
+def test_async_aux_aggregator_matches_the_sync_aggregator():
+    """Same frames through both wires: the aggregated message cannot depend on sync vs async."""
+    from agent.auxiliary_client import _aggregate_chat_stream
+
+    frames = [
+        _chunk(content="withdrawn ", reasoning="withdrawn reason "),
+        build_stream_reset_chunk("m", message_id="message-1"),
+        _chunk(content="final", reasoning="final reason", finish="stop"),
+    ]
+    sync_message = _aggregate_chat_stream(iter(frames), model="m").choices[0].message
+    async_message = _aggregate_async(_AsyncChunks(frames)).choices[0].message
+    assert async_message.content == sync_message.content == "final"
+    assert async_message.reasoning == sync_message.reasoning == "final reason"
+
+
+def test_async_aux_aggregator_honours_reset_scopes():
+    kept = _aggregate_async(_AsyncChunks([
+        _chunk(content="kept text ", reasoning="withdrawn reason "),
+        _scoped_reset(scopes=("reasoning",)),
+        _chunk(reasoning="final reason"),
+    ]))
+    assert kept.choices[0].message.content == "kept text "
+    assert kept.choices[0].message.reasoning == "final reason"
+
+    reasoned = _aggregate_async(_AsyncChunks([
+        _chunk(content="withdrawn text ", reasoning="kept reason "),
+        _scoped_reset(scopes=("text",)),
+        _chunk(content="final text"),
+    ]))
+    assert reasoned.choices[0].message.content == "final text"
+    assert reasoned.choices[0].message.reasoning == "kept reason "
+
+
+def test_async_aux_aggregator_refuses_a_reset_after_a_tool_call():
+    """The sync refusal (a tool call cannot be un-executed) must be the async refusal too."""
+    from agent.auxiliary_client import _aggregate_chat_stream
+
+    frames = [
+        _chunk(tool_calls=[SimpleNamespace(
+            index=0, id="call-1", function=SimpleNamespace(name="terminal", arguments="{}"),
+        )]),
+        build_stream_reset_chunk("m", message_id="message-1"),
+        _chunk(content="restated"),
+    ]
+    with pytest.raises(StreamResetError) as sync_exc:
+        _aggregate_chat_stream(iter(frames), model="m")
+    stream = _AsyncChunks(frames)
+    returned = None
+    with pytest.raises(StreamResetError) as async_exc:
+        returned = _aggregate_async(stream)
+    assert returned is None, "a refused withdrawal must not return a response carrying the tool call"
+    assert str(async_exc.value) == str(sync_exc.value)
+    assert "tool call" in str(async_exc.value)
+    assert stream.closed == 1
+
+
+def test_async_aux_aggregator_drops_withdrawn_usage_and_keeps_post_reset_usage():
+    response = _aggregate_async(_AsyncChunks([
+        _chunk(content="withdrawn", usage=SimpleNamespace(total_tokens=99)),
+        build_stream_reset_chunk("m", message_id="message-1"),
+        _chunk(content="final", usage=SimpleNamespace(total_tokens=42)),
+    ]))
+    assert response.choices[0].message.content == "final"
+    assert response.usage.total_tokens == 42, "only the restated attempt's usage is billed"
+
+    no_post_usage = _aggregate_async(_AsyncChunks([
+        _chunk(content="withdrawn", usage=SimpleNamespace(total_tokens=99)),
+        build_stream_reset_chunk("m", message_id="message-1"),
+        _chunk(content="final"),
+    ]))
+    assert no_post_usage.usage is None, "the withdrawn attempt's usage must not be billed"
+
+
+def test_async_aux_aggregator_handles_two_resets_in_a_row():
+    response = _aggregate_async(_AsyncChunks([
+        _chunk(content="withdrawn one "),
+        build_stream_reset_chunk("m", message_id="message-1"),
+        _chunk(content="withdrawn two "),
+        build_stream_reset_chunk("m", message_id="message-2"),
+        _chunk(content="final", finish="stop"),
+    ]))
+    assert response.choices[0].message.content == "final"
+    assert response.choices[0].finish_reason == "stop"
+
+
+def test_async_aux_aggregator_without_a_reset_is_unchanged():
+    tool_call = SimpleNamespace(
+        index=0, id="call-9", function=SimpleNamespace(name="lookup", arguments='{"q":"x"}'),
+    )
+    usage = SimpleNamespace(total_tokens=7)
+    response = _aggregate_async(_AsyncChunks([
+        _chunk(content="part1 ", reasoning="thought "),
+        _chunk(tool_calls=[tool_call]),
+        _chunk(content="part2", finish="tool_calls", usage=usage),
+    ]))
+    message = response.choices[0].message
+    assert message.content == "part1 part2"
+    assert message.reasoning == "thought "
+    assert message.tool_calls[0].function.name == "lookup"
+    assert message.tool_calls[0].function.arguments == '{"q":"x"}'
+    assert response.choices[0].finish_reason == "tool_calls"
+    assert response.usage.total_tokens == 7
+
+
+def test_async_aux_aggregator_closes_the_stream_on_every_path():
+    normal = _AsyncChunks([_chunk(content="ok", finish="stop")])
+    _aggregate_async(normal)
+    assert normal.closed == 1
+
+    aclose_only = _ACloseOnlyChunks([
+        _chunk(content="withdrawn "),
+        build_stream_reset_chunk("m", message_id="message-1"),
+        _chunk(content="final"),
+    ])
+    _aggregate_async(aclose_only)
+    assert aclose_only.closed == 1
+
+    refusing = _ACloseOnlyChunks([
+        _chunk(tool_calls=[SimpleNamespace(
+            index=0, id="call-1", function=SimpleNamespace(name="terminal", arguments="{}"),
+        )]),
+        build_stream_reset_chunk("m", message_id="message-1"),
+    ])
+    with pytest.raises(StreamResetError):
+        _aggregate_async(refusing)
+    assert refusing.closed == 1, "a refused withdrawal must still close the stream"

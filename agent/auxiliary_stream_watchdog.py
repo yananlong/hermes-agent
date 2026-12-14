@@ -16,7 +16,7 @@ from types import SimpleNamespace
 from typing import Any, Optional
 
 from agent.sleep_clock import awake_seconds
-from agent.stream_reset import reset_aux_stream_attempt
+from agent.auxiliary_stream_consume import consume_aux_stream_frame
 
 
 def _stream_socket(stream: Any) -> Any:
@@ -165,16 +165,12 @@ def consume_chat_stream(chunks: Any, acc: Any, no_progress: Optional[tuple[float
     usage) in hand a stall is teardown, so the completed response and its billed usage are kept."""
     if not no_progress:
         for chunk in chunks:
-            if reset_aux_stream_attempt(acc, chunk):
-                continue
-            acc.feed(chunk)
+            consume_aux_stream_frame(acc, chunk)
         return
     watchdog = ChatStreamWatchdog(chunks, no_progress[0], first_token_window=no_progress[1])
     try:
         for chunk in chunks:
-            if reset_aux_stream_attempt(acc, chunk):
-                continue
-            if acc.feed(chunk):
+            if consume_aux_stream_frame(acc, chunk):
                 watchdog.progress()
     except Exception:
         if not watchdog.fired:

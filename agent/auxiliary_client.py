@@ -44,6 +44,7 @@ from agent.auxiliary_profile_gates import (
     PROFILE_REASONING_KEYS, contains_profile_reasoning_fields, profile_forwards_max_tokens, resolve_aux_extra_body_reasoning,
 )
 from agent.auxiliary_structured_output import _route_key, _without_structured_output_format, remember_structured_output_rejection
+from agent.auxiliary_stream_consume import consume_aux_stream_async
 from agent.codex_headers import (
     CODEX_AUX_BASE_URL as _CODEX_AUX_BASE_URL,
     apply_required_codex_headers as _apply_required_codex_headers,
@@ -7051,8 +7052,7 @@ async def _aggregate_chat_stream_async(
     acc = _ChatStreamAccumulator(
         model=model, total_ceiling=total_ceiling, host_deadline=_current_aux_stream_deadline)
     try:
-        async for chunk in chunks:
-            acc.feed(chunk)
+        await consume_aux_stream_async(chunks, acc)
     finally:
         from agent.auxiliary_stream_watchdog import _close_chunk_stream
         pending = _close_chunk_stream(chunks, allow_aclose=True)
