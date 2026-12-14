@@ -290,3 +290,35 @@ def test_acp_structured_reasoning_stream_reaches_the_child_callback(mock_create,
     assert response.choices[0].message.reasoning_content == "Recheck the arithmetic step by step.\n"
     # The stream flagged native reasoning: the intake fallback must NOT re-send the block.
     assert agent._native_reasoning_streamed is True
+
+
+# ── a withdrawal in the child: the relay is append-only, so it must fail closed ──────────
+
+
+def test_child_reasoning_withdrawal_fails_closed_before_the_restated_deltas():
+    """The parent's child-watch mirror receives ``subagent.reasoning`` events and cannot
+    retract them, so a provider resetting the child's reasoning stream must stop the child
+    with the clear error instead of letting the retried reasoning pile up beside it."""
+    import pytest
+
+    from agent.errors import StreamResetError
+    from agent.subagents.child_run import _ChildRun
+    from run_agent import AIAgent
+
+    parent = _Parent()
+    run = _ChildRun.__new__(_ChildRun)
+    run.child_progress_cb = _relay(
+        parent, subagent_id="sa-0-reset", session_ref={"session_id": "child-sess-reset"})
+    agent = AIAgent(
+        api_key="test-key", base_url="http://127.0.0.1:1/v1", model="glm-test", provider="custom",
+        quiet_mode=True, skip_context_files=True, skip_memory=True,
+        enabled_toolsets=[], max_iterations=1,
+    )
+    agent.reasoning_callback = run.relay_reasoning
+
+    agent._fire_reasoning_delta("withdrawn thought ")
+    with pytest.raises(StreamResetError, match="cannot withdraw reasoning"):
+        agent._fire_stream_reset(message_id="message-1", scopes=("reasoning",))
+    agent._fire_reasoning_delta("restated thought")
+
+    assert [preview for _name, preview, _kw in _reasoning_events(parent)] == ["withdrawn thought "]

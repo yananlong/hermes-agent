@@ -16,6 +16,7 @@ import time
 from typing import Any, Dict, Optional
 
 from agent.api_error_summary import is_provider_stream_parse_error
+from agent.errors import StreamResetError
 from agent.error_classifier import RETRYABLE_CLIENT_REASONS, FailoverReason, classify_api_error
 from agent.route_verdicts import route_visit
 from agent.turn_overflow import recover_from_overflow
@@ -80,6 +81,14 @@ def handle_api_error(
         thinking_spinner = None
     if agent.thinking_callback:
         agent.thinking_callback("")
+
+    # A provider restated an attempt this display already showed and could not withdraw. No
+    # retry or fallback can un-send what the surface kept, and re-streaming would append the
+    # restated attempt below it (the stream layer has already fenced this turn's deltas), so
+    # end the turn with the withdrawal's own message instead of retrying blind.
+    if isinstance(api_error, StreamResetError):
+        return _verdict("return", _stream_reset_terminal(
+            agent, api_error, messages, conversation_history, api_call_count))
 
     _recovered, active_system_prompt = recover_before_classification(
         agent, api_error, messages=messages, api_messages=api_messages, api_kwargs=api_kwargs,
@@ -238,6 +247,26 @@ def handle_api_error(
     retry_count = _ue.retry_count
     compression_attempts = _ue.compression_attempts
     return _verdict(_ue.action, _ue.result)
+
+
+def _stream_reset_terminal(
+    agent: Any, api_error: Exception, messages: Any, conversation_history: Any, api_call_count: Any,
+) -> dict[str, Any]:
+    """Terminal result for a withdrawal the display refused: the message *is* the error copy.
+
+    Retrying or falling back would re-stream a restated attempt below output the surface still
+    shows; the honest outcome is to stop and say why, so the user can retry deliberately.
+    """
+    from gateway.warning_notifications import TerminalFailureText  # the chat filter drops its copy
+    text = str(api_error).strip() or (
+        "The provider restarted this answer and the display could not withdraw the first attempt.")
+    agent._flush_status_buffer()
+    agent._emit_diagnostic_status(TerminalFailureText(f"❌ {text}"))
+    agent._persist_session(messages, conversation_history)
+    return {
+        "final_response": text, "messages": messages, "api_calls": api_call_count,
+        "completed": False, "failed": True, "error": text,
+    }
 
 
 def _is_local_validation_error(api_error: Any) -> bool:
