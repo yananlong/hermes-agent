@@ -590,16 +590,19 @@ def _display_native_turns(turns: list[dict], *, session_id: str, thread_id: str,
 
 @dataclass(frozen=True)
 class _LatestNativeCursor:
+    """A row offset bound to the display snapshot through ``snapshot_tip_id``."""
+
     native_cursor: str | None
     turn_id: str
     consumed: int
+    snapshot_tip_id: str
     digest: str
     page_size: int
 
 
 def _encode_latest_cursor(session_id: str, thread_id: str, state: _LatestNativeCursor) -> str:
-    value = ["codex-latest-v1", session_id, thread_id, state.native_cursor, state.turn_id,
-             state.consumed, state.digest, state.page_size]
+    value = ["codex-latest-v2", session_id, thread_id, state.native_cursor, state.turn_id,
+             state.consumed, state.snapshot_tip_id, state.digest, state.page_size]
     return base64.urlsafe_b64encode(json.dumps(value, separators=(",", ":")).encode()).decode().rstrip("=")
 
 
@@ -613,18 +616,24 @@ def _decode_latest_cursor(cursor: str, session_id: str, thread_id: str) -> _Late
         if isinstance(value, list) and value[:1] == [_CURSOR_VERSION]:
             _decode_cursor(cursor, session_id=session_id, thread_id=thread_id, order="latest")
             return None  # The old snapshot cursor cannot name a native page; restart at the tip.
-        version, session, thread, native, turn_id, consumed, digest, page_size = value
+        if isinstance(value, list) and value[:1] == ["codex-latest-v1"]:
+            if len(value) != 8 or value[1:3] != [session_id, thread_id]:
+                raise ValueError
+            return None  # v1 used a mutable whole-turn digest; restart instead of trusting it.
+        version, session, thread, native, turn_id, consumed, snapshot_tip_id, digest, page_size = value
     except (TypeError, ValueError, Base64Error):
         raise AuthorityRefusal("invalid_params", field="cursor") from None
-    if ((version, session, thread) != ("codex-latest-v1", session_id, thread_id)
+    if ((version, session, thread) != ("codex-latest-v2", session_id, thread_id)
             or not (native is None or (isinstance(native, str) and len(native) <= 4096))
             or not isinstance(turn_id, str) or not 0 < len(turn_id) <= 256
             or type(consumed) is not int or not 0 < consumed <= 100_000
+            or not isinstance(snapshot_tip_id, str) or not snapshot_tip_id.startswith("codex:")
+            or not 6 < len(snapshot_tip_id) <= 128
             or not isinstance(digest, str) or len(digest) != 64
             or any(ch not in "0123456789abcdef" for ch in digest)
             or type(page_size) is not int or not 1 <= page_size <= 20):
         raise AuthorityRefusal("invalid_params", field="cursor")
-    return _LatestNativeCursor(native, turn_id, consumed, digest, page_size)
+    return _LatestNativeCursor(native, turn_id, consumed, snapshot_tip_id, digest, page_size)
 
 
 def _latest_projected_page(client, thread_id, cursor, page_size, *, session_id, store, model, platform,
@@ -660,14 +669,37 @@ class _WindowStop(Exception):
 
 
 def _seek_past_consumed_rows(full_rows, seek):
-    """Trim the rows a cursor's anchor already returned and validate the anchor turn is unchanged.
+    """Trim rows already returned within the cursor's bounded snapshot prefix.
 
-    A ``consumed`` larger than the turn now has means the native history was rewritten under the
-    cursor, so the caller restarts from the tip instead of splicing two snapshots.
+    The caller already located the snapshot tip and checked its prefix digest, so appends after
+    that tip do not change this row-space offset.
     """
     if len(full_rows) < seek.consumed:
         raise _WindowStop(None)
     return full_rows[:len(full_rows) - seek.consumed]
+
+
+def _snapshot_prefix(full_rows, seek):
+    """Return the cursor's original turn prefix, or reset if its tip or covered rows changed."""
+    matches = [index for index, row in enumerate(full_rows)
+               if row.get("codex_native_row_id") == seek.snapshot_tip_id]
+    if len(matches) != 1:
+        raise _WindowStop(None)
+    snapshot_rows = full_rows[:matches[0] + 1]
+    row_ids = [row.get("codex_native_row_id") for row in snapshot_rows]
+    if (any(not isinstance(row_id, str) or not row_id.startswith("codex:")
+            or not 6 < len(row_id) <= 128 for row_id in row_ids)
+            or len(row_ids) != len(set(row_ids))
+            or _history_digest(snapshot_rows, len(snapshot_rows)) != seek.digest):
+        raise _WindowStop(None)
+    return snapshot_rows
+
+
+def _native_row_id(row):
+    row_id = row.get("codex_native_row_id")
+    if not isinstance(row_id, str) or not row_id.startswith("codex:") or not 6 < len(row_id) <= 128:
+        raise ValueError("Codex history returned a row without a stable native identity")
+    return row_id
 
 
 def _walk_page_rows(records, *, current, selected, last, seek, limit, next_cursor, session_id, thread_id,
@@ -679,13 +711,16 @@ def _walk_page_rows(records, *, current, selected, last, seek, limit, next_curso
     """
     for index, (turn_id, full_rows, digest) in enumerate(records):
         consumed_before = 0
+        snapshot_tip_id = _native_row_id(full_rows[-1]) if full_rows else None
+        snapshot_digest = digest
         if seek is not None:
             if turn_id != seek.turn_id:
                 continue
-            if digest != seek.digest:
-                raise _WindowStop(None)  # the anchor turn was rewritten: restart from the tip
+            snapshot_rows = _snapshot_prefix(full_rows, seek)
             consumed_before = seek.consumed
-            full_rows, seek = _seek_past_consumed_rows(full_rows, seek), None
+            snapshot_tip_id = seek.snapshot_tip_id
+            snapshot_digest = seek.digest
+            full_rows, seek = _seek_past_consumed_rows(snapshot_rows, seek), None
         for row_index in range(len(full_rows) - 1, -1, -1):
             row = {**full_rows[row_index], "row_kind": "message"}
             if size_of([*selected, row]) > page_bytes:
@@ -695,8 +730,10 @@ def _walk_page_rows(records, *, current, selected, last, seek, limit, next_curso
                                        "reset": None})
                 row = bounded_row(row, page_bytes - 128)
             selected.append(row)
+            assert snapshot_tip_id is not None
             last = _LatestNativeCursor(
-                current, turn_id, consumed_before + len(full_rows) - row_index, digest, page_size)
+                current, turn_id, consumed_before + len(full_rows) - row_index,
+                snapshot_tip_id, snapshot_digest, page_size)
             if len(selected) == limit:
                 more = row_index > 0 or index + 1 < len(records) or next_cursor is not None
                 raise _WindowStop({

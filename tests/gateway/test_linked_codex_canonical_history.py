@@ -303,6 +303,228 @@ async def test_latest_native_transcript_keeps_identity_for_every_displayed_row(t
 
 
 @pytest.mark.asyncio
+async def test_latest_native_transcript_ignores_rows_appended_after_its_turn_snapshot(tmp_path, monkeypatch):
+    """New rows at the live tip do not move a paging cursor inside the same native turn."""
+    from contextlib import nullcontext
+
+    from hermes_cli.codex_linked_history import native_turn_record
+
+    async def handle(_event):
+        return "ok"
+
+    store, db, _authority, owner, ref = _owner(tmp_path, monkeypatch, handle)
+    _linked(db, ref.session_id)
+    items = [{"type": "userMessage", "id": "user-active",
+              "content": [{"type": "text", "text": "synthetic question"}]}]
+    items.extend({"type": "commandExecution", "id": f"cmd-{number}",
+                  "command": f"printf {number}", "aggregatedOutput": str(number), "exitCode": 0}
+                 for number in range(120))
+    items.append({"type": "agentMessage", "id": "answer-active", "text": "synthetic answer"})
+    active_turn = {"id": "turn-active", "status": "inProgress", "items": items}
+    turns = [active_turn]
+
+    class Native:
+        def request(self, method, params):
+            assert method == "thread/turns/list"
+            data = list(reversed(turns)) if params["sortDirection"] == "desc" else list(turns)
+            start = int(params.get("cursor") or 0)
+            end = min(len(data), start + params["limit"])
+            return {"data": data[start:end], "nextCursor": str(end) if end < len(data) else None}
+
+    native = Native()
+    monkeypatch.setattr("hermes_cli.codex_linked_threads._codex_client", lambda **_kwargs: nullcontext(native))
+    try:
+        base_ids = [row["codex_native_row_id"] for row in native_turn_record(
+            active_turn, thread_id="01a1c4a4-7a29-7011-8493-04445af16d6e")["rows"]]
+        assert len(base_ids) > 200
+        params = {"session_id": ref.session_id, "order": "latest", "limit": 100}
+        first_reply = await owner.dispatch({"id": 1, "method": "session.transcript", "params": params})
+        assert "result" in first_reply, first_reply
+        first = first_reply["result"]
+        first_ids = [row["codex_native_row_id"] for row in first["rows"]]
+        assert first_ids == base_ids[-100:]
+        assert first["next_cursor"] is not None
+
+        active_turn["items"].append({"type": "commandExecution", "id": "cmd-appended",
+                                      "command": "printf appended", "aggregatedOutput": "appended",
+                                      "exitCode": 0})
+        turns.append({"id": "turn-after-snapshot", "status": "completed", "items": [
+            {"type": "userMessage", "id": "user-after-snapshot",
+             "content": [{"type": "text", "text": "later question"}]},
+            {"type": "agentMessage", "id": "answer-after-snapshot", "text": "later answer"},
+        ]})
+
+        pages = []
+        cursor = first["next_cursor"]
+        for request_id in range(2, 6):
+            page_reply = await owner.dispatch({"id": request_id, "method": "session.transcript", "params": {
+                **params, "cursor": cursor}})
+            assert "result" in page_reply, page_reply
+            page = page_reply["result"]
+            assert page["reset"] is False
+            pages.append(page)
+            cursor = page["next_cursor"]
+            if request_id == 2:
+                active_turn["items"].append({"type": "commandExecution", "id": "cmd-appended-later",
+                                              "command": "printf later", "aggregatedOutput": "later",
+                                              "exitCode": 0})
+            if cursor is None:
+                break
+        assert cursor is None
+        older_ids = [row["codex_native_row_id"] for page in reversed(pages) for row in page["rows"]]
+        assert older_ids == base_ids[:-100]
+        assert not (set(first_ids) & set(older_ids))
+        assert len(set(first_ids + older_ids)) == len(base_ids)
+    finally:
+        await owner.close()
+        store.close_all_db_handles()
+
+
+@pytest.mark.parametrize("mutation", ["rewrite", "reorder", "delete", "duplicate"])
+@pytest.mark.asyncio
+async def test_latest_native_cursor_resets_when_its_snapshot_prefix_changes(tmp_path, monkeypatch, mutation):
+    """A saved tip cannot hide a rewrite, reorder, deletion or duplicate in its covered prefix."""
+    from contextlib import nullcontext
+
+    async def handle(_event):
+        return "ok"
+
+    store, db, _authority, owner, ref = _owner(tmp_path, monkeypatch, handle)
+    _linked(db, ref.session_id)
+    items = [{"type": "userMessage", "id": "user-active",
+              "content": [{"type": "text", "text": "synthetic question"}]}]
+    items.extend({"type": "commandExecution", "id": f"cmd-{number}",
+                  "command": f"printf {number}", "aggregatedOutput": str(number), "exitCode": 0}
+                 for number in range(60))
+    items.append({"type": "agentMessage", "id": "answer-active", "text": "synthetic answer"})
+    active_turn = {"id": "turn-active", "status": "inProgress", "items": items}
+    turns = [active_turn]
+
+    class Native:
+        def request(self, method, params):
+            assert method == "thread/turns/list"
+            data = list(reversed(turns)) if params["sortDirection"] == "desc" else list(turns)
+            start = int(params.get("cursor") or 0)
+            end = min(len(data), start + params["limit"])
+            return {"data": data[start:end], "nextCursor": str(end) if end < len(data) else None}
+
+    native = Native()
+    monkeypatch.setattr("hermes_cli.codex_linked_threads._codex_client", lambda **_kwargs: nullcontext(native))
+    try:
+        params = {"session_id": ref.session_id, "order": "latest", "limit": 100}
+        first = await owner.dispatch({"id": 1, "method": "session.transcript", "params": params})
+        assert "result" in first, first
+        cursor = first["result"]["next_cursor"]
+        assert cursor is not None
+
+        if mutation == "rewrite":
+            active_turn["items"][1]["command"] = "printf rewritten"
+        elif mutation == "reorder":
+            active_turn["items"][0], active_turn["items"][1] = (
+                active_turn["items"][1], active_turn["items"][0])
+        elif mutation == "delete":
+            active_turn["items"].pop(0)
+        else:
+            active_turn["items"][1]["id"] = active_turn["items"][2]["id"]
+
+        second = await owner.dispatch({"id": 2, "method": "session.transcript", "params": {
+            **params, "cursor": cursor}})
+        assert "result" in second, second
+        assert second["result"]["reset"] is True
+    finally:
+        await owner.close()
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_latest_native_cursor_survives_new_turns_shifting_its_native_page(tmp_path, monkeypatch):
+    """Offset-like Codex cursors may shift, so latest paging searches until the row anchor."""
+    from contextlib import nullcontext
+
+    async def handle(_event):
+        return "ok"
+
+    store, db, _authority, owner, ref = _owner(tmp_path, monkeypatch, handle)
+    _linked(db, ref.session_id)
+
+    def turn(number):
+        return {"id": f"turn-{number}", "status": "completed", "items": [
+            {"type": "userMessage", "id": f"user-{number}",
+             "content": [{"type": "text", "text": f"question {number}"}]},
+        ]}
+
+    turns = [turn(number) for number in range(1, 13)]
+
+    class Native:
+        def request(self, method, params):
+            assert method == "thread/turns/list"
+            data = list(reversed(turns)) if params["sortDirection"] == "desc" else list(turns)
+            start = int(params.get("cursor") or 0)
+            end = min(len(data), start + params["limit"])
+            return {"data": data[start:end], "nextCursor": str(end) if end < len(data) else None}
+
+    native = Native()
+    monkeypatch.setattr("hermes_cli.codex_linked_threads._codex_client", lambda **_kwargs: nullcontext(native))
+    try:
+        params = {"session_id": ref.session_id, "order": "latest", "limit": 5}
+        first = await owner.dispatch({"id": 1, "method": "session.transcript", "params": params})
+        assert "result" in first, first
+        first_ids = [row["codex_native_row_id"] for row in first["result"]["rows"]]
+        assert [row["text"] for row in first["result"]["rows"]] == [f"question {n}" for n in range(8, 13)]
+
+        turns.extend(turn(number) for number in range(13, 23))
+        second = await owner.dispatch({"id": 2, "method": "session.transcript", "params": {
+            **params, "cursor": first["result"]["next_cursor"]}})
+        assert "result" in second, second
+        assert second["result"]["reset"] is False
+        second_ids = [row["codex_native_row_id"] for row in second["result"]["rows"]]
+        assert [row["text"] for row in second["result"]["rows"]] == [f"question {n}" for n in range(3, 8)]
+        assert not (set(first_ids) & set(second_ids))
+    finally:
+        await owner.close()
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_latest_native_cursor_from_v1_restarts_at_the_tip(tmp_path, monkeypatch):
+    """An older cursor format restarts safely instead of being parsed as a v2 snapshot."""
+    import base64
+    import json
+    from contextlib import nullcontext
+
+    async def handle(_event):
+        return "ok"
+
+    store, db, _authority, owner, ref = _owner(tmp_path, monkeypatch, handle)
+    _linked(db, ref.session_id)
+    turns = [{"id": "turn-1", "status": "completed", "items": [
+        {"type": "userMessage", "id": "user-1", "content": [{"type": "text", "text": "first"}]},
+        {"type": "agentMessage", "id": "answer-1", "text": "answer"},
+    ]}]
+
+    class Native:
+        def request(self, method, params):
+            assert method == "thread/turns/list"
+            data = list(reversed(turns)) if params["sortDirection"] == "desc" else list(turns)
+            return {"data": data, "nextCursor": None}
+
+    monkeypatch.setattr("hermes_cli.codex_linked_threads._codex_client", lambda **_kwargs: nullcontext(Native()))
+    old_cursor = base64.urlsafe_b64encode(json.dumps([
+        "codex-latest-v1", ref.session_id, "01a1c4a4-7a29-7011-8493-04445af16d6e",
+        None, "turn-1", 1, "a" * 64, 1,
+    ], separators=(",", ":")).encode()).decode().rstrip("=")
+    try:
+        result = await owner.dispatch({"id": 1, "method": "session.transcript", "params": {
+            "session_id": ref.session_id, "order": "latest", "limit": 1, "cursor": old_cursor}})
+        assert "result" in result, result
+        assert result["result"]["reset"] is True
+        assert result["result"]["rows"][0]["text"] == "answer"
+    finally:
+        await owner.close()
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
 async def test_canonical_linked_mutations_refuse_local_forks_and_policy_edits(tmp_path, monkeypatch):
     async def handle(_event):
         return "ok"
