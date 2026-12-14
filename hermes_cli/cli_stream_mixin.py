@@ -596,27 +596,44 @@ class CLIStreamMixin:
         The terminal scrollback cannot un-print lines, so the already-shown attempt is closed
         with an explicit withdrawal notice rather than silently left as part of the answer; all
         buffered (not-yet-printed) withdrawn text is discarded, and the retry opens a fresh box.
+        Only the channels the provider withdrew are touched: a reasoning-only reset keeps the
+        live text box (and its buffer) streaming, and a text-only reset keeps the reasoning pane.
         """
         if not self.streaming_enabled:  # ty: ignore[missing-attribute]  # attribute on the composed CLI class
             return False
-        had_output = bool(
-            getattr(self, "_stream_box_opened", False)
-            or getattr(self, "_reasoning_box_opened", False))
-        # Drop the withdrawn attempt's buffered fragments instead of flushing them to the screen.
-        self._stream_buf = ""
-        self._stream_prefilt = ""
-        self._stream_table_buf = []
-        self._in_stream_table = False
-        self._in_reasoning_block = False
-        self._reasoning_buf = ""
-        self._reasoning_preview_buf = ""
-        self._reasoning_box_opened = False
-        if had_output and getattr(self, "_stream_box_opened", False):
-            self._flush_stream()  # closes the live box; its buffers are already empty
-        self._reset_stream_state()
+        wanted = tuple(scope for scope in ("text", "reasoning") if scope in tuple(scopes)) or ("text", "reasoning")
+        had_text = "text" in wanted and bool(
+            getattr(self, "_stream_box_opened", False) or self._stream_buf or self._stream_prefilt
+            or self._stream_table_buf or getattr(self, "_in_stream_table", False))
+        had_reasoning = "reasoning" in wanted and bool(
+            getattr(self, "_reasoning_box_opened", False) or self._reasoning_buf
+            or self._reasoning_preview_buf or getattr(self, "_in_reasoning_block", False))
+        had_output = had_text or had_reasoning
+        if "reasoning" in wanted:
+            # Drop the withdrawn reasoning fragments before any close renders them.
+            self._in_reasoning_block = False
+            self._reasoning_buf = ""
+            self._reasoning_preview_buf = ""
+            self._reasoning_box_opened = False
+        if "text" in wanted:
+            # Drop the withdrawn attempt's buffered fragments instead of flushing them to the screen.
+            self._stream_buf = ""
+            self._stream_prefilt = ""
+            self._stream_table_buf = []
+            self._in_stream_table = False
+            if had_text and getattr(self, "_stream_box_opened", False):
+                self._flush_stream()  # closes the live box; its buffers are already empty
+            self._stream_started = False
+            self._stream_text_ansi = ""
+            self._stream_last_was_newline = True
+            self._stream_box_opened = False
+            self._stream_box_live = False
+        self.__dict__.pop("_tool_gen_announced", None)
         if had_output:
             from cli import _ACCENT, _RST, _cprint
-            _cprint(f"{_ACCENT}  ↻ provider restarted this answer; the text above was withdrawn{_RST}")
+            withdrawn = {(True, False): "the text above", (False, True): "the reasoning above",
+                         (True, True): "the text and reasoning above"}[(had_text, had_reasoning)]
+            _cprint(f"{_ACCENT}  ↻ provider restarted this answer; {withdrawn} was withdrawn{_RST}")
         return True
 
     def _reset_stream_state(self) -> None:

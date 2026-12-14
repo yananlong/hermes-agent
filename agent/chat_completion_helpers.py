@@ -31,7 +31,7 @@ from agent.error_classifier import (
     FailoverReason, PROVIDER_STREAM_EMPTY_FRAME_ERROR_CODE, PROVIDER_STREAM_NON_JSON_ERROR_CODE,
     _extract_status_code)
 from agent.sdk_transform_bypass import bypass_chat_sdk_request_transform
-from agent.errors import EmptyStreamError
+from agent.errors import EmptyStreamError, StreamResetError
 from agent.chat_completion_local import _streams_llamacpp, stale_giveup
 from agent.chat_completion_headers import _chat_completion_capturing_headers
 from agent.chat_completion_stream_monitor import StreamingWaitMonitor, StreamLifetimeExceeded
@@ -3866,6 +3866,11 @@ class _StreamingCall(StreamingWaitMonitor):
             error, response = self._abandon_error, None
             self._forget_invisible_deltas(error)  # nothing visible: retry, not a stub
         if error is not None:
+            if isinstance(error, StreamResetError):
+                # A withdrawal the consumer could not honour is terminal for this stream: a
+                # partial stub (or a retry) would append the restated attempt below output the
+                # consumer still shows, which is exactly what the reset refused.
+                raise error
             if self.deltas_were_sent["yes"]:
                 return self._partial_stream_stub(error)
             raise error

@@ -578,8 +578,11 @@ class ACPClient:
         reset = getattr(sink, "reset", None)
         if callable(reset):
             own_scopes = tuple(scope for scope in scopes if scope == kind)
-            if own_scopes:
-                reset(own_scopes, message_id=message_id)
+            if own_scopes and reset(own_scopes, message_id=message_id) is False:
+                raise StreamResetError(
+                    f"{type(sink).__name__} refused to withdraw streamed {kind} for message "
+                    f"{message_id or 'unknown'}; refusing to continue with withdrawn output kept."
+                )
             return
         if isinstance(sink, list):
             sink.clear()

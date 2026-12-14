@@ -64,10 +64,14 @@ class RelayChatAccumulator:
                     f"Provider withdrew message {reset['messageId'] or 'unknown'} after streamed tool-call output; "
                     "refusing to keep a tool call that cannot be re-executed."
                 )
-            self._content.clear()
-            self._reasoning.clear()
-            self._refusal.clear()
-            self._reasoning_details.clear()
+            scopes = reset["scopes"]
+            if "text" in scopes:
+                self._content.clear()
+                self._refusal.clear()
+            if "reasoning" in scopes:
+                self._reasoning.clear()
+                self._reasoning_details.clear()
+            # The replaced attempt's billing and terminal state never describe the restated one.
             self._usage = None
             self._finish_reason = None
             return

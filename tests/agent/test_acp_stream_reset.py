@@ -77,6 +77,30 @@ def test_acp_reset_refuses_a_consumer_that_cannot_withdraw():
         )
 
 
+def test_acp_reset_refuses_a_sink_that_rejects_the_withdrawal():
+    class _RefusingSink(list):
+        def reset(self, scopes, *, message_id=""):
+            return False
+
+    client = ACPClient(acp_command="unused")
+    with pytest.raises(StreamResetError, match="refused to withdraw"):
+        client._handle_server_message(
+            _reset_message(), process=SimpleNamespace(stdin=None), cwd=".",
+            text_parts=_RefusingSink(["t"]), reasoning_parts=None,
+        )
+
+
+def test_acp_reasoning_only_reset_leaves_the_text_sink_alone():
+    client = ACPClient(acp_command="unused")
+    text, reasoning = ["kept text"], _ResetSink(["withdrawn reason"])
+    client._handle_server_message(
+        _reset_message(scopes=["reasoning"]), process=SimpleNamespace(stdin=None), cwd=".",
+        text_parts=text, reasoning_parts=reasoning,
+    )
+    assert text == ["kept text"]
+    assert reasoning == [] and reasoning.calls == [(("reasoning",), "message-1")]
+
+
 def test_stream_reset_requires_the_versioned_name_and_known_scopes():
     with pytest.raises(StreamResetError, match="Unsupported ACP stream reset"):
         validate_stream_reset({"name": "_hermes/v2/stream_reset"})
@@ -237,3 +261,299 @@ def test_relay_accumulator_withdraws_text_and_reasoning():
     message = acc.finalize()["choices"][0]["message"]
     assert message["content"] == "final"
     assert message["reasoning_content"] == "final reason"
+
+
+# ── withdrawal honesty: every consumer hears about it, or the stream fails ──────────────
+#
+# Defect A: a reasoning-only attempt (a reasoning_callback, no stream_reset_callback) was
+# silently kept — both the withdrawn and the restated reasoning reached the pane.
+# Defect B: a reset callback returning False was read as success by ``_call_quietly``.
+
+
+def _scoped_reset(*, scopes):
+    return build_stream_reset_chunk("m", message_id="message-1", scopes=tuple(scopes))
+
+
+def test_reasoning_only_reset_without_a_reset_callback_fails_closed():
+    agent = _agent()
+    shown = []
+    agent.reasoning_callback = shown.append
+    chunks = [
+        _chunk(reasoning="withdrawn reasoning; "),
+        _scoped_reset(scopes=("reasoning",)),
+        _chunk(reasoning="final reasoning", finish="stop"),
+    ]
+
+    with pytest.raises(StreamResetError, match="cannot withdraw reasoning"):
+        _drive(agent, chunks)
+    # The retried attempt's reasoning never reaches the pane that kept the withdrawn one.
+    assert shown == ["withdrawn reasoning; "]
+
+
+def test_reset_callback_returning_false_is_honoured_as_a_refusal():
+    agent = _agent()
+    shown = []
+    agent.stream_delta_callback = shown.append
+    agent.stream_reset_callback = lambda *_: False
+    chunks = [
+        _chunk(content="withdrawn text; "),
+        _scoped_reset(scopes=("text",)),
+        _chunk(content="final text", finish="stop"),
+    ]
+
+    with pytest.raises(StreamResetError, match="cannot withdraw text"):
+        _drive(agent, chunks)
+    assert shown == ["withdrawn text; "]
+
+
+def test_reset_callback_that_raises_is_honoured_as_a_refusal():
+    agent = _agent()
+    shown = []
+    agent.reasoning_callback = shown.append
+
+    def _boom(*_args):
+        raise RuntimeError("pane closed")
+
+    agent.stream_reset_callback = _boom
+    chunks = [
+        _chunk(reasoning="withdrawn reasoning; "),
+        _scoped_reset(scopes=("reasoning",)),
+        _chunk(reasoning="final reasoning", finish="stop"),
+    ]
+
+    with pytest.raises(StreamResetError, match="cannot withdraw reasoning"):
+        _drive(agent, chunks)
+    assert shown == ["withdrawn reasoning; "]
+
+
+def test_text_only_reset_keeps_reasoning_the_provider_did_not_withdraw():
+    agent = _agent()
+    text, reasoning, resets = [], [], []
+    agent.stream_delta_callback = text.append
+    agent.reasoning_callback = reasoning.append
+    agent.stream_reset_callback = (
+        lambda message_id, scopes: resets.append((message_id, tuple(scopes))) or True)
+    chunks = [
+        _chunk(content="kept before ", reasoning="withdrawn reasoning "),
+        _scoped_reset(scopes=("text",)),
+        _chunk(content="restated text", reasoning="kept reasoning", finish="stop"),
+    ]
+
+    _, response = _drive(agent, chunks)
+    message = response.choices[0].message
+    assert message.content == "restated text"
+    assert message.reasoning_content == "withdrawn reasoning kept reasoning"
+    assert resets == [("message-1", ("text",))]
+    # The reasoning pane was never told to withdraw: its output was not in the reset scope.
+    assert reasoning == ["withdrawn reasoning ", "kept reasoning"]
+    assert text == ["kept before ", "restated text"]
+
+
+def test_reasoning_only_reset_keeps_text_the_provider_did_not_withdraw():
+    agent = _agent()
+    text, reasoning, resets = [], [], []
+    agent.stream_delta_callback = text.append
+    agent.reasoning_callback = reasoning.append
+    agent.stream_reset_callback = (
+        lambda message_id, scopes: resets.append((message_id, tuple(scopes))) or True)
+    chunks = [
+        _chunk(content="kept text ", reasoning="withdrawn reasoning "),
+        _scoped_reset(scopes=("reasoning",)),
+        _chunk(content=" tail", reasoning="restated reasoning", finish="stop"),
+    ]
+
+    _, response = _drive(agent, chunks)
+    message = response.choices[0].message
+    assert message.content == "kept text  tail"
+    assert message.reasoning_content == "restated reasoning"
+    assert resets == [("message-1", ("reasoning",))]
+    assert text == ["kept text ", " tail"]
+
+
+def test_two_scoped_resets_in_a_row_withdraw_only_their_own_channel():
+    agent = _agent()
+    text, resets = [], []
+    agent.stream_delta_callback = text.append
+    agent.reasoning_callback = lambda _text: None
+    agent.stream_reset_callback = (
+        lambda message_id, scopes: resets.append(tuple(scopes)) or True)
+    chunks = [
+        _chunk(content="first text ", reasoning="first reasoning "),
+        _scoped_reset(scopes=("text",)),
+        _chunk(content="second text "),
+        _scoped_reset(scopes=("reasoning",)),
+        _chunk(content="final text", reasoning="final reasoning", finish="stop"),
+    ]
+
+    _, response = _drive(agent, chunks)
+    message = response.choices[0].message
+    assert message.content == "second text final text"
+    assert message.reasoning_content == "final reasoning"
+    assert resets == [("text",), ("reasoning",)]
+    assert text == ["first text ", "second text ", "final text"]
+
+
+def test_multi_consumer_refusal_fails_closed_before_the_retry_is_appended():
+    agent = _agent()
+    text, reasoning = [], []
+    agent.stream_delta_callback = text.append
+    agent.reasoning_callback = reasoning.append
+    agent.stream_reset_callback = lambda *_: False
+    chunks = [
+        _chunk(content="withdrawn text ", reasoning="withdrawn reasoning "),
+        _scoped_reset(scopes=("text", "reasoning")),
+        _chunk(content="final text", reasoning="final reasoning", finish="stop"),
+    ]
+
+    with pytest.raises(StreamResetError, match="cannot withdraw text and reasoning"):
+        _drive(agent, chunks)
+    assert text == ["withdrawn text "]
+    assert reasoning == ["withdrawn reasoning "]
+
+
+def test_reset_refusal_ends_the_stream_instead_of_returning_a_partial_stub(monkeypatch):
+    """The stream-error handler must not turn a refused withdrawal into a length stub: the
+    retried attempt would then be appended after output the consumer still shows."""
+    agent = _agent()
+    agent.platform = "cron"  # inline request path (delegated/cron), no worker thread
+    agent.stream_delta_callback = lambda _text: None
+    agent.stream_reset_callback = lambda *_: False
+    chunks = [
+        _chunk(content="withdrawn text "),
+        _scoped_reset(scopes=("text",)),
+        _chunk(content="final text", finish="stop"),
+    ]
+    call = helpers._StreamingCall(agent, {"model": "m", "messages": [{"role": "user", "content": "hi"}]}, None)
+    call._open_chat_stream = lambda stream_kwargs: iter(chunks)
+
+    with pytest.raises(StreamResetError, match="cannot withdraw text"):
+        call.run()
+    assert call.result["response"] is None
+
+
+def test_relay_accumulator_honours_reset_scopes():
+    kept = RelayChatAccumulator()
+    kept.observe({"model": "m", "choices": [{"delta": {
+        "content": "kept text ", "reasoning_content": "withdrawn reason "}}]})
+    kept.observe({"model": "m", "choices": [{"delta": {"hermes_stream_reset": {
+        "name": STREAM_RESET_NAME, "messageId": "message-1", "scopes": ["reasoning"]}}}]})
+    kept.observe({"model": "m", "choices": [{"delta": {"reasoning_content": "final reason"}}]})
+    message = kept.finalize()["choices"][0]["message"]
+    assert message["content"] == "kept text "
+    assert message["reasoning_content"] == "final reason"
+
+    reasoned = RelayChatAccumulator()
+    reasoned.observe({"model": "m", "choices": [{"delta": {
+        "content": "withdrawn text ", "reasoning_content": "kept reason "}}]})
+    reasoned.observe({"model": "m", "choices": [{"delta": {"hermes_stream_reset": {
+        "name": STREAM_RESET_NAME, "messageId": "message-1", "scopes": ["text"]}}}]})
+    reasoned.observe({"model": "m", "choices": [{"delta": {"content": "final text"}}]})
+    message = reasoned.finalize()["choices"][0]["message"]
+    assert message["content"] == "final text"
+    assert message["reasoning_content"] == "kept reason "
+
+
+def test_reset_event_survives_the_relay_wire_and_never_reaches_the_answer():
+    """The reset travels as data through Relay's JSON collector and is still the versioned
+    event on the far side; its payload never becomes assistant text."""
+    from agent.relay_llm import _jsonable, _namespace
+
+    chunk = build_stream_reset_chunk("m", message_id="message-1", scopes=("reasoning",))
+    wire = _jsonable(chunk)
+    decoded = _namespace(wire)
+    assert stream_reset_from_delta(decoded.choices[0].delta) == {
+        "messageId": "message-1", "scopes": ("reasoning",),
+    }
+    acc = RelayChatAccumulator()
+    acc.observe({"model": "m", "choices": [{"delta": {"reasoning_content": "withdrawn"}}]})
+    acc.observe(wire)
+    acc.observe({"model": "m", "choices": [{"delta": {"reasoning_content": "final"}}]})
+    message = acc.finalize()["choices"][0]["message"]
+    assert message["content"] is None
+    assert message["reasoning_content"] == "final"
+
+
+def test_aux_accumulator_honours_reset_scopes():
+    from agent.auxiliary_stream_watchdog import consume_chat_stream
+
+    kept = _ChatStreamAccumulator(model="m")
+    consume_chat_stream(iter([
+        _chunk(content="kept text ", reasoning="withdrawn reason "),
+        build_stream_reset_chunk("m", message_id="message-1", scopes=("reasoning",)),
+        _chunk(reasoning="final reason"),
+    ]), kept, None)
+    response = kept.finish()
+    assert response.choices[0].message.content == "kept text "
+    assert response.choices[0].message.reasoning == "final reason"
+
+    reasoned = _ChatStreamAccumulator(model="m")
+    consume_chat_stream(iter([
+        _chunk(content="withdrawn text ", reasoning="kept reason "),
+        build_stream_reset_chunk("m", message_id="message-1", scopes=("text",)),
+        _chunk(content="final text"),
+    ]), reasoned, None)
+    response = reasoned.finish()
+    assert response.choices[0].message.content == "final text"
+    assert response.choices[0].message.reasoning == "kept reason "
+
+
+def test_turn_ends_with_the_withdrawal_message_and_is_not_retried():
+    """A refused withdrawal must not spend more provider calls: no retry, no fallback, and the
+    user sees the withdrawal's own message as the turn's outcome."""
+    from agent.turn_api_error import handle_api_error
+
+    seen = []
+    agent = SimpleNamespace(
+        thinking_callback=None,
+        _flush_status_buffer=lambda: seen.append("flush"),
+        _emit_diagnostic_status=lambda text: seen.append(text),
+        _persist_session=lambda messages, history: seen.append("persist"),
+    )
+    error = StreamResetError(
+        "Provider restarted message message-1 mid-stream, but the active stream display cannot "
+        "withdraw reasoning it already showed. Refusing to continue with withdrawn output.")
+
+    verdict = handle_api_error(
+        agent, api_error=error, _retry=None, thinking_spinner=None, messages=[], api_messages=[],
+        api_kwargs={}, system_message=None, active_system_prompt=None, conversation_history=[],
+        approx_tokens=0, retry_count=1, max_retries=3, compression_attempts=0,
+        max_compression_attempts=3, api_call_count=1, api_request_id="req", api_start_time=0.0,
+        effective_task_id="task", turn_id="turn",
+    )
+
+    assert verdict.action == "return", "a refused withdrawal is terminal, never retried"
+    assert verdict.retry_count == 1
+    assert verdict.result["failed"] is True
+    assert verdict.result["api_calls"] == 1
+    assert "cannot withdraw reasoning" in verdict.result["final_response"]
+    assert "persist" in seen
+
+
+def test_reset_with_nothing_shown_continues_cleanly():
+    """A consumer that has displayed nothing in the reset scope (cron, a quiet turn, a callback
+    that rejects deltas) has nothing to withdraw: the restated attempt is kept."""
+    agent = _agent()
+    chunks = [
+        build_stream_reset_chunk("m", message_id="message-1"),
+        _chunk(content="final", finish="stop"),
+    ]
+
+    _, response = _drive(agent, chunks)
+    assert response.choices[0].message.content == "final"
+
+
+def test_text_only_reset_without_a_hook_continues_when_only_reasoning_was_shown():
+    agent = _agent()
+    reasoning = []
+    agent.reasoning_callback = reasoning.append
+    chunks = [
+        _chunk(reasoning="pane thought "),
+        _scoped_reset(scopes=("text",)),
+        _chunk(content="final text", reasoning=" more thought", finish="stop"),
+    ]
+
+    _, response = _drive(agent, chunks)
+    message = response.choices[0].message
+    assert message.content == "final text"
+    assert message.reasoning_content == "pane thought  more thought"
+    assert reasoning == ["pane thought ", " more thought"]

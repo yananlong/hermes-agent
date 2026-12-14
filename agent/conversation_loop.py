@@ -1739,6 +1739,9 @@ def _run_conversation_turn(
     # pool refresh tallies cap same-entry refreshes on a persistent 401 (#26080); usage
     # for on_turn_complete() stays None on turns that never reach a response.
     agent._delivered_interim_texts = set()
+    # A refused stream withdrawal fences THIS turn's display only (see _fire_stream_reset);
+    # the next message may stream again.
+    agent._stream_delivery_blocked = False
     agent._incremental_persistence_failed = False
     agent._last_persistence_error_cause = None
     agent._compression_adoption_failed = False
