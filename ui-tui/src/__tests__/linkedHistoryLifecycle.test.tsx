@@ -11,7 +11,7 @@ import { getUiState, resetUiState } from '../app/uiStore.js'
 import { useSessionLifecycle } from '../app/useSessionLifecycle.js'
 import type { Msg } from '../types.js'
 
-it('resumes a linked native window and fetches older pages without rendering the stale mirror', async () => {
+it('attaches from the newest page and fetches older pages only when scrolling', async () => {
   const home = mkdtempSync(join(tmpdir(), 'ink-linked-history-'))
   vi.stubEnv('HERMES_HOME', home)
   resetUiState()
@@ -19,9 +19,17 @@ it('resumes a linked native window and fetches older pages without rendering the
   const page = (index: number) => ({ session_id: 'linked', linked_codex: true,
     rows: [{ role: 'user', text: `native-${index} ${body}` }],
     next_cursor: index === 5 ? null : `c${index + 1}`, reset: index === 0 })
+  let resolveOlderPage!: (value: ReturnType<typeof page>) => void
+  let markOlderRequested!: () => void
+  const olderRequested = new Promise<void>(resolve => { markOlderRequested = resolve })
+  const olderPage = new Promise<ReturnType<typeof page>>(resolve => { resolveOlderPage = resolve })
   const request = vi.fn(async (method: string, params: any) => {
     if (method === 'session.transcript') {
-      return page(params.cursor ? Number(params.cursor.slice(1)) : 0)
+      if (params.cursor) {
+        markOlderRequested()
+        return olderPage
+      }
+      return page(0)
     }
     if (method === 'session.resume') {
       return { session_id: 'linked', stored_session_id: 'linked',
@@ -58,20 +66,24 @@ it('resumes a linked native window and fetches older pages without rendering the
       session_id: 'linked'
     }))
     // One attach round trip: the resume reply's own `linked_codex` marker decides, so the
-    // transcript is read only AFTER the reply (no probe before it). The first page walk is
-    // `loadInitial`, which fills the newest window under its byte budget.
+    // transcript is read only AFTER the reply (no probe before it). Attach renders the newest
+    // page without waiting for a slow older-page request.
     const methods = request.mock.calls.map(([method]) => method)
     expect(methods.indexOf('session.resume')).toBeLessThan(methods.indexOf('session.transcript'))
     expect(methods.filter(method => method === 'session.resume')).toHaveLength(1)
+    expect(methods.filter(method => method === 'session.transcript')).toHaveLength(1)
     expect(linkedMode).toHaveBeenLastCalledWith(true)
     expect(messages.some(message => message.text.startsWith('native-0'))).toBe(true)
     expect(messages.some(message => message.text.includes('STALE local mirror'))).toBe(false)
-    expect(messages.some(message => message.text.startsWith('native-4'))).toBe(false)
+    expect(messages.some(message => message.text.startsWith('native-1'))).toBe(false)
 
-    await lifecycle.loadLinkedHistory('older')
-    expect(messages.some(message => message.text.startsWith('native-4'))).toBe(true)
-    expect(messages.some(message => message.text.startsWith('native-0'))).toBe(false)
-    await lifecycle.loadLinkedHistory('newer')
+    // This is the scroll-edge callback. While its older-page RPC is pending, the first page stays visible.
+    const loadOlder = lifecycle.loadLinkedHistory('older')
+    await olderRequested
+    expect(messages.some(message => message.text.startsWith('native-0'))).toBe(true)
+    resolveOlderPage(page(1))
+    await loadOlder
+    expect(messages.some(message => message.text.startsWith('native-1'))).toBe(true)
     expect(messages.some(message => message.text.startsWith('native-0'))).toBe(true)
     expect(sys).not.toHaveBeenCalled()
   } finally {
