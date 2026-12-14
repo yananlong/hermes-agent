@@ -102,15 +102,23 @@ def reset_chat_stream_attempt(
     detail_display_parts: list[str],
     pending_text_parts: list[str],
 ) -> None:
-    """Empty one chat-completions attempt's accumulators after the provider withdrew it."""
+    """Empty the withdrawn scopes of one chat-completions attempt.
+
+    Only the channels the provider named are discarded: a reasoning-only reset must keep text
+    the provider still stands behind, and vice versa. A tool call already emitted is never
+    withdrawn (it cannot be un-executed), so any reset after one is refused.
+    """
     if tool_calls_present:
         raise _withdrawn(reset, "chat completions")
-    content_parts.clear()
-    reasoning_parts.clear()
-    refusal_parts.clear()
-    reasoning_details.clear()
-    detail_display_parts.clear()
-    pending_text_parts.clear()
+    scopes = reset["scopes"]
+    if "text" in scopes:
+        content_parts.clear()
+        refusal_parts.clear()
+        pending_text_parts.clear()
+    if "reasoning" in scopes:
+        reasoning_parts.clear()
+        reasoning_details.clear()
+        detail_display_parts.clear()
 
 
 def _chunk_delta(chunk: Any) -> Any:
@@ -129,10 +137,15 @@ def reset_aux_stream_attempt(accumulator: Any, chunk: Any) -> bool:
         return False
     if getattr(accumulator, "tool_calls_acc", None):
         raise _withdrawn(reset, "auxiliary stream")
-    accumulator.content_parts.clear()
-    accumulator.reasoning_parts.clear()
-    accumulator.reasoning_details.clear()
-    accumulator.usage = None  # a withdrawn attempt's usage must not be billed
+    scopes = reset["scopes"]
+    if "text" in scopes:
+        accumulator.content_parts.clear()
+    if "reasoning" in scopes:
+        accumulator.reasoning_parts.clear()
+        accumulator.reasoning_details.clear()
+    # Ungated by scope: a withdrawn attempt's billing and terminal state belong to the attempt
+    # that was replaced, never to the one that is restated.
+    accumulator.usage = None
     accumulator.finish_reason = None
     accumulator.resp_id = ""
     return True
