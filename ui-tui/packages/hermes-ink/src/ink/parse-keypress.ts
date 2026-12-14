@@ -779,13 +779,16 @@ function parseKeypress(s: string = ''): ParsedKey {
     // Modifier defaults to 1 (no modifiers) when not present
     const modifier = match[2] ? parseInt(match[2], 10) : 1
     const mods = decodeModifier(modifier)
-    const name = keycodeToName(codepoint)
+    // tmux 3.2 reports Ctrl+Shift+G as the Ctrl+G control code (7) plus
+    // Shift, rather than as the letter g with both modifier bits.
+    const tmuxCtrlShiftG = codepoint === 7 && mods.shift && !mods.meta && !mods.super
+    const name = tmuxCtrlShiftG ? 'g' : keycodeToName(codepoint)
 
     return {
       kind: 'key',
       name,
       fn: Boolean(name?.startsWith('f')),
-      ctrl: mods.ctrl,
+      ctrl: mods.ctrl || tmuxCtrlShiftG,
       meta: mods.meta,
       shift: mods.shift,
       option: false,

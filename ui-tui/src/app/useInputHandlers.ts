@@ -36,6 +36,7 @@ import {
   SENSITIVE_PROMPTS
 } from './overlayStore.js'
 import { togglePasteSections } from './pasteStore.js'
+import { isTranscriptEndKey } from './scroll.js'
 import { respondToServerRequest } from './serverRequestStore.js'
 import { turnController } from './turnController.js'
 import { patchTurnState } from './turnStore.js'
@@ -796,6 +797,18 @@ export function useInputHandlers(ctx: InputHandlerContext): InputHandlerResult {
       const len = cState.completions.length
 
       cActions.setCompIdx(i => (key.upArrow ? (i - 1 + len) % len : (i + 1) % len))
+
+      return
+    }
+
+    if (!NATIVE_MODE && isTranscriptEndKey(ch, key)) {
+      // Keep any screen selection attached to the text while jumping. The
+      // final call also resumes following the live tail.
+      if (terminal.hasSelection) {
+        terminal.scrollWithSelection(Number.MAX_SAFE_INTEGER)
+      }
+
+      terminal.scrollRef.current?.scrollToBottom()
 
       return
     }

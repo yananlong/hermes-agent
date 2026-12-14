@@ -13,6 +13,12 @@ export interface ScrollWithSelectionOptions {
   readonly selection: SelectionApi
 }
 
+/** Match only terminals that explicitly distinguish Ctrl+Shift+G from Ctrl+G. */
+export const isTranscriptEndKey = (
+  ch: string,
+  key: { ctrl: boolean; meta: boolean; shift: boolean; super?: boolean }
+): boolean => key.ctrl && key.shift && !key.meta && !key.super && ch.toLowerCase() === 'g'
+
 function scrollBoundsForDelta(s: ScrollBoxHandle, cur: number, delta: number) {
   const viewport = Math.max(0, s.getViewportHeight())
   const cachedHeight = Math.max(viewport, s.getScrollHeight())
