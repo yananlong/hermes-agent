@@ -242,6 +242,67 @@ async def test_latest_native_history_pages_without_reading_the_entire_thread(tmp
 
 
 @pytest.mark.asyncio
+async def test_latest_native_transcript_keeps_identity_for_every_displayed_row(tmp_path, monkeypatch):
+    """A GUI can hydrate and page mixed native user, assistant, tool and reasoning rows."""
+    from contextlib import nullcontext
+
+    async def handle(_event):
+        return "ok"
+
+    store, db, _authority, owner, ref = _owner(tmp_path, monkeypatch, handle)
+    _linked(db, ref.session_id)
+    turns = [
+        {"id": "turn-1", "status": "completed", "items": [
+            {"type": "userMessage", "id": "user-1", "content": [{"type": "text", "text": "first question"}]},
+            {"type": "agentMessage", "id": "answer-1", "text": "first answer"},
+        ]},
+        {"id": "turn-2", "status": "completed", "items": [
+            {"type": "userMessage", "id": "user-2", "content": [{"type": "text", "text": "second question"}]},
+            {"type": "commandExecution", "id": "cmd-1", "command": "pwd", "aggregatedOutput": "/tmp"},
+            {"type": "agentMessage", "id": "answer-2", "text": "second answer"},
+            {"type": "unrecognizedFixture", "id": "opaque-1"},
+            {"type": "reasoning", "id": "reason-1", "summary": ["last thought"]},
+        ]},
+    ]
+
+    class Native:
+        def request(self, method, params):
+            assert method == "thread/turns/list"
+            data = list(reversed(turns)) if params["sortDirection"] == "desc" else list(turns)
+            start = int(params.get("cursor") or 0)
+            end = min(len(data), start + params["limit"])
+            return {"data": data[start:end], "nextCursor": str(end) if end < len(data) else None}
+
+    monkeypatch.setattr("hermes_cli.codex_linked_threads._codex_client", lambda **_kwargs: nullcontext(Native()))
+    try:
+        params = {"session_id": ref.session_id, "order": "latest", "limit": 3}
+        pages = []
+        for request_id in range(1, 10):
+            result = await owner.dispatch({"id": request_id, "method": "session.transcript", "params": params})
+            assert "result" in result, result
+            page = result["result"]
+            assert all(isinstance(row.get("codex_native_row_id"), str)
+                       and row["codex_native_row_id"].startswith("codex:")
+                       for row in page["rows"]), "every displayed native row needs its stable identity"
+            pages.insert(0, page["rows"])
+            if page["next_cursor"] is None:
+                break
+            params = {**params, "cursor": page["next_cursor"]}
+        else:
+            pytest.fail("linked history never reached its oldest page")
+
+        rows = [row for page in pages for row in page]
+        assert [row["role"] for row in rows] == [
+            "user", "assistant", "user", "assistant", "tool", "assistant", "assistant", "assistant"]
+        identities = [row.get("codex_native_row_id") for row in rows]
+        assert all(isinstance(identity, str) and identity.startswith("codex:") for identity in identities)
+        assert len(set(identities)) == len(rows)
+    finally:
+        await owner.close()
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
 async def test_canonical_linked_mutations_refuse_local_forks_and_policy_edits(tmp_path, monkeypatch):
     async def handle(_event):
         return "ok"
