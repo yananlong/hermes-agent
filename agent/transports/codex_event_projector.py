@@ -257,6 +257,7 @@ class CodexEventProjector:
                 ensure_ascii=False, separators=(",", ":"),
             ).encode("utf-8")).hexdigest()
             row["codex_native_row_id"] = f"codex:{digest}"
+            self._mark_codex_native(row)
         return result
 
     def _assistant_message(self, content: Optional[str], **extra: Any) -> dict[str, Any]:

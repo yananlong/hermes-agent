@@ -678,11 +678,13 @@ def _walk_page_rows(records, *, current, selected, last, seek, limit, next_curso
     when the window is full. ``selected`` is mutated in place (ascending order at the end).
     """
     for index, (turn_id, full_rows, digest) in enumerate(records):
+        consumed_before = 0
         if seek is not None:
             if turn_id != seek.turn_id:
                 continue
             if digest != seek.digest:
                 raise _WindowStop(None)  # the anchor turn was rewritten: restart from the tip
+            consumed_before = seek.consumed
             full_rows, seek = _seek_past_consumed_rows(full_rows, seek), None
         for row_index in range(len(full_rows) - 1, -1, -1):
             row = {**full_rows[row_index], "row_kind": "message"}
@@ -693,7 +695,8 @@ def _walk_page_rows(records, *, current, selected, last, seek, limit, next_curso
                                        "reset": None})
                 row = bounded_row(row, page_bytes - 128)
             selected.append(row)
-            last = _LatestNativeCursor(current, turn_id, len(full_rows) - row_index, digest, page_size)
+            last = _LatestNativeCursor(
+                current, turn_id, consumed_before + len(full_rows) - row_index, digest, page_size)
             if len(selected) == limit:
                 more = row_index > 0 or index + 1 < len(records) or next_cursor is not None
                 raise _WindowStop({
