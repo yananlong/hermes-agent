@@ -399,9 +399,14 @@ def _mistral_tool_id_map(messages: list[dict[str, Any]]) -> dict[str, str]:
     the first free salted digest. The map is a pure function of the pairing keys in the
     request, so a retry and the next turn of the same history send the same ids.
 
-    A result whose call is no longer in the history still gets a key here: a valid id stays
-    itself, and a raw id that would hash onto a live call's id is salted away instead of
-    borrowing that call's name.
+    A result whose call is no longer in the history still gets a key here: it is assigned after
+    every call, by the same rule, so a result that already spells a live call's wire id takes
+    the first free salted digest instead of borrowing that call's name (the provider resolves
+    a result's tool by id alone — it would run the stray result as the live call), and a valid
+    id nobody claimed keeps its identity. Every assigned id joins ``claimed``, so results
+    cannot fall on one another either. A result that still matches no call on the wire is
+    unmatched by construction: its id is unique to that result, which is the provider's cue to
+    refuse it rather than attach it to a live call.
     """
     wire: dict[str, str] = {}
     claimed: set[str] = set()
@@ -430,10 +435,7 @@ def _mistral_tool_id_map(messages: list[dict[str, Any]]) -> dict[str, str]:
         key = coalesce_tool_call_id({"id": msg.get("tool_call_id")})
         if not key or key in wire:
             continue
-        if _MISTRAL_TOOL_ID_RE.fullmatch(key):
-            wire[key] = key
-            continue
-        candidate = _mistral_digest(key)
+        candidate = _mistral_tool_id(key)
         salt = 0
         while candidate in claimed:
             salt += 1
@@ -463,7 +465,9 @@ def _sanitize_message(
     a composite ``call|item`` id), and a result whose ``tool_call_id`` is the same pairing key
     follows its call. Since stored history keeps the response id on both rows, that lookup is
     what pairs a result with a call whose wire id was salted to dodge a collision; a result
-    with no call in this request falls back to the standalone mapping (a legal id unchanged).
+    with no call in this request follows the standalone entry the map gave it (a legal id
+    stays itself unless a live call already holds it). The map is the only source of a wire
+    id, so every id a request emits has been through its ``claimed`` bookkeeping.
     """
     if not isinstance(msg, dict):
         return None
@@ -488,9 +492,7 @@ def _sanitize_message(
     remapped = False
     if mistral_tool_ids is not None and msg.get("role") == "tool":
         result_key = coalesce_tool_call_id({"id": msg.get("tool_call_id")})
-        mapped = None
-        if result_key:
-            mapped = mistral_tool_ids.get(result_key) or _mistral_tool_id(result_key)
+        mapped = mistral_tool_ids.get(result_key) if result_key else None
         if mapped is not None and mapped != msg["tool_call_id"]:
             out_msg["tool_call_id"] = mapped
             remapped = True
