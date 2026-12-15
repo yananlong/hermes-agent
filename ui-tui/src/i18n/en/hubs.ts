@@ -126,7 +126,8 @@ export const hubsEn = {
         history: (index: number, total: number) => ` · [ / ] history ${index}/${total}`,
         detail: (controls: string) =>
           `↑↓/jk scroll · PgUp/PgDn page · g/G top/bottom · Esc/← back to list${controls} · q close`,
-        chat: '↑↓/jk scroll · PgUp/PgDn page · g/G top/bottom · e steer · x stop · Esc back to roster · q close'
+        chat: (toolsVisible: boolean, expanded: boolean) =>
+          `↑↓/jk scroll · ${toolsVisible ? `v ${expanded ? 'collapse' : 'expand'} tool details` : 'tools hidden'} · PgUp/PgDn page · g/G top/bottom · e steer · x stop · Esc back to roster · q close`
       }
     },
     agentsPanel: {

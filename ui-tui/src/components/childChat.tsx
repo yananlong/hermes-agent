@@ -12,46 +12,55 @@ import {
 import type { GatewayClient } from '../gatewayClient.js'
 import { useT } from '../i18n/useT.js'
 import type { Theme } from '../theme.js'
-import type { ChildChatEntry, SubagentProgress } from '../types.js'
+import type { ChildChatEntry, LinkedToolActivity, SubagentProgress } from '../types.js'
 
-/** Longest single entry body the chat renders inline. The full text stays in
- * the entry (and in the child's own transcript); this bounds one giant tool
- * result from owning the whole scroll viewport. */
-const ENTRY_RENDER_CAP = 8 * 1024
+import { ToolActivityRow } from './toolActivityRow.js'
+
+/** Expanded child tool details stay bounded so one result cannot dominate the TUI render. */
+const TOOL_DETAIL_RENDER_CAP = 8 * 1024
 /** Poll cadence while the child runs, matching the operational tail view. */
 const POLL_MS = 1500
 
-const renderBody = (body: string): { text: string; cut: number } =>
-  body.length > ENTRY_RENDER_CAP
-    ? { cut: body.length - ENTRY_RENDER_CAP, text: body.slice(0, ENTRY_RENDER_CAP) }
-    : { cut: 0, text: body }
-
-const ArgsLine = ({ args, name, t }: { args?: Record<string, unknown>; name: string; t: Theme }) => {
+const stringifyArgs = (args?: Record<string, unknown>): string | undefined => {
   if (!args || Object.keys(args).length === 0) {
-    return null
+    return undefined
   }
-
-  let asJson: string
 
   try {
-    asJson = JSON.stringify(args, null, 2) ?? '{}'
+    return JSON.stringify(args, null, 2) ?? '{}'
   } catch {
-    asJson = String(args)
+    return String(args)
   }
-
-  const { cut, text } = renderBody(asJson)
-
-  return (
-    <Box flexDirection="row" flexWrap="wrap">
-      <Text color={t.color.muted}>{`${name} args:`}</Text>
-      <Text color={t.color.muted} wrap="wrap">
-        {` ${text}${cut > 0 ? ` … [+${cut} chars]` : ''}`}
-      </Text>
-    </Box>
-  )
 }
+const storedToolActivity = (entry: ChildChatEntry): LinkedToolActivity => ({
+  ...(entry.toolCallId && { callId: entry.toolCallId }),
+  ...(stringifyArgs(entry.toolArgs) && { args: stringifyArgs(entry.toolArgs) }),
+  complete: entry.toolComplete ?? true,
+  context: entry.toolContext ?? '',
+  ...(entry.isError && { error: true }),
+  ...(entry.toolExitCode !== undefined && { exitCode: entry.toolExitCode }),
+  name: entry.toolName ?? 'tool',
+  paired: entry.toolPaired ?? Boolean(entry.toolCallId || entry.toolArgs),
+  ...(entry.toolResult !== undefined && { result: entry.toolResult }),
+  ...(entry.toolSucceeded !== undefined && { succeeded: entry.toolSucceeded }),
+  ...(entry.truncated && { truncated: true })
+})
 
-const EntryView = ({ entry, showReasoning, t }: { entry: ChildChatEntry; showReasoning: boolean; t: Theme }) => {
+const EntryView = ({
+  entry,
+  expandToolDetails,
+  showReasoning,
+  showToolPreviews,
+  showTools,
+  t
+}: {
+  entry: ChildChatEntry
+  expandToolDetails: boolean
+  showReasoning: boolean
+  showToolPreviews: boolean
+  showTools: boolean
+  t: Theme
+}) => {
   if (entry.role === 'user') {
     return (
       <Text color={t.color.accent} wrap="wrap">
@@ -69,28 +78,15 @@ const EntryView = ({ entry, showReasoning, t }: { entry: ChildChatEntry; showRea
   }
 
   if (entry.role === 'tool') {
-    const { cut, text } = renderBody(entry.toolResult ?? '')
-
-    return (
-      <Box flexDirection="column">
-        <Text color={entry.isError ? t.color.error : t.color.text} wrap="wrap">
-          <Text bold color={entry.isError ? t.color.error : t.color.label}>
-            ⚙ {entry.toolName}
-          </Text>{' '}
-          <Text color={t.color.muted}>{entry.toolCallId ? `· ${entry.toolCallId}` : ''}</Text>
-        </Text>
-
-        <ArgsLine args={entry.toolArgs} name={entry.toolName!} t={t} />
-
-        {text ? (
-          <Text color={t.color.muted} wrap="wrap">
-            {`${text}${cut > 0 ? ` … [+${cut} chars]` : ''}`}
-          </Text>
-        ) : null}
-
-        {entry.truncated ? <Text color={t.color.muted}>… (row truncated by the transcript page)</Text> : null}
-      </Box>
-    )
+    return showTools ? (
+      <ToolActivityRow
+        expandDetails={expandToolDetails}
+        maxDetailChars={TOOL_DETAIL_RENDER_CAP}
+        showPreview={showToolPreviews}
+        theme={t}
+        tool={storedToolActivity(entry)}
+      />
+    ) : null
   }
 
   // Assistant: reasoning sidecar under the display setting, then the reply.
@@ -124,6 +120,9 @@ export function ChildChatView({
   gw,
   id,
   item,
+  expandToolDetails,
+  showToolPreviews,
+  showTools,
   showReasoning,
   sid,
   t
@@ -131,6 +130,9 @@ export function ChildChatView({
   gw: GatewayClient
   id: string
   item: SubagentProgress
+  expandToolDetails: boolean
+  showToolPreviews: boolean
+  showTools: boolean
   showReasoning: boolean
   sid: string
   t: Theme
@@ -195,7 +197,15 @@ export function ChildChatView({
         ) : null}
 
         {entries.map(entry => (
-          <EntryView entry={entry} key={entry.id} showReasoning={showReasoning} t={t} />
+          <EntryView
+            entry={entry}
+            expandToolDetails={expandToolDetails}
+            key={entry.id}
+            showReasoning={showReasoning}
+            showToolPreviews={showToolPreviews}
+            showTools={showTools}
+            t={t}
+          />
         ))}
 
         {/* Live lane: deltas that arrived after the last flushed row. The next
@@ -212,20 +222,32 @@ export function ChildChatView({
           </Text>
         ) : null}
 
-        {state?.liveTools.map(tool => (
-          <Text key={`${tool.callId ?? tool.name}:${tool.startedAt}`} wrap="wrap">
-            <Text color={tool.done ? (tool.isError ? t.color.error : t.color.statusGood) : t.color.accent}>
-              {tool.done ? (tool.isError ? '✗' : '✓') : '◌'}
-            </Text>{' '}
-            <Text color={t.color.text}>{tool.name}</Text>
-            {tool.preview ? <Text color={t.color.muted}>{` ${compact(tool.preview)}`}</Text> : null}
-          </Text>
-        ))}
+        {showTools
+          ? state?.liveTools.map(tool => (
+              <ToolActivityRow
+                expandDetails={expandToolDetails}
+                inProgress={!tool.done}
+                key={`${tool.callId ?? tool.name}:${tool.startedAt}`}
+                maxDetailChars={TOOL_DETAIL_RENDER_CAP}
+                resultPending={tool.done}
+                showPreview={showToolPreviews}
+                theme={t}
+                tool={{
+                  ...(tool.callId && { callId: tool.callId }),
+                  ...(stringifyArgs(tool.args) && { args: stringifyArgs(tool.args) }),
+                  complete: false,
+                  context: tool.preview ?? '',
+                  ...(tool.isError && { error: true }),
+                  name: tool.name,
+                  paired: true,
+                  ...(tool.done && { succeeded: !tool.isError })
+                }}
+              />
+            ))
+          : null}
 
         {running && entries.length > 0 ? <Text color={t.color.muted}>{T.following}</Text> : null}
       </Box>
     </Box>
   )
 }
-
-const compact = (text: string) => (text.length > 96 ? `${text.slice(0, 96)}…` : text)

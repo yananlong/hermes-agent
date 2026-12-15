@@ -263,8 +263,13 @@ describe('childChatStore', () => {
         role: 'tool',
         toolArgs: { command: 'ls -la' },
         toolCallId: undefined,
+        toolComplete: true,
+        toolContext: undefined,
+        toolExitCode: undefined,
         toolName: 'terminal',
+        toolPaired: true,
         toolResult: 'line1\nline2\n',
+        toolSucceeded: undefined,
         truncated: false
       },
       {
