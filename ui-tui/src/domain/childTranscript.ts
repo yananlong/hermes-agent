@@ -250,17 +250,26 @@ export const toolResultDetails = (content: unknown): ToolResultDetails => {
  * treating an empty successful command as its raw protocol JSON. */
 export const toolResultText = (content: unknown): string | undefined => toolResultDetails(content).text
 
-const toToolEntry = (r: ChildTranscriptRow, id: string, createdAt?: number): ChildChatEntry => ({
-  createdAt,
-  id,
-  isError: false,
-  role: 'tool',
-  toolArgs: r.args ?? undefined,
-  toolCallId: r.tool_call_id ?? undefined,
-  toolName: r.name ?? 'tool',
-  toolResult: toolResultText(r.content),
-  truncated: Boolean(r.truncated)
-})
+const toToolEntry = (r: ChildTranscriptRow, id: string, createdAt?: number): ChildChatEntry => {
+  const result = toolResultDetails(r.content)
+
+  return {
+    createdAt,
+    id,
+    isError: result.error === true,
+    role: 'tool',
+    toolArgs: r.args ?? undefined,
+    toolCallId: r.tool_call_id ?? undefined,
+    toolComplete: r.content != null,
+    toolContext: r.context ?? undefined,
+    toolExitCode: result.exitCode,
+    toolName: r.name ?? 'tool',
+    toolPaired: Boolean(r.tool_call_id || r.args),
+    toolResult: result.text,
+    toolSucceeded: result.succeeded,
+    truncated: Boolean(r.truncated)
+  }
+}
 
 /** An assistant/user/system row, null when it has nothing to show (an empty or hidden row). */
 const toMessageEntry = (r: ChildTranscriptRow, id: string, createdAt?: number): ChildChatEntry | null => {

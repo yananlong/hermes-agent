@@ -6,7 +6,12 @@ import stripAnsi from 'strip-ansi'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { applyAgentSnapshot } from '../app/agentRoster.js'
-import { applyChildLiveDelta, releaseAllChildChats } from '../app/childChatStore.js'
+import {
+  applyChildLiveDelta,
+  applyChildToolCompleted,
+  applyChildToolStart,
+  releaseAllChildChats
+} from '../app/childChatStore.js'
 import { resetDelegationState } from '../app/delegationStore.js'
 import { patchTurnState } from '../app/turnStore.js'
 import { getUiState, patchUiState, resetUiState } from '../app/uiStore.js'
@@ -93,6 +98,12 @@ const mount = async (gw: GatewayClient, rows: number) => {
   return { output: () => output, stdin, view }
 }
 
+const latestFrame = (output: string) => {
+  const start = output.lastIndexOf('Spawn tree')
+
+  return start >= 0 ? output.slice(start) : output
+}
+
 describe('agents overlay child chat', () => {
   beforeEach(() => {
     resetDelegationState()
@@ -129,13 +140,24 @@ describe('agents overlay child chat', () => {
         }
       )
 
-      // Chronology: task, reasoning (display on), tool call + result, reply.
-      const out = harness.output()
+      // Chronology: task, reasoning, compact tool box, reply. Full arguments and
+      // result remain available without flooding the chat by default.
+      const out = latestFrame(harness.output())
       expect(out).toContain('❯ Audit the sa-live wire contract')
       expect(out).toContain('check the fields')
-      expect(out).toContain('search_files')
-      expect(out).toContain('"pattern": "subagent"')
+      expect(out).toContain('▸ ⚙ Search Files')
+      expect(out).not.toContain('"pattern": "subagent"')
       expect(out).toContain('src/app/childChatStore.ts:1:10')
+
+      // Keyboard users can expand and collapse tool details without leaving
+      // the child chat; no additional transcript read should be necessary.
+      harness.stdin.write('v')
+      await vi.waitFor(() => expect(latestFrame(harness.output())).toContain('"pattern": "subagent"'))
+      expect(latestFrame(harness.output())).toContain('Result:')
+
+      harness.stdin.write('v')
+      await vi.waitFor(() => expect(latestFrame(harness.output())).toContain('▸ ⚙ Search Files'))
+      expect(latestFrame(harness.output())).not.toContain('"pattern": "subagent"')
 
       // Nothing attached or rehomed the parent session to open the chat.
       const methods = (gw as unknown as { request: ReturnType<typeof vi.fn> }).request.mock.calls.map(call => call[0])
@@ -200,7 +222,7 @@ describe('agents overlay child chat', () => {
     try {
       await vi.waitFor(() => expect(harness.output()).toContain('Audit the sa-live wire contract'))
       harness.stdin.write('\r')
-      await vi.waitFor(() => expect(harness.output()).toContain('search_files'))
+      await vi.waitFor(() => expect(harness.output()).toContain('Search Files'))
 
       // Deltas the parent stream relays while the child runs; the rows that will cover them
       // are not in the page yet, so the chat owns the in-flight text.
@@ -209,6 +231,111 @@ describe('agents overlay child chat', () => {
 
       await vi.waitFor(() => expect(harness.output()).toContain('weighing the identity fields'))
       expect(harness.output()).toContain('and the reply is still streaming')
+    } finally {
+      harness.view.unmount()
+      harness.view.cleanup()
+      releaseAllChildChats()
+    }
+  })
+
+  it('shows live tool details on demand and keeps an unfinished result explicitly pending', async () => {
+    patchTurnState({ subagents: [liveChild('sa-live')] })
+    const gw = buildGateway({ transcript: { available: true, next_cursor: null, reset: true, rows: [], running: true } })
+    const harness = await mount(gw, 30)
+
+    try {
+      await vi.waitFor(() => expect(latestFrame(harness.output())).toContain('Audit the sa-live wire contract'))
+      harness.stdin.write('\r')
+      await vi.waitFor(() => expect(latestFrame(harness.output())).toContain('No transcript rows yet'))
+
+      applyChildToolStart('sa-live', {
+        subagent_id: 'sa-live',
+        tool_args: { path: 'safe.txt' },
+        tool_call_id: 'call-live',
+        tool_name: 'read_file',
+        tool_preview: 'safe.txt'
+      })
+
+      await vi.waitFor(() => expect(latestFrame(harness.output())).toContain('◌'))
+      expect(latestFrame(harness.output())).not.toContain('"path": "safe.txt"')
+
+      harness.stdin.write('v')
+      await vi.waitFor(() => expect(latestFrame(harness.output())).toContain('"path": "safe.txt"'))
+      expect(latestFrame(harness.output())).toContain('Tool call in progress.')
+
+      applyChildToolCompleted('sa-live', {
+        is_error: true,
+        subagent_id: 'sa-live',
+        tool_call_id: 'call-live',
+        tool_name: 'read_file'
+      })
+
+      await vi.waitFor(() => expect(latestFrame(harness.output())).toContain('✗'))
+      expect(latestFrame(harness.output())).toContain('Tool call completed; waiting for the transcript result.')
+      expect(latestFrame(harness.output())).not.toContain('Result:')
+    } finally {
+      harness.view.unmount()
+      harness.view.cleanup()
+      releaseAllChildChats()
+    }
+  })
+
+  it('renders a stored tool failure compactly, then exposes its readable result on expansion', async () => {
+    patchTurnState({ subagents: [liveChild('sa-failed', 'completed')] })
+    const gw = buildGateway({
+      transcript: {
+        available: true,
+        next_cursor: null,
+        reset: true,
+        rows: [
+          {
+            args: { command: 'false' },
+            content: '{"output":"","exit_code":2,"error":"boom"}',
+            context: 'false',
+            name: 'terminal',
+            role: 'tool',
+            row_id: 1,
+            tool_call_id: 'call-fail'
+          }
+        ],
+        running: false
+      }
+    })
+    const harness = await mount(gw, 30)
+
+    try {
+      await vi.waitFor(() => expect(latestFrame(harness.output())).toContain('Audit the sa-failed wire contract'))
+      harness.stdin.write('\r')
+      await vi.waitFor(() => expect(latestFrame(harness.output())).toContain('✗'))
+      expect(latestFrame(harness.output())).toContain('▸ ⚙ Terminal("false")')
+      expect(latestFrame(harness.output())).not.toContain('"command": "false"')
+
+      harness.stdin.write('v')
+      await vi.waitFor(() => expect(latestFrame(harness.output())).toContain('"command": "false"'))
+      expect(latestFrame(harness.output())).toContain('boom')
+      expect(latestFrame(harness.output())).toContain('[exit 2]')
+      expect(latestFrame(harness.output())).not.toContain('✓')
+    } finally {
+      harness.view.unmount()
+      harness.view.cleanup()
+      releaseAllChildChats()
+    }
+  })
+
+  it('lets the keyboard collapse details that were explicitly expanded by settings', async () => {
+    patchTurnState({ subagents: [liveChild('sa-live')] })
+    patchUiState({ sections: { tools: 'expanded' } })
+    const harness = await mount(buildGateway(), 30)
+
+    try {
+      await vi.waitFor(() => expect(latestFrame(harness.output())).toContain('Audit the sa-live wire contract'))
+      harness.stdin.write('\r')
+      await vi.waitFor(() => expect(latestFrame(harness.output())).toContain('"pattern": "subagent"'))
+
+      harness.stdin.write('v')
+      await vi.waitFor(() => expect(latestFrame(harness.output())).toContain('▸ ⚙ Search Files'))
+      expect(latestFrame(harness.output())).not.toContain('"pattern": "subagent"')
+      expect(latestFrame(harness.output())).toContain('v expand tool details')
     } finally {
       harness.view.unmount()
       harness.view.cleanup()
@@ -230,7 +357,7 @@ describe('agents overlay child chat', () => {
       )
 
       const out = harness.output()
-      expect(out).toContain('search_files')
+      expect(out).toContain('Search Files')
       expect(out).not.toContain('check the fields')
     } finally {
       harness.view.unmount()

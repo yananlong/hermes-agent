@@ -19,6 +19,7 @@ import { type ProcessRow, useProcessRows } from '../app/processRoster.js'
 import { isTranscriptEndKey } from '../app/scroll.js'
 import { $spawnDiff, $spawnHistory, clearDiffPair, type SpawnSnapshot } from '../app/spawnHistoryStore.js'
 import { $uiState } from '../app/uiStore.js'
+import { sectionMode } from '../domain/details.js'
 import type { GatewayClient } from '../gatewayClient.js'
 import { messages } from '../i18n/runtime.js'
 import type { Translations } from '../i18n/types.js'
@@ -682,6 +683,9 @@ function DetailPane({
   replayMode,
   scrollRef,
   selected,
+  expandToolDetails,
+  showToolPreviews,
+  showTools,
   showReasoning,
   sid,
   t
@@ -692,6 +696,9 @@ function DetailPane({
   replayMode: boolean
   scrollRef: RefObject<null | ScrollBoxHandle>
   selected: SubagentNode | null
+  expandToolDetails: boolean
+  showToolPreviews: boolean
+  showTools: boolean
   showReasoning: boolean
   sid: null | string
   t: Theme
@@ -700,11 +707,14 @@ function DetailPane({
     <AgentLiveTail gw={gw} id={selected.item.id} key={selected.item.id} sid={sid} t={t} />
   ) : selected && sid && mode === 'chat' ? (
     <ChildChatView
+      expandToolDetails={expandToolDetails}
       gw={gw}
       id={selected.item.id}
       item={selected.item}
       key={selected.item.id}
       showReasoning={showReasoning}
+      showToolPreviews={showToolPreviews}
+      showTools={showTools}
       sid={sid}
       t={t}
     />
@@ -757,7 +767,13 @@ export function AgentsOverlay({ gw, initialHistoryIndex = 0, onClose, t }: Agent
   // chat = the selected child's own scrollable transcript (Enter), tail = the
   // compact operational log (t), steer = the steer form (e).
   const [mode, setMode] = useState<'chat' | 'detail' | 'list' | 'steer' | 'tail'>('list')
-  const { sid, showReasoning } = useStore($uiState)
+  const [toolDetailsToggled, setToolDetailsToggled] = useState<boolean | null>(null)
+  const { detailsMode, detailsModeCommandOverride, sections, sid, showReasoning } = useStore($uiState)
+  const toolsMode = sectionMode('tools', detailsMode, sections, detailsModeCommandOverride)
+  const defaultToolDetailsExpanded = toolsMode === 'expanded' && (detailsModeCommandOverride || sections.tools === 'expanded')
+  const toolDetailsExpanded = toolDetailsToggled ?? defaultToolDetailsExpanded
+  const showTools = toolsMode !== 'hidden'
+  const showToolPreviews = toolsMode === 'expanded'
   const processRows = useProcessRows(now)
 
   const detailScrollRef = useRef<null | ScrollBoxHandle>(null)
@@ -925,6 +941,10 @@ export function AgentsOverlay({ gw, initialHistoryIndex = 0, onClose, t }: Agent
       return closeWithCleanup()
     }
 
+    if (mode === 'chat' && ch === 'v' && !key.ctrl && toolsMode !== 'hidden') {
+      return setToolDetailsToggled(value => !(value ?? defaultToolDetailsExpanded))
+    }
+
     if (ch === 'e' && selected && sid && !replayMode) {
       steerReturnRef.current = steerReturnMode(mode)
 
@@ -944,6 +964,10 @@ export function AgentsOverlay({ gw, initialHistoryIndex = 0, onClose, t }: Agent
     }
 
     if (key.escape) {
+      if (mode === 'chat') {
+        setToolDetailsToggled(null)
+      }
+
       return mode !== 'list' ? setMode('list') : closeWithCleanup()
     }
 
@@ -970,6 +994,10 @@ export function AgentsOverlay({ gw, initialHistoryIndex = 0, onClose, t }: Agent
 
     if (mode === 'chat' || mode === 'detail' || mode === 'tail') {
       if (key.leftArrow || ch === 'h') {
+        if (mode === 'chat') {
+          setToolDetailsToggled(null)
+        }
+
         return setMode('list')
       }
 
@@ -1017,6 +1045,8 @@ export function AgentsOverlay({ gw, initialHistoryIndex = 0, onClose, t }: Agent
     // owner-authorized transcript read serves both; the compact tail stays on
     // 't' and the snapshot detail on 'd' / '→'.
     if (key.return && selected) {
+      setToolDetailsToggled(null)
+
       return setMode('chat')
     }
 
@@ -1140,6 +1170,7 @@ export function AgentsOverlay({ gw, initialHistoryIndex = 0, onClose, t }: Agent
         </Box>
       ) : (
         <DetailPane
+          expandToolDetails={toolDetailsExpanded}
           gw={gw}
           mode={mode}
           now={now}
@@ -1147,6 +1178,8 @@ export function AgentsOverlay({ gw, initialHistoryIndex = 0, onClose, t }: Agent
           scrollRef={detailScrollRef}
           selected={selected}
           showReasoning={showReasoning}
+          showToolPreviews={showToolPreviews}
+          showTools={showTools}
           sid={sid}
           t={t}
         />
@@ -1174,7 +1207,7 @@ export function AgentsOverlay({ gw, initialHistoryIndex = 0, onClose, t }: Agent
           </Text>
         ) : (
           <Text color={t.color.muted} wrap="truncate-end">
-            {mode === 'chat' ? T.hint.chat : T.hint.detail(controlsHint)}
+            {mode === 'chat' ? T.hint.chat(showTools, toolDetailsExpanded) : T.hint.detail(controlsHint)}
           </Text>
         )}
       </Box>

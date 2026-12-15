@@ -82,8 +82,14 @@ export interface ChildChatEntry {
    * the persisted result body (`include_tool_results` child read). */
   toolArgs?: Record<string, unknown>
   toolCallId?: string
+  /** Tool rows: projected call context and result metadata for the compact activity box. */
+  toolComplete?: boolean
+  toolContext?: string
+  toolExitCode?: number
   toolName?: string
+  toolPaired?: boolean
   toolResult?: string
+  toolSucceeded?: boolean
   truncated?: boolean
 }
 
