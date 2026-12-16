@@ -1,9 +1,12 @@
 import { atom, computed } from 'nanostores'
 
 import { findGroup, findGroupOfPane, type LayoutNode } from '@/components/pane-shell/tree/model'
-import { $activeTreeGroup, $hiddenTreePanes, $layoutTree } from '@/components/pane-shell/tree/store'
+import { resolveDisplayedGroupPanes } from '@/components/pane-shell/tree/renderer/strip-visibility'
+import { $activeTreeGroup, $hiddenTreePanes, $layoutTree, $narrowViewport } from '@/components/pane-shell/tree/store'
 import { $routeCollapsedPanes } from '@/components/pane-shell/tree/store-route-collapse'
-import { $workspaceMode } from '@/components/pane-shell/workspace-scope'
+import { $workspaceMode, $workspaceOwnerKey, workspaceScopeKey } from '@/components/pane-shell/workspace-scope'
+import { registry } from '@/contrib/registry'
+import type { Contribution } from '@/contrib/types'
 
 import { $selectedStoredSessionId } from './session'
 import { isRegisteredToolPanelPane } from './tool-panel-panes'
@@ -109,15 +112,30 @@ export const $focusedStoredSessionId = computed([$focusedTreePaneId, $selectedSt
   active?.startsWith(TILE_PANE_PREFIX) ? active.slice(TILE_PANE_PREFIX.length) : selected
 )
 
+/** The `paneFor` the count feeds the renderer's resolver. Every ordinary pane answers from the
+ *  registry, so a stale tool pane the strip cannot paint is never taken for the zone's front tab.
+ *  A CHAT pane answers by its id: `workspace` and the `session-tile:`s the mirror owns ARE the
+ *  chats, and their contribution is registered with the pane — a tree that still names one for the
+ *  beat after its entry left is a teardown, not a chat that vanished from the screen, and reading it
+ *  as one would drop that chat's previews mid-sweep. */
+function paneFor(registered: readonly Contribution[], id: string): Contribution | undefined {
+  return registered.find(contribution => contribution.id === id) ?? (isChatPane(id) ? { area: 'panes', id } : undefined)
+}
+
 /** The chat panes on screen in the layout tree, in tree order: `workspace` (the primary chat) and
  *  any `session-tile:` tiles. A zone answers with the pane it PAINTS — its front tab while that tab
- *  can show, else the first tab that can, the renderer's own fallback
- *  (renderer/strip-visibility.ts) — because a zone's front tab outlives its visibility: a tool
- *  stacked into a chat's strip and then closed leaves the chat on screen with `active` still naming
- *  the tool. Shared by the tool panel (it belongs to the chats on screen) and the preview drawer
- *  (it lists their tabs). */
+ *  can show, else the pane the renderer falls back to — and "can show" is the RENDERER's rule: it
+ *  comes from the renderer's own resolver (`resolveDisplayedGroupPanes`) with the inputs the
+ *  renderer passes, never a copy of it. A pane the strip does not paint — unregistered (a pane left
+ *  over from another profile's tree), chrome-hidden, route-collapsed, narrow-collapsed, or not the
+ *  zone's remembered front tab — is not the chat on screen. Shared by the tool panel (it belongs to
+ *  the chats on screen) and the preview drawer (it lists their tabs). A minimized zone paints
+ *  nothing and the renderer never mounts it, so it is skipped here. */
 function chatPaneIds(tree: LayoutNode, hidden: ReadonlySet<string>, routeCollapsed: ReadonlySet<string>): string[] {
   const panes: string[] = []
+  const narrow = $narrowViewport.get()
+  const memoryKey = workspaceScopeKey($workspaceMode.get(), $workspaceOwnerKey.get())
+  const registered = registry.getArea('panes')
 
   const visit = (node: LayoutNode) => {
     if (node.type === 'split') {
@@ -130,11 +148,16 @@ function chatPaneIds(tree: LayoutNode, hidden: ReadonlySet<string>, routeCollaps
       return
     }
 
-    const showable = node.panes.filter(id => !hidden.has(id) && !routeCollapsed.has(id))
-    const painted = node.active && showable.includes(node.active) ? node.active : showable[0]
+    const { activeId } = resolveDisplayedGroupPanes(node, {
+      hiddenPanes: hidden,
+      memoryKey,
+      narrow,
+      paneFor: id => paneFor(registered, id),
+      routeCollapsed
+    })
 
-    if (painted && isChatPane(painted)) {
-      panes.push(painted)
+    if (activeId && isChatPane(activeId)) {
+      panes.push(activeId)
     }
   }
 
@@ -149,7 +172,7 @@ let lastChatPanesKey = ''
 let lastChatPanes: string[] = []
 
 export const $visibleChatPaneIds = computed(
-  [$layoutTree, $hiddenTreePanes, $routeCollapsedPanes],
+  [$layoutTree, $hiddenTreePanes, $routeCollapsedPanes, $narrowViewport, $workspaceMode, $workspaceOwnerKey],
   (tree, hidden, routeCollapsed) => {
     const next = tree ? chatPaneIds(tree, hidden, routeCollapsed) : []
     const key = next.join('\n')
