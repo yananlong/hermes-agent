@@ -1,7 +1,8 @@
 import { atom, computed } from 'nanostores'
 
-import { findGroup, findGroupOfPane } from '@/components/pane-shell/tree/model'
-import { $activeTreeGroup, $layoutTree } from '@/components/pane-shell/tree/store'
+import { findGroup, findGroupOfPane, type LayoutNode } from '@/components/pane-shell/tree/model'
+import { $activeTreeGroup, $hiddenTreePanes, $layoutTree } from '@/components/pane-shell/tree/store'
+import { $routeCollapsedPanes } from '@/components/pane-shell/tree/store-route-collapse'
 import { $workspaceMode } from '@/components/pane-shell/workspace-scope'
 
 import { $selectedStoredSessionId } from './session'
@@ -106,4 +107,70 @@ export const $focusedSessionIsTile = computed($focusedTreePaneId, active =>
 
 export const $focusedStoredSessionId = computed([$focusedTreePaneId, $selectedStoredSessionId], (active, selected) =>
   active?.startsWith(TILE_PANE_PREFIX) ? active.slice(TILE_PANE_PREFIX.length) : selected
+)
+
+/** The chat panes on screen in the layout tree, in tree order: `workspace` (the primary chat) and
+ *  any `session-tile:` tiles. A zone answers with the pane it PAINTS — its front tab while that tab
+ *  can show, else the first tab that can, the renderer's own fallback
+ *  (renderer/strip-visibility.ts) — because a zone's front tab outlives its visibility: a tool
+ *  stacked into a chat's strip and then closed leaves the chat on screen with `active` still naming
+ *  the tool. Shared by the tool panel (it belongs to the chats on screen) and the preview drawer
+ *  (it lists their tabs). */
+function chatPaneIds(tree: LayoutNode, hidden: ReadonlySet<string>, routeCollapsed: ReadonlySet<string>): string[] {
+  const panes: string[] = []
+
+  const visit = (node: LayoutNode) => {
+    if (node.type === 'split') {
+      node.children.forEach(visit)
+
+      return
+    }
+
+    if (node.minimized) {
+      return
+    }
+
+    const showable = node.panes.filter(id => !hidden.has(id) && !routeCollapsed.has(id))
+    const painted = node.active && showable.includes(node.active) ? node.active : showable[0]
+
+    if (painted && isChatPane(painted)) {
+      panes.push(painted)
+    }
+  }
+
+  visit(tree)
+
+  return panes
+}
+
+// Kept referentially stable while the shape holds: a sash drag rewrites the tree every frame, and a
+// fresh array per write would re-run every subscriber (the preview drawer's mirror included).
+let lastChatPanesKey = ''
+let lastChatPanes: string[] = []
+
+export const $visibleChatPaneIds = computed(
+  [$layoutTree, $hiddenTreePanes, $routeCollapsedPanes],
+  (tree, hidden, routeCollapsed) => {
+    const next = tree ? chatPaneIds(tree, hidden, routeCollapsed) : []
+    const key = next.join('\n')
+
+    if (key !== lastChatPanesKey) {
+      lastChatPanesKey = key
+      lastChatPanes = next
+    }
+
+    return lastChatPanes
+  }
+)
+
+/** The stored session each chat pane on screen shows: a tile's own id, or the primary selection
+ *  behind `workspace`. */
+export const $visibleChatSessionIds = computed([$visibleChatPaneIds, $selectedStoredSessionId], (paneIds, selected) =>
+  [
+    ...new Set(
+      paneIds
+        .map(paneId => (paneId.startsWith(TILE_PANE_PREFIX) ? paneId.slice(TILE_PANE_PREFIX.length) : selected))
+        .filter((id): id is string => Boolean(id))
+    )
+  ]
 )

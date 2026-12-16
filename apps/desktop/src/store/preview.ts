@@ -42,7 +42,12 @@ import {
 } from './preview-ownership'
 import { normalizeProfileKey } from './profile'
 import { $activeSessionId, $connection, $sessions, getSessionOwnerHint, sessionMatchesStoredId } from './session'
-import { $focusedSessionIsTile, $focusedStoredSessionId } from './session-focus'
+import {
+  $focusedSessionIsTile,
+  $focusedStoredSessionId,
+  $visibleChatPaneIds,
+  $visibleChatSessionIds
+} from './session-focus'
 import { $portalShell } from './shell-variant'
 import { canOpenBrowserWindow, isBrowserWindow, openBrowserInNewWindow, windowBrowserTabId } from './windows'
 
@@ -444,12 +449,13 @@ export function previewTabIdsVisibleTo(owner: PreviewOwner): string[] {
   return buckets.flatMap(([key, tabs]) => bucketTabsFor(tabs, who, key, viewKey)).map(tab => tab.id)
 }
 
-/** Tabs the FOCUSED session sees. The layout-tree mirror renders only these,
- *  so a session switch swaps the drawer; hidden tabs stay in `$previewTabs`.
- *  The primary also shows the tabs its runtime opened before its stored id
- *  arrived: the selection can name that id a beat before the runtime binds it,
- *  and a Browser hidden in that gap would lose its page. Never under a listed
- *  session: a resume selects it a beat before it unbinds the runtime. */
+/** Tabs the FOCUSED session sees — plus, while more than one chat is on screen (a split), the tabs
+ *  the chats beside it opened: the pane set is the window's one side panel, so a chat's preview
+ *  must not leave it when another chat takes focus. The layout-tree mirror renders only these, so a
+ *  session switch swaps the drawer; hidden tabs stay in `$previewTabs`. The primary also shows the
+ *  tabs its runtime opened before its stored id arrived: the selection can name that id a beat
+ *  before the runtime binds it, and a Browser hidden in that gap would lose its page. Never under a
+ *  listed session: a resume selects it a beat before it unbinds the runtime. */
 export const $visiblePreviewTabs = computed(
   [
     $previewTabs,
@@ -458,12 +464,26 @@ export const $visiblePreviewTabs = computed(
     $pendingRuntimeByTab,
     $activeSessionId,
     $focusedSessionIsTile,
-    $selectionIsListed
+    $selectionIsListed,
+    $visibleChatPaneIds,
+    $visibleChatSessionIds
   ],
-  (tabs, sessionId, rotated, pending, activeRuntime, focusedIsTile, selectionIsListed) =>
-    tabs.filter(tab =>
-      drawerShowsTab(tab, { activeRuntime, focusedIsTile, pending, rotated, selectionIsListed, sessionId })
+  (tabs, sessionId, rotated, pending, activeRuntime, focusedIsTile, selectionIsListed, chatPaneIds, chatSessionIds) => {
+    // With one chat pane on screen this is the focused session's drawer, exactly as it always was.
+    const alsoVisible = chatPaneIds.length > 1 ? chatSessionIds : []
+
+    return tabs.filter(tab =>
+      drawerShowsTab(tab, {
+        activeRuntime,
+        alsoVisible,
+        focusedIsTile,
+        pending,
+        rotated,
+        selectionIsListed,
+        sessionId
+      })
     )
+  }
 )
 
 // The tab each session last had in front, so switching back to a session
