@@ -253,6 +253,10 @@ def _ac_try_correction(rid, session: dict, agent: Any, method: str, plain_text: 
             return None
     except Exception:
         return None
+    from gateway.session_busy_controls import steer_active_children
+    # A parent inside delegate_task drains its own buffer only after the tool returns: the words
+    # must also reach the children it is blocked on (#112095).
+    steer_active_children(agent, plain_text)
     with session["history_lock"]:
         _record_inflight_correction(session, plain_text)
         _drop_queued_duplicates_of_inflight_user(session)

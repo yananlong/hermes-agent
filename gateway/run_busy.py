@@ -774,12 +774,19 @@ class GatewayBusySessionMixin:
     def _try_agent_verb(
         self, running_agent, verb: str, text: str, session_key: str, *, event: Optional[MessageEvent] = None
     ) -> bool:
-        """Call ``running_agent.<verb>(text)`` (steer/redirect); False + warning on failure."""
+        """Call ``running_agent.<verb>(text)`` (steer/redirect) and fan the text out to the running
+        children it is blocked on; False + warning on failure."""
         try:
             call_text = self._steer_text_with_origin(text, event) if event else text
             if verb == "steer":
                 return self._steer_running_agent(running_agent, call_text)
-            return bool(getattr(running_agent, verb)(call_text))
+            if not bool(getattr(running_agent, verb)(call_text)):
+                return False
+            # A redirected parent inside delegate_task reads its own buffer only after the tool
+            # returns: the children are the work it is blocked on and take the words now, exactly
+            # as they do for a steer (gateway/session_busy_controls.py::steer_active_children).
+            self._steer_active_subagents(running_agent, call_text)
+            return True
         except Exception as exc:
             logger.warning("Gateway %s failed for session %s: %s", verb, session_key, exc)
             return False

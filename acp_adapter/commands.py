@@ -290,9 +290,14 @@ class SlashCommandsMixin:
         if not steer_text:
             return "Usage: /steer <guidance>"
 
+        from gateway.session_busy_controls import steer_active_children
         if state.is_running and hasattr(state.agent, "steer"):
             try:
                 if state.agent.steer(steer_text):
+                    # A parent inside delegate_task reads its own buffer only after the tool
+                    # returns: the children are the work it is blocked on and take the words now
+                    # (gateway/session_busy_controls.py::steer_active_children).
+                    steer_active_children(state.agent, steer_text)
                     preview = steer_text[:80] + ("..." if len(steer_text) > 80 else "")
                     return f"⏩ Steer queued for the active turn: {preview}"
             except Exception as exc:
