@@ -223,7 +223,7 @@ describe('linked Codex history in the desktop transcript', () => {
     expect(await screen.findByText('Child investigated the failure.')).toBeTruthy()
 
     // The trace lives in the side panel now: closing that tab (not a dialog) drops it.
-    act(() => closeTreePane(subagentPaneId(`hermes:subagent:codex:${SID}:${CHILD_THREAD_ID}`)))
+    act(() => closeTreePane(subagentPaneId(`hermes:subagent:codex:${CHILD_THREAD_ID}`)))
     await waitFor(() => expect(screen.queryByText('Child investigated the failure.')).toBeNull())
 
     fireEvent.click(screen.getByRole('button', { name: /^Worked/ }))

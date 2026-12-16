@@ -1,5 +1,5 @@
 import { useStore } from '@nanostores/react'
-import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { atom, computed } from 'nanostores'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -27,6 +27,7 @@ import { DelegateTool } from './delegate'
 import { subagentPaneId } from './subagent-panel'
 
 const SESSION = 'sess-delegate-test'
+const CHILD = 'child-transcript-session'
 const OVERVIEW = 'portal-overview'
 const PANE_PREFIX = 'plugin-workspace:'
 
@@ -46,12 +47,14 @@ function ToolPanelOutlet() {
   return <ContribRender key={pane.id} render={pane.render} />
 }
 
-function view(): SessionView {
-  return {
+function makeView(runtime: null | string = SESSION) {
+  const $runtimeId = atom<null | string>(runtime)
+
+  const view: SessionView = {
     kind: 'primary',
-    $runtimeId: atom<string | null>(SESSION),
-    $storedId: atom<string | null>(null),
-    $transcriptStoredId: atom<string | null>(null),
+    $runtimeId,
+    $storedId: atom<null | string>(null),
+    $transcriptStoredId: atom<null | string>(null),
     $messages: atom<ChatMessage[]>([]),
     $busy: atom(false),
     $awaitingResponse: atom(false),
@@ -66,6 +69,8 @@ function view(): SessionView {
     $reasoningEffortPending: atom(false),
     $reasoningEffortWire: atom('')
   } satisfies SessionView
+
+  return { $runtimeId, view }
 }
 
 function renderCard(
@@ -73,17 +78,21 @@ function renderCard(
   result: unknown = undefined,
   toolCallId = 'call-1'
 ) {
-  return render(
+  const session = makeView()
+
+  const rendered = render(
     <I18nProvider configClient={null} initialLocale="en">
-      <SessionViewProvider value={view()}>
+      <SessionViewProvider value={session.view}>
         <ToolPanelOutlet />
         <DelegateTool args={args} result={result} toolCallId={toolCallId} />
       </SessionViewProvider>
     </I18nProvider>
   )
+
+  return { ...rendered, $runtimeId: session.$runtimeId }
 }
 
-const nativePane = (subagentId: string) => subagentPaneId(`hermes:subagent:native:${SESSION}:${subagentId}`)
+const nativePane = (childSessionId: string) => subagentPaneId(`hermes:subagent:native:${childSessionId}`)
 
 const openPanes = () => registry.getArea('panes').filter(pane => pane.id.startsWith(PANE_PREFIX))
 
@@ -96,6 +105,7 @@ afterEach(() => {
   vi.restoreAllMocks()
   vi.useRealTimers()
   clearSessionSubagents(SESSION)
+  clearSessionSubagents('runtime-new')
   $subagentsBySession.set({})
   $activeSessionId.set(null)
 })
@@ -217,7 +227,7 @@ describe('delegate card side panel', () => {
     }) as never)
 
     upsertSubagent(SESSION, {
-      child_session_id: 'child-transcript-session',
+      child_session_id: CHILD,
       goal: 'Audit the API surface',
       status: 'running',
       subagent_id: 'worker-1'
@@ -237,8 +247,10 @@ describe('delegate card side panel', () => {
       'subagent.tail',
       expect.objectContaining({ session_id: SESSION, subagent_id: 'worker-1' })
     )
+    // A live tail is the transcript: no stored read is piled on top of it.
+    expect(request.mock.calls.some(call => call[2] === 'session.transcript')).toBe(false)
 
-    const paneId = nativePane('worker-1')
+    const paneId = nativePane(CHILD)
     const [pane] = openPanes().filter(pane => pane.id === paneId)
     expect(openPanes().filter(pane => pane.id === paneId)).toHaveLength(1)
     expect(pane?.title).toBe('Audit the API surface')
@@ -271,7 +283,7 @@ describe('delegate card side panel', () => {
     } as never)
 
     upsertSubagent(SESSION, {
-      child_session_id: 'child-transcript-session',
+      child_session_id: CHILD,
       goal: 'Audit the API surface',
       status: 'running',
       subagent_id: 'worker-1'
@@ -291,11 +303,131 @@ describe('delegate card side panel', () => {
     })
     expect(tailCalls()).toBe(2)
 
-    act(() => closeTreePane(nativePane('worker-1')))
+    act(() => closeTreePane(nativePane(CHILD)))
     await act(async () => {
       await vi.advanceTimersByTimeAsync(6000)
     })
     expect(tailCalls()).toBe(2)
+    expect(screen.queryByRole('region', { name: 'Audit the API surface' })).toBeNull()
+  })
+
+  // A finished native child is no longer in the live roster, so `subagent.tail` answers
+  // available:false. The panel must read the child's OWN stored transcript (row.sessionId) and
+  // paint it read-only instead of dead-ending on "Live transcript unavailable".
+  it("reads a finished native child's own stored transcript when the live tail is gone", async () => {
+    const request = vi.spyOn(sessionStates, 'requestForOwnedSession').mockImplementation((async (
+      _sessionId: string,
+      _request: unknown,
+      method: string
+    ) => {
+      if (method === 'subagent.tail') {
+        return { available: false, text: '', truncated: false }
+      }
+
+      return { found: true, rows: [{ role: 'assistant', text: 'stored child answer' }] }
+    }) as never)
+
+    upsertSubagent(SESSION, {
+      child_session_id: CHILD,
+      goal: 'Finished work',
+      status: 'completed',
+      subagent_id: 'worker-done'
+    })
+
+    renderCard({ tasks: [{ goal: 'Finished work' }] }, undefined, 'call-done')
+    fireEvent.click(screen.getByRole('button', { name: 'Finished work' }))
+
+    const panel = await screen.findByRole('region', { name: 'Finished work' })
+    expect(await within(panel).findByText('stored child answer')).toBeTruthy()
+    expect(panel.textContent).not.toContain('Live transcript unavailable')
+    expect(request).toHaveBeenCalledWith(
+      SESSION,
+      expect.any(Function),
+      'session.transcript',
+      expect.objectContaining({ session_id: CHILD, order: 'oldest' }),
+      30_000
+    )
+  })
+
+  // The owner session moves (a re-home / a new runtime id under the same chat). The tab is keyed
+  // by the CHILD, so a second click fronts it, and its reads follow the id the chat has now.
+  it('follows the owner session id after a re-home instead of stacking a second tab', async () => {
+    upsertSubagent(SESSION, {
+      child_session_id: CHILD,
+      goal: 'Audit the API surface',
+      status: 'running',
+      subagent_id: 'worker-1'
+    })
+
+    const request = vi.spyOn(sessionStates, 'requestForOwnedSession').mockImplementation((async () => {
+      return { available: true, text: 'child live output', truncated: false }
+    }) as never)
+
+    const { $runtimeId } = renderCard({ tasks: [{ goal: 'Audit the API surface' }] })
+    fireEvent.click(screen.getByRole('button', { name: 'Audit the API surface' }))
+    await screen.findByRole('region', { name: 'Audit the API surface' })
+
+    expect(openPanes().filter(pane => pane.id === nativePane(CHILD))).toHaveLength(1)
+
+    act(() => {
+      clearSessionSubagents(SESSION)
+      upsertSubagent('runtime-new', {
+        child_session_id: CHILD,
+        goal: 'Audit the API surface',
+        status: 'running',
+        subagent_id: 'worker-1'
+      })
+      $runtimeId.set('runtime-new')
+    })
+
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 0))
+    })
+
+    const tailSessions = () =>
+      new Set(
+        request.mock.calls.filter(call => call[2] === 'subagent.tail').map(call => call[0] as string)
+      )
+
+    expect([...tailSessions()].at(-1)).toBe('runtime-new')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Audit the API surface' }))
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 0))
+    })
+
+    expect(openPanes().filter(pane => pane.id === nativePane(CHILD))).toHaveLength(1)
+    expect(screen.getAllByRole('region', { name: 'Audit the API surface' })).toHaveLength(1)
+  })
+
+  // The composer's Close affordance (a dialog) is gone; the tab itself must be closable without a
+  // mouse — the Close button sits beside the heading and is in the tab order.
+  it('closes the tab from a keyboard-reachable Close button inside the panel', async () => {
+    vi.spyOn(sessionStates, 'requestForOwnedSession').mockResolvedValue({
+      available: true,
+      text: 'child live output',
+      truncated: false
+    } as never)
+
+    upsertSubagent(SESSION, {
+      child_session_id: CHILD,
+      goal: 'Audit the API surface',
+      status: 'running',
+      subagent_id: 'worker-1'
+    })
+
+    renderCard({ tasks: [{ goal: 'Audit the API surface' }] })
+    fireEvent.click(screen.getByRole('button', { name: 'Audit the API surface' }))
+
+    const panel = await screen.findByRole('region', { name: 'Audit the API surface' })
+    const close = within(panel).getByRole('button', { name: 'Close' })
+
+    expect(close.tabIndex).toBe(0)
+    close.focus()
+    expect(window.document.activeElement).toBe(close)
+
+    fireEvent.click(close)
+    await waitFor(() => expect(openPanes().filter(pane => pane.id === nativePane(CHILD))).toHaveLength(0))
     expect(screen.queryByRole('region', { name: 'Audit the API surface' })).toBeNull()
   })
 })

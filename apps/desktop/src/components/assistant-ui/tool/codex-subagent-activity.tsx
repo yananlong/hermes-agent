@@ -39,7 +39,6 @@ export const CodexSubagentActivity: FC<{ args: unknown; timestamp?: number }> = 
 
     openCodexSubagentTrace({
       activity: { ...activity, agentThreadId: activity.agentThreadId },
-      parentSessionId,
       title: [codexTraceTitle(copy.traceTitle, status), ...meta].filter(Boolean).join(' · ')
     })
   }
