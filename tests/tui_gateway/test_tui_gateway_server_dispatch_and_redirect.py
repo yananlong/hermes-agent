@@ -1483,6 +1483,39 @@ class _RecordingSteerAgent:
         return True
 
 
+def test_session_steer_reaches_the_subagents_the_parent_is_blocked_on():
+    """A parent inside ``delegate_task`` drains its steer buffer only after the tool returns, so the
+    children — the run — must get the words now (#112095). Steer only: no child is interrupted."""
+    class _Child:
+        def __init__(self):
+            self.steered, self.interrupted = [], 0
+
+        def steer(self, text):
+            self.steered.append(text)
+            return True
+
+        def interrupt(self, *args, **kwargs):
+            self.interrupted += 1
+            return True
+
+    children = [_Child(), _Child()]
+    agent = _RecordingSteerAgent()
+    agent._active_children = children
+    agent._active_children_lock = threading.Lock()
+    server._sessions["sid"] = _session(agent=agent, running=True)
+    try:
+        resp = server.handle_request(
+            {"id": "1", "method": "session.steer", "params": {"session_id": "sid", "text": "check auth.log"}}
+        )
+    finally:
+        server._sessions.pop("sid", None)
+
+    assert resp["result"]["status"] == "queued", resp
+    assert agent.steered == ["check auth.log"]
+    assert [child.steered for child in children] == [["check auth.log"], ["check auth.log"]]
+    assert [child.interrupted for child in children] == [0, 0]
+
+
 def test_session_steer_on_idle_session_is_rejected_not_parked():
     """#64578: with no live turn a steer has no tool call to ride. Accepting it parked the text in
     the agent's pending-steer slot, where the next turn's pre-API drain spliced it after an OLD tool

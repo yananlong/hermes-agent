@@ -1,9 +1,13 @@
 """Session-scoped busy preferences and controls of the existing execution only."""
 import asyncio
+import contextlib
+import logging
 from functools import partial
 from pathlib import Path
 
 from persistence.core.errors import AuthorityRefusal
+
+logger = logging.getLogger(__name__)
 
 
 def handlers(connection):
@@ -190,6 +194,35 @@ def person_input_joined(authority, ref):
         running.clear_turn_origin()
 
 
+def steer_active_children(agent, text):
+    """Queue *text* into every live child of *agent*; returns how many accepted it.
+
+    A parent blocked inside ``delegate_task`` drains its own steer buffer only after the tool
+    returns — i.e. after the child finishes — so a correction that lands on the parent alone sits
+    unread for the whole delegation. The platform busy path already applies this rule
+    (``gateway/run_busy.py::_steer_running_agent``, #112095); the JSON-RPC steer/redirect entry
+    points below serve the same words to the same run, so they fan them out too. Children are the
+    parent's own ``_active_children`` (identity-scoped, the same snapshot ``interrupt()`` fans out
+    to). This is a steer only, never an abort: a correction must not stop the work it corrects.
+    """
+    children = getattr(agent, '_active_children', None)
+    if not isinstance(children, (list, tuple, set)) or not children:
+        return 0
+    lock = getattr(agent, '_active_children_lock', None)
+    with lock if lock is not None else contextlib.nullcontext():
+        snapshot = list(children)
+    accepted = 0
+    for child in snapshot:
+        steer = getattr(child, 'steer', None)
+        if not callable(steer):
+            continue
+        try:
+            accepted += bool(steer(text))
+        except Exception as exc:  # health: allow BLE001 -- one child's steered model call can raise anything; its sibling must still receive the correction
+            logger.warning('Steer into subagent %r failed: %s', getattr(child, '_delegate_id', child), exc)
+    return accepted
+
+
 async def correct(connection, ref, params, *, verb):
     if (set(params) - {'session_id', 'profile', 'text', 'execution_generation', 'voice_aside'}
             or not isinstance(params.get('text'), str) or not params['text'].strip()
@@ -250,6 +283,9 @@ async def correct(connection, ref, params, *, verb):
             raise AuthorityRefusal('execution_not_ready')
         accepted = method(entry.text, ticket=entry.id, **spoken)
         if accepted:
+            # The parent cannot read its own buffer while it sits inside ``delegate_task``: the
+            # children are the run. Fan the words out to them as well (see steer_active_children).
+            steer_active_children(agent, entry.text)
             person_input_joined(authority, ref)
             # The cross-client live frame: every attached viewer learns the words now, not
             # only on the next resume (the submitting client dedupes by correction_id).

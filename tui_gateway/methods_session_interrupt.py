@@ -8,6 +8,9 @@ from the parent's ``register()`` via ``HandlerRegistry``.
 
 from .method_ctx import HandlerRegistry, bind_module
 
+# Underscore alias: bind_module publishes every non-private global onto the server namespace.
+from gateway.session_busy_controls import steer_active_children as _steer_active_children
+
 _registry = HandlerRegistry()
 method = _registry.method
 
@@ -133,6 +136,10 @@ def _apply_correction(rid, session: dict, verb: str, text: str, accepted_status:
     except Exception as exc:
         return _err(rid, 5000, f"{verb} failed: {exc}")
     if accepted:
+        # A parent inside delegate_task drains its own buffer only after the tool returns: the words
+        # must also reach the children it is blocked on (the same rule the authoritative handler
+        # applies, gateway/session_busy_controls.py::steer_active_children, #112095).
+        _steer_active_children(session["agent"], text)
         with session["history_lock"]:
             _record_inflight_correction(session, text)
             # #84417: steer does not cancel the live original, but a server queue self-copy of that original
