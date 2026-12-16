@@ -15,6 +15,7 @@ import { AlertCircle, CheckCircle2 } from '@/lib/icons'
 import { displayModelName } from '@/lib/model-status-label'
 import { useSessionSlice } from '@/lib/use-session-slice'
 import { cn } from '@/lib/utils'
+import { type SubagentPaneOwner } from '@/store/subagent-pane-owner'
 import { $subagentsBySession } from '@/store/subagents'
 
 import {
@@ -64,7 +65,7 @@ function statusGlyph(status: DelegateRowStatus, label: string): ReactNode {
  * activity, so a fan-out of five children costs ten lines of transcript
  * whatever they get up to.
  */
-function DelegateRowView({ row }: { row: DelegateRow }) {
+function DelegateRowView({ owner, row }: { owner: SubagentPaneOwner; row: DelegateRow }) {
   const { t } = useI18n()
   const copy = t.assistant.tool
   const { sessionId } = row
@@ -85,12 +86,14 @@ function DelegateRowView({ row }: { row: DelegateRow }) {
 
   // Only a child that reported its own session id has an identity to open — and that id is the
   // whole key: it survives the owner session's re-home and compression rotation. In the web UI it
-  // opens in the right-hand side panel, beside the chat, instead of a second browser tab.
+  // opens in the right-hand side panel, beside the chat, instead of a second browser tab. The
+  // owner is captured now: the panel renders outside this tile, so it cannot look it up later.
   const open = sessionId
     ? () =>
         openNativeSubagentPanel({
           childSessionId: sessionId,
           goal: row.goal,
+          owner,
           subagentId: row.id
         })
     : undefined
@@ -152,8 +155,15 @@ function DelegateRowView({ row }: { row: DelegateRow }) {
  * them nothing.
  */
 export const DelegateTool: FC<Pick<ToolPart, 'args' | 'result' | 'toolCallId'>> = ({ args, result, toolCallId }) => {
-  const sessionId = useStore(useSessionView().$runtimeId)
-  const live = useSessionSlice($subagentsBySession, sessionId)
+  const sessionView = useSessionView()
+  const runtimeSessionId = useStore(sessionView.$runtimeId)
+  const transcriptStoredId = useStore(sessionView.$transcriptStoredId)
+  const selectedStoredId = useStore(sessionView.$storedId)
+  const owner: SubagentPaneOwner = {
+    runtimeId: runtimeSessionId,
+    storedSessionId: transcriptStoredId || selectedStoredId
+  }
+  const live = useSessionSlice($subagentsBySession, runtimeSessionId)
 
   const rows = useMemo(
     () => mergeDelegateRows(delegateRowsFromCall(args, result, toolCallId), live, toolCallId),
@@ -167,7 +177,7 @@ export const DelegateTool: FC<Pick<ToolPart, 'args' | 'result' | 'toolCallId'>> 
   return (
     <div className="grid grid-cols-1 min-w-0 gap-(--tool-row-gap)" data-delegate-card="" data-slot="tool-block">
       {rows.map(row => (
-        <DelegateRowView key={row.id} row={row} />
+        <DelegateRowView key={row.id} owner={owner} row={row} />
       ))}
     </div>
   )
