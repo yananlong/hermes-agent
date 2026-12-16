@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it } from 'vitest'
 
-import { group, split } from '@/components/pane-shell/tree/model'
+import { group, type LayoutNode, split } from '@/components/pane-shell/tree/model'
 import {
   $hiddenTreePanes,
   $layoutTree,
@@ -97,5 +97,114 @@ describe('visible chat panes are the panes the renderer PAINTS', () => {
     noteActiveTreeGroup('grp-b')
 
     expect($visibleChatPaneIds.get()).toEqual(['workspace', 'session-tile:sess-2'])
+  })
+
+  // The layouts a window actually grows: nested splits, a minimized chat, a chat hidden by chrome
+  // or by its route, and a chat stacked behind a tool. The chats counted are the ones the strip
+  // PAINTS, in tree order — which is why the stale-tool row lists the chat the dead pane exposes.
+  it('counts the chats the renderer paints across nested, stacked and hidden layouts', () => {
+    // The panes the real app registers at boot (src/app/contrib/controller.tsx): a layout naming
+    // one of them while its contribution is gone is not a window the app can draw.
+    registry.register({
+      area: 'panes',
+      data: { placement: 'main', uncloseable: true },
+      id: 'workspace',
+      render: () => null,
+      title: 'workspace'
+    })
+    registry.register({
+      area: 'panes',
+      data: { collapsible: true, placement: 'right' },
+      id: 'files',
+      render: () => null,
+      title: 'files'
+    })
+    registry.register({
+      area: 'panes',
+      data: { placement: 'bottom' },
+      id: 'terminal',
+      render: () => null,
+      title: 'terminal'
+    })
+
+    const cases: [string, LayoutNode, string[], string[], string[]][] = [
+      ['one chat', group(['workspace'], { active: 'workspace', id: 'grp-a' }), [], [], ['workspace']],
+      ['row split', twoChats(), [], [], ['workspace', 'session-tile:sess-2']],
+      [
+        'nested column',
+        split('row', [
+          split('column', [
+            group(['workspace'], { active: 'workspace', id: 'x' }),
+            group(['session-tile:b'], { active: 'session-tile:b', id: 'y' })
+          ]),
+          group(['terminal'], { id: 'z' })
+        ]),
+        [],
+        [],
+        ['workspace', 'session-tile:b']
+      ],
+      [
+        'minimized chat',
+        split('row', [
+          group(['workspace'], { active: 'workspace', id: 'x' }),
+          group(['session-tile:b'], { active: 'session-tile:b', id: 'y', minimized: true })
+        ]),
+        [],
+        [],
+        ['workspace']
+      ],
+      ['hidden chat', twoChats(), ['session-tile:sess-2'], [], ['workspace']],
+      ['route-collapsed chat', twoChats(), [], ['session-tile:sess-2'], ['workspace']],
+      // A REGISTERED tool in front is painted, so the chat behind it is not on screen.
+      [
+        'stacked chat behind a tool',
+        split('row', [
+          group(['workspace'], { id: 'x' }),
+          group(['files', 'session-tile:b'], { active: 'files', id: 'y' })
+        ]),
+        [],
+        [],
+        ['workspace']
+      ],
+      // A persisted zone can still name a pane whose contribution is gone (a plugin pane left over
+      // from another profile's tree). The strip cannot paint it, so the zone paints the chat behind
+      // it — THIS is the one move off the old counter, which trusted the recorded front tab.
+      [
+        'stacked chat behind a stale tool',
+        split('row', [
+          group(['workspace'], { id: 'x' }),
+          group(['plugin:gone', 'session-tile:b'], { active: 'plugin:gone', id: 'y' })
+        ]),
+        [],
+        [],
+        ['workspace', 'session-tile:b']
+      ],
+      [
+        'three chats',
+        split('row', [
+          group(['workspace'], { id: 'x' }),
+          group(['session-tile:a'], { id: 'y' }),
+          group(['session-tile:b'], { id: 'z' })
+        ]),
+        [],
+        [],
+        ['workspace', 'session-tile:a', 'session-tile:b']
+      ],
+      [
+        'only a tile',
+        split('row', [group(['session-tile:a'], { id: 'y' }), group(['files'], { id: 'z' })]),
+        [],
+        [],
+        ['session-tile:a']
+      ]
+    ]
+
+    for (const [name, tree, hidden, collapsed, chats] of cases) {
+      $layoutTree.set(tree)
+      $hiddenTreePanes.set(new Set(hidden))
+      $routeCollapsedPanes.set(new Set(collapsed))
+
+      expect({ chats: $visibleChatPaneIds.get(), name }).toEqual({ chats, name })
+    }
   })
 })
