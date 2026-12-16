@@ -19,11 +19,11 @@ import { type InterfaceMode, modeLayout } from '@/store/interface-mode'
 import { notify } from '@/store/notifications'
 import { clearAllPaneSizeOverrides } from '@/store/panes'
 import { $portalShell, $shellChoice, rendersPortalShell } from '@/store/shell-variant'
-import { isBrowserWindow, isSecondaryWindow } from '@/store/windows'
 
 import { $workspaceMode, $workspaceOwnerKey, workspaceScopeKey } from '../workspace-scope'
 
 import { adoptMissingPanesFromSource, type AdoptPaneHint, resolveAdoptTarget } from './adopt-missing'
+import { persist } from './layout-persist'
 import {
   allPaneIds,
   anchorsFirst,
@@ -66,52 +66,6 @@ export { $panesWithCloser, registerPaneCloser, registerPaneOpener }
 writeKey('hermes.desktop.layoutTree.v1', null)
 
 const defaultTrees: Record<InterfaceMode, LayoutNode | null> = { advanced: null, simple: null }
-
-function persist(tree: LayoutNode | null) {
-  // A secondary window (single-chat pop-out) shares the origin's localStorage;
-  // writing its stripped-down DEFAULT tree back would wipe the primary's layout.
-  // A popped-out Browser is the same class of window.
-  if (isSecondaryWindow() || isBrowserWindow()) {
-    return
-  }
-
-  modeLayout.write(LAYOUT_KEYS.tree, tree === null ? null : JSON.stringify(withoutTransientPanes(tree)))
-}
-
-/**
- * The tree a reload can actually re-mount: panes that declare themselves `transient` (a subagent
- * trace, a live child) name an id nothing rebuilds at boot, so saving one leaves a tab with no
- * pane behind it and no way to close it. Every other pane — including other plugins' tabs — is
- * written exactly as it sits in memory. Emptied groups are left for the loader's `normalize`.
- */
-function withoutTransientPanes(tree: LayoutNode): LayoutNode {
-  const transient = new Set(
-    registry
-      .getArea('panes')
-      .filter(pane => (pane.data as { transient?: boolean } | undefined)?.transient === true)
-      .map(pane => pane.id)
-  )
-
-  if (transient.size === 0) {
-    return tree
-  }
-
-  const walk = (node: LayoutNode): LayoutNode => {
-    if (node.type === 'group') {
-      const panes = node.panes.filter(paneId => !transient.has(paneId))
-
-      return panes.length === node.panes.length
-        ? node
-        : { ...node, panes, active: panes.includes(node.active) ? node.active : (panes[0] ?? '') }
-    }
-
-    const children = node.children.map(walk)
-
-    return children.every((child, index) => child === node.children[index]) ? node : { ...node, children }
-  }
-
-  return walk(tree)
-}
 
 /** The live tree (null until a default is declared). A secondary window ignores
  *  the persisted (primary) layout and boots to the default — nothing but its

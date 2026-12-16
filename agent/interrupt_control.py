@@ -376,9 +376,13 @@ class InterruptControlMixin:
                 return False
             _reset_interrupt_flags(self, preserve_redirect=preserve_redirect)
             if not preserve_redirect:
+                fates = _steer_fates(self)
                 for ticket in vars(self).pop("_pending_redirect_tickets", []):
                     if ticket is not None:
-                        _steer_fates(self)[ticket] = False
+                        # Never downgrade a ticket already recorded delivered (a native steer or the
+                        # children took the words): the settlement reads False as "dropped unread"
+                        # and would run a correction the run has already applied a second time.
+                        fates.setdefault(ticket, False)
         _clear_interrupt_signals(self)
         if hard_cancel:
             # Hard stop only (see docstring). The comment that used to run unconditionally here
@@ -568,10 +572,15 @@ class InterruptControlMixin:
     def _drain_leftover_steer(self) -> Optional[str]:
         """The turn finalizer's drain: return and clear the ticketless steers (they become the next user
         turn) and keep each ticketed one buffered. A transfer is never a follow-up a restart may discard:
-        settlement withdraws it and its admission goes back to its own queue place."""
+        settlement withdraws it and its admission goes back to its own queue place. The one ticketed
+        part that does go is one already recorded delivered: its words reached the turn's live children
+        (``correction_forwarded``), and this cached agent carries its buffer into the NEXT turn, which
+        would otherwise append the correction again as a fresh user message."""
         with _ic_lock(self, "_pending_steer_lock"):
             parts = _steer_parts(self)
-            _set_steer_parts(self, [part for part in parts if part.ticket is not None])
+            fates = _steer_fates(self)
+            _set_steer_parts(self, [part for part in parts
+                                    if part.ticket is not None and fates.get(part.ticket) is not True])
         leftover = [part for part in parts if part.ticket is None]
         self._steer_leftover_voices = [part.voice for part in leftover]  # voice_turn_route.note_leftover_aside
         return "\n".join(part.text for part in leftover) or None
