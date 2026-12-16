@@ -73,6 +73,22 @@ class TestProjectionInvariants:
         r = p.project({"method": "totally/unknown", "params": {}})
         assert r.messages == []
 
+    def test_native_compaction_is_not_assistant_text_or_a_reasoning_boundary(self) -> None:
+        p = CodexEventProjector()
+        p.project({"method": "item/completed", "params": {"item": {
+            "type": "reasoning", "id": "reason", "summary": ["Reviewing the task."]
+        }}})
+        result = p.project({"method": "item/completed", "params": {"item": {
+            "type": "contextCompaction", "id": "compact", "startedAtMs": 123, "completedAtMs": 456
+        }}})
+        assert result.messages == []
+        assert result.is_tool_iteration is False
+        response = p.project({"method": "item/completed", "params": {"item": {
+            "type": "agentMessage", "id": "answer", "text": "Done."
+        }}})
+        assert response.messages[0]["content"] == "Done."
+        assert response.messages[0]["reasoning"] == "Reviewing the task."
+
 
 class TestCommandExecutionProjection:
     """Real captured notification → assistant tool_call + tool result."""

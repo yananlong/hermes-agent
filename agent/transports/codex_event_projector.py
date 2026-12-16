@@ -228,6 +228,11 @@ class CodexEventProjector:
             if self._pending_reasoning:
                 self._pending_reasoning = [self._reasoning("\n".join(self._pending_reasoning))]
             return ProjectionResult()
+        if item_type == "contextCompaction":
+            # This records a native context boundary, not user-facing conversation. Skip it
+            # before `_assistant_message` so readable reasoning remains attached to the next
+            # actual assistant message instead of being consumed by metadata.
+            return ProjectionResult()
         if item_type == "userMessage":
             return self._stamp_native_rows(self._project_user_message(item), item_id)
         tool_projection = self._TOOL_PROJECTIONS.get(item_type)
