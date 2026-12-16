@@ -5659,6 +5659,7 @@ export interface CanonicalSnapshot {
   pending: CanonicalPendingAdmission[]
   queue_held?: boolean | null
   prompts: CanonicalPendingPrompt[]
+  inflight?: InflightTurn | null
   info: CanonicalSnapshotInfo
   pending_connection?: ConnectionRequestPayload | null
   todo_state?: TodoState | null

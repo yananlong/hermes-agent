@@ -11698,6 +11698,17 @@
             "title": "Prompts",
             "type": "array"
           },
+          "inflight": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InflightTurn"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
           "info": {
             "$ref": "#/components/schemas/CanonicalSnapshotInfo"
           },
