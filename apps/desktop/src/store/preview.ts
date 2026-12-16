@@ -1605,12 +1605,14 @@ export function markPreviewTabMissing(tabIdOrUrl: string) {
   $previewTabs.set(current.map(tab => (hit(tab) ? { ...tab, target: { ...tab.target, missing: true } } : tab)))
 }
 
-/** Show the Browser — the surface, not a page. Keeps whatever it was last
- *  showing so the hotkey re-fronts your page instead of wiping it; with no
- *  browser open it lands on `about:blank`, where the pane's empty state
- *  invites an address. */
+/** Show the Browser — the surface, not a page. Keeps whatever the FOCUSED CHAT
+ *  was last showing so the hotkey re-fronts your page instead of wiping it;
+ *  with no browser open there it lands on `about:blank`, where the pane's empty
+ *  state invites an address. The drawer lists every chat's tabs while a split
+ *  is on screen, but the page behind them is the other chat's: read this chat's
+ *  own tabs, or "Show Browser" opens a page it never had. */
 export function openBrowserTab() {
-  const tabs = $visiblePreviewTabs.get()
+  const tabs = $focusedChatPreviewTabs.get()
   const current = tabs.find(tab => tab.id === browserTabId(tabs))
 
   recordFeatureUse('browser_pane')

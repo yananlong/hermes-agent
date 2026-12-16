@@ -36,11 +36,12 @@ export function useSubagentSnapshot(sessionId: string | null, poll = true, store
     const before = $subagentsBySession.get()[sessionId]
     const owner = JSON.stringify(knownOwnerForSession(sessionId))
 
-    try {
-      const snapshot = await requestForOwnedSession<{
-        delegations?: SubagentPayload[]
-        subagents: SubagentPayload[]
-      }>(sessionId, rejectUnownedSubagentRequest, 'subagent.list', { session_id: sessionId })
+      try {
+        const snapshot = await requestForOwnedSession<{
+          delegations?: SubagentPayload[]
+          stored?: SubagentPayload[]
+          subagents: SubagentPayload[]
+        }>(sessionId, rejectUnownedSubagentRequest, 'subagent.list', { session_id: sessionId })
 
       if (state.gen === gen) {
         if (
@@ -48,7 +49,14 @@ export function useSubagentSnapshot(sessionId: string | null, poll = true, store
           before === $subagentsBySession.get()[sessionId] &&
           Array.isArray(snapshot.subagents)
         ) {
-          reconcileSubagentSnapshot(sessionId, snapshot.subagents, snapshot.delegations ?? [])
+          // `stored` is the durable half of the same answer: the finished children the live roster
+          // has forgotten (all of them, after a reload).
+          reconcileSubagentSnapshot(
+            sessionId,
+            snapshot.subagents,
+            snapshot.delegations ?? [],
+            snapshot.stored ?? []
+          )
         }
 
         state.failures = 0
