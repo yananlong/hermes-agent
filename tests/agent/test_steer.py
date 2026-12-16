@@ -190,6 +190,20 @@ class TestActiveTurnRedirect:
         assert agent.correction_consumed("r1") is True
         assert agent.withdraw_redirect("r1") is False, "a drain delivered it"
 
+    def test_a_forwarded_steer_ticket_settles_as_delivered(self):
+        """A fan-out that reached the turn's children settles the parent's ticket: the parent's
+        buffer may never be drained (its turn ended first), and the journal must then drop the
+        entry instead of running words the children already applied a second time."""
+        agent = _bare_agent()
+        assert agent.steer("use Postgres", ticket="r1") is True
+        assert agent.correction_consumed("r1") is None, "no drain, no fan-out: undelivered"
+
+        agent.correction_forwarded("r1")
+
+        assert agent.correction_consumed("r1") is True
+        # The parent's own buffer is untouched: a turn that does reach its drain still sees the text.
+        assert agent._drain_pending_steer() == "use Postgres"
+
     def test_a_stop_drops_a_pending_redirect_ticket_unread(self):
         agent = _bare_agent()
         agent._model_request_active.set()

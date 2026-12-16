@@ -447,6 +447,19 @@ class InterruptControlMixin:
             return None
         return vars(self).get("_steer_ticket_fates", {}).get(ticket)
 
+    def correction_forwarded(self, ticket) -> None:
+        """Record that a live child of this turn already took this ticket's text.
+
+        A parent blocked inside ``delegate_task`` queues the correction for its own next drain,
+        but its turn can end before that drain — and then the journal, reading no fate, would
+        settle the entry as undelivered and run the same words again as a new prompt, though the
+        children applied them. Marking the ticket delivered lets the settlement drop it; the
+        parent's own buffer is untouched, so a turn that does reach its drain still sees the text.
+        """
+        if ticket is not None:
+            with _ic_lock(self, "_pending_steer_lock"):
+                _steer_fates(self)[ticket] = True
+
     def _drain_pending_steer(self) -> Optional[str]:
         """Return the pending steer text (if any) and clear the slot; None when nothing is pending."""
         with _ic_lock(self, "_pending_steer_lock"):
