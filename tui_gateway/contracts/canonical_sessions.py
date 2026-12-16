@@ -9,7 +9,7 @@ from pydantic import Field, RootModel
 from .base import JsonValue, Params, Result
 from .common import CanonicalClientIdentity, ProfileParams, TranscriptMessage, VoiceAside
 from .connectors_operation import ConnectionRequestPayload
-from .sessions import OpenRequestEntry, SessionCompressParams, SessionCompressResult, TodoState
+from .sessions import InflightTurn, OpenRequestEntry, SessionCompressParams, SessionCompressResult, TodoState
 from .canonical import (AdmissionStatus, CanonicalClientLabel, CanonicalSessionRef, PromptResponseResult,
                         SessionInventoryFields)
 from .registry import canonical_method
@@ -183,6 +183,9 @@ class CanonicalSnapshot(Result):
     # that predates the hold, whose clients must not send ``hold_queue``.
     queue_held: bool | None = None
     prompts: list[CanonicalPendingPrompt]
+    # Accepted-but-undelivered corrections of the running turn (the durable journal): a
+    # reconnecting client rebuilds the correction bubbles the live viewers already saw.
+    inflight: InflightTurn | None = None
     info: CanonicalSnapshotInfo
     # The open ``manage_connections`` card, so a resume restores it while the tool waits.
     pending_connection: ConnectionRequestPayload | None = None
