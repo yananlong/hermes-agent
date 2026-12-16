@@ -1526,6 +1526,10 @@ async def _handle_steer_run(self, request: web.Request, *, _api_server) -> web.R
     if not accepted:
         return _json_error(
             _openai_error, f"Run did not accept steer text: {run_id}", code="steer_not_accepted", status=409)
+    # The run's children are the work the parent is blocked on: they read the words now, not after
+    # its ``delegate_task`` returns (gateway/session_busy_controls.py::steer_active_children).
+    from gateway.session_busy_controls import steer_active_children
+    steer_active_children(agent, steer_text)
     if owned is not None:
         _person_steer_joined(owned)
     _mark_run_event(self, run_id, "run.steered", accepted=True)

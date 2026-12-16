@@ -23,6 +23,7 @@ from gateway.config import Platform
 from gateway.platforms.base import EphemeralReply
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import SessionSource
+from gateway.session_busy_controls import steer_active_children
 from gateway.session_identity import receiving_bridge_home
 from gateway.whatsapp_identity import canonical_whatsapp_identifier
 from types import SimpleNamespace
@@ -620,27 +621,10 @@ class GatewayBusySessionMixin:
 
         A parent blocked inside ``delegate_task`` only drains its own steer queue after the tool
         returns, i.e. after the child finishes — so a steer aimed at a looping child would sit
-        unread for the whole delegation (#112095, Telegram). Children are the parent's own
-        ``_active_children`` (identity-scoped, same snapshot ``interrupt()`` fans out to)."""
-        children = getattr(running_agent, "_active_children", None)
-        if not isinstance(children, (list, tuple, set)) or not children:
-            return 0
-        lock = getattr(running_agent, "_active_children_lock", None)
-        try:
-            with lock if lock is not None else contextlib.nullcontext():
-                snapshot = list(children)
-        except Exception:
-            return 0
-        accepted = 0
-        for child in snapshot:
-            steer = getattr(child, "steer", None)
-            if not callable(steer):
-                continue
-            try:
-                accepted += bool(steer(text))
-            except Exception as exc:
-                logger.warning("Steer into subagent %r failed: %s", getattr(child, "_subagent_id", child), exc)
-        return accepted
+        unread for the whole delegation (#112095, Telegram). One body for every entry point:
+        ``gateway/session_busy_controls.py::steer_active_children``.
+        """
+        return steer_active_children(running_agent, text)
 
     def _steer_running_agent(self, running_agent: Any, text: str) -> bool:
         """``running_agent.steer(text)`` plus fan-out to its active subagents (see

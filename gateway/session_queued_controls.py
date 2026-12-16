@@ -14,6 +14,7 @@ import asyncio
 from dataclasses import asdict
 from functools import partial
 
+from gateway.session_busy_controls import steer_active_children
 from gateway.session_persistence import authority_persistence
 from persistence.authority.admissions import QueuedReplacement, steer_replayed
 from persistence.authority.vocabulary import STEERING
@@ -144,6 +145,11 @@ def _deliver(authority, session_id, generation, agent, admission_id, text):
         # Ticketed by its admission id: settlement withdraws exactly it if no drain of the turn consumed it.
         ticketed = callable(getattr(agent, 'withdraw_steer', None))
         entry[1][admission_id] = bool(agent.steer(text, ticket=admission_id) if ticketed else agent.steer(text))
+        if entry[1][admission_id]:
+            # The transfer reached the run, and the run's children are the work the parent is blocked
+            # on: they read the words now, not after its ``delegate_task`` returns. Same rule as every
+            # other steer entry point (gateway/session_busy_controls.py::steer_active_children).
+            steer_active_children(agent, text, ticket=admission_id)
     return entry[1][admission_id]
 
 

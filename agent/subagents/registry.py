@@ -141,6 +141,18 @@ def _close_subagent_steering(subagent_id: str, agent: Any) -> Optional[str]:
             return None
         return pending if isinstance(pending, str) and pending.strip() else None
 
+def steer_acceptance(agent: Any) -> Optional[bool]:
+    """Whether *agent*'s live record still takes a steer: its ``accepting_steer`` flag, or None
+    when no record tracks it (a non-delegated child, a test double). A child that reached its
+    final drain (``_close_subagent_steering``) stays in ``_active_children`` until its cleanup
+    detaches it, so a fan-out over that list can still see a closed one: its text would be
+    counted as accepted and never read."""
+    with _active_subagents_lock:
+        for record in _active_subagents.values():
+            if record.get("agent") is agent:
+                return bool(record.get("accepting_steer", False))
+    return None
+
 def interrupt_subagent(subagent_id: str) -> bool:
     """Request that one running subagent stop at its next iteration boundary
     (cooperative: the flag propagates to in-flight tools and recurses into

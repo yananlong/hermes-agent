@@ -12,6 +12,9 @@ from session_rules.automation import DEFAULT_MAX_TURNS
 
 from .method_ctx import HandlerRegistry, bind_module
 
+# Underscore alias: bind_module publishes every non-private global onto the server namespace.
+from gateway.session_busy_controls import steer_active_children as _steer_active_children
+
 _registry = HandlerRegistry()
 method = _registry.method
 _profile_scoped = _registry.profile_scoped
@@ -784,6 +787,10 @@ def _cmd_steer(rid, params, session, name, arg):
     if agent and hasattr(agent, "steer"):
         with contextlib.suppress(Exception):
             if agent.steer(arg):
+                # A parent inside delegate_task drains its own buffer only after the tool returns:
+                # the words must also reach the children it is blocked on (the same rule every
+                # steer entry point applies, gateway/session_busy_controls.py, #112095).
+                _steer_active_children(agent, arg)
                 return _exec_out(rid, f"⏩ Steer queued — arrives after the next tool call: {shown}")
     return _ok(rid, {"type": "send", "message": arg})  # turn still building / steer refused: next-turn message
 
