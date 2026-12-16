@@ -1,16 +1,50 @@
-import { cleanup, render } from '@testing-library/react'
-import { atom } from 'nanostores'
-import { afterEach, describe, expect, it } from 'vitest'
+import { useStore } from '@nanostores/react'
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { atom, computed } from 'nanostores'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { type SessionView, SessionViewProvider } from '@/app/chat/session-view'
+import { group, split } from '@/components/pane-shell/tree/model'
+import {
+  $collapsedTreeSides,
+  $dismissedPanes,
+  $hiddenTreePanes,
+  $layoutTree,
+  closeTreePane,
+  isPaneVisible
+} from '@/components/pane-shell/tree/store'
+import { ContribRender } from '@/contrib/react/boundary'
+import { $registryVersion, registry } from '@/contrib/registry'
 import { I18nProvider } from '@/i18n/context'
 import type { ChatMessage } from '@/lib/chat-messages'
+import { closeOverviewPane } from '@/store/overview-pane'
 import { $activeSessionId } from '@/store/session'
+import * as sessionStates from '@/store/session-states'
+import { $shellChoice } from '@/store/shell-variant'
 import { $subagentsBySession, clearSessionSubagents, upsertSubagent } from '@/store/subagents'
 
 import { DelegateTool } from './delegate'
+import { subagentPaneId } from './subagent-panel'
 
 const SESSION = 'sess-delegate-test'
+const OVERVIEW = 'portal-overview'
+const PANE_PREFIX = 'plugin-workspace:'
+
+// The pane host's job, reduced: mount the render callback of the front side-panel pane.
+const $panelPanes = computed([$registryVersion], () =>
+  registry.getArea('panes').filter(pane => pane.id.startsWith(PANE_PREFIX))
+)
+
+function ToolPanelOutlet() {
+  const panes = useStore($panelPanes)
+  const pane = panes.at(-1)
+
+  if (!pane?.render) {
+    return null
+  }
+
+  return <ContribRender key={pane.id} render={pane.render} />
+}
 
 function view(): SessionView {
   return {
@@ -34,22 +68,33 @@ function view(): SessionView {
   } satisfies SessionView
 }
 
-function renderCard() {
+function renderCard(
+  args: unknown = { tasks: [{ goal: 'Inspect the delegate card' }] },
+  result: unknown = undefined,
+  toolCallId = 'call-1'
+) {
   return render(
     <I18nProvider configClient={null} initialLocale="en">
       <SessionViewProvider value={view()}>
-        <DelegateTool
-          args={{ tasks: [{ goal: 'Inspect the delegate card' }] }}
-          result={undefined}
-          toolCallId="call-1"
-        />
+        <ToolPanelOutlet />
+        <DelegateTool args={args} result={result} toolCallId={toolCallId} />
       </SessionViewProvider>
     </I18nProvider>
   )
 }
 
+const nativePane = (subagentId: string) => subagentPaneId(`hermes:subagent:native:${SESSION}:${subagentId}`)
+
+const openPanes = () => registry.getArea('panes').filter(pane => pane.id.startsWith(PANE_PREFIX))
+
 afterEach(() => {
+  for (const pane of openPanes()) {
+    closeTreePane(pane.id)
+  }
+
   cleanup()
+  vi.restoreAllMocks()
+  vi.useRealTimers()
   clearSessionSubagents(SESSION)
   $subagentsBySession.set({})
   $activeSessionId.set(null)
@@ -122,5 +167,135 @@ describe('delegate card fade', () => {
     expect(card?.classList.contains('grid-cols-1')).toBe(true)
     expect(row?.classList.contains('grid-cols-1')).toBe(true)
     expect(ticker?.classList.contains('min-w-0')).toBe(true)
+  })
+})
+
+describe('delegate card side panel', () => {
+  let stopOverview: (() => void) | undefined
+  const originalAnimate = Element.prototype.animate
+
+  beforeEach(() => {
+    // jsdom has no Web Animations API; SubagentRow's enter animation calls it.
+    Element.prototype.animate = vi.fn(() => ({ cancel() {} }) as unknown as Animation)
+    $shellChoice.set(true)
+    $layoutTree.set(split('row', [group(['sessions']), group(['workspace']), group([OVERVIEW, 'files'])]))
+    stopOverview = registry.register({
+      area: 'panes',
+      data: { placement: 'right', uncloseable: true },
+      id: OVERVIEW,
+      render: () => null
+    })
+  })
+
+  afterEach(() => {
+    for (const pane of openPanes()) {
+      closeTreePane(pane.id)
+    }
+
+    stopOverview?.()
+    stopOverview = undefined
+    Element.prototype.animate = originalAnimate
+    $layoutTree.set(null)
+    $collapsedTreeSides.set(new Set())
+    $dismissedPanes.set(new Set())
+    $hiddenTreePanes.set(new Set())
+    $shellChoice.set(null)
+    closeOverviewPane()
+  })
+
+  it('opens a native Hermes child in the side panel and re-fronts the same tab on a second click', async () => {
+    const request = vi.spyOn(sessionStates, 'requestForOwnedSession').mockImplementation((async (
+      _sessionId: string,
+      _request: unknown,
+      method: string
+    ) => {
+      if (method === 'subagent.tail') {
+        return { available: true, text: 'child live output', truncated: false }
+      }
+
+      return { found: true, status: 'queued' }
+    }) as never)
+
+    upsertSubagent(SESSION, {
+      child_session_id: 'child-transcript-session',
+      goal: 'Audit the API surface',
+      status: 'running',
+      subagent_id: 'worker-1'
+    })
+
+    renderCard({ tasks: [{ goal: 'Audit the API surface' }] })
+    fireEvent.click(screen.getByRole('button', { name: 'Audit the API surface' }))
+
+    const panel = await screen.findByRole('region', { name: 'Audit the API surface' })
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(within(panel).getByRole('heading', { name: 'Audit the API surface' })).toBeTruthy()
+    expect(within(panel).getByRole('textbox', { name: 'Instructions for this subagent' })).toBeTruthy()
+    expect(await within(panel).findByText('child live output')).toBeTruthy()
+    expect(request).toHaveBeenCalledWith(
+      SESSION,
+      expect.any(Function),
+      'subagent.tail',
+      expect.objectContaining({ session_id: SESSION, subagent_id: 'worker-1' })
+    )
+
+    const paneId = nativePane('worker-1')
+    const [pane] = openPanes().filter(pane => pane.id === paneId)
+    expect(openPanes().filter(pane => pane.id === paneId)).toHaveLength(1)
+    expect(pane?.title).toBe('Audit the API surface')
+    expect((pane?.data as { tabLead?: unknown })?.tabLead).toBeTypeOf('function')
+    expect(isPaneVisible(paneId)).toBe(true)
+
+    // A second click on the same child fronts the tab it already has instead of stacking another.
+    fireEvent.click(screen.getByRole('button', { name: 'Audit the API surface' }))
+    expect(openPanes().filter(pane => pane.id === paneId)).toHaveLength(1)
+    expect(screen.getAllByRole('region', { name: 'Audit the API surface' })).toHaveLength(1)
+  })
+
+  it('leaves a row without the child session id non-clickable', () => {
+    upsertSubagent(SESSION, { goal: 'Unanchored work', status: 'running', subagent_id: 'worker-no-session' })
+    renderCard({ tasks: [{ goal: 'Unanchored work' }] }, undefined, 'call-2')
+
+    const row = screen.getByRole('button', { name: 'Unanchored work' }) as HTMLButtonElement
+    expect(row.disabled).toBe(true)
+    fireEvent.click(row)
+    expect(openPanes()).toHaveLength(0)
+  })
+
+  it('stops the child transcript poll when the side-panel tab closes', async () => {
+    vi.useFakeTimers()
+
+    const request = vi.spyOn(sessionStates, 'requestForOwnedSession').mockResolvedValue({
+      available: true,
+      text: 'child live output',
+      truncated: false
+    } as never)
+
+    upsertSubagent(SESSION, {
+      child_session_id: 'child-transcript-session',
+      goal: 'Audit the API surface',
+      status: 'running',
+      subagent_id: 'worker-1'
+    })
+
+    renderCard({ tasks: [{ goal: 'Audit the API surface' }] })
+    fireEvent.click(screen.getByRole('button', { name: 'Audit the API surface' }))
+
+    await act(async () => {
+      await Promise.resolve()
+    })
+    const tailCalls = () => request.mock.calls.filter(([, , method]) => method === 'subagent.tail').length
+    expect(tailCalls()).toBe(1)
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000)
+    })
+    expect(tailCalls()).toBe(2)
+
+    act(() => closeTreePane(nativePane('worker-1')))
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(6000)
+    })
+    expect(tailCalls()).toBe(2)
+    expect(screen.queryByRole('region', { name: 'Audit the API surface' })).toBeNull()
   })
 })
