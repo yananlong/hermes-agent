@@ -280,14 +280,20 @@ export function mergeOlderTranscriptPage(existing: ChatMessage[], olderPage: Cha
     return existing
   }
 
-  const retired = retiredOptimisticUserIndices(existing, olderPage)
-  const insertions = placeOlderPageRows(olderPage, indexTranscriptRows(existing))
+  // The fetched page is the older side of the boundary: its last turn can
+  // contain a call whose result is the first row in the held newer window.
+  // Join while both pages still have their page-local tool shape, then place
+  // the adjusted rows so the result keeps the call's stable identity.
+  const boundary = joinBoundaryToolResults(olderPage, existing)
+  const newerPage = boundary.newerPage
+  const retired = retiredOptimisticUserIndices(newerPage, boundary.existing)
+  const insertions = placeOlderPageRows(boundary.existing, indexTranscriptRows(newerPage))
 
   if (insertions.size === 0 && retired.size === 0) {
-    return existing
+    return newerPage
   }
 
-  return materializeOlderPageMerge(existing, insertions, retired)
+  return materializeOlderPageMerge(newerPage, insertions, retired)
 }
 
 type ToolCallPart = Extract<ChatMessage['parts'][number], { type: 'tool-call' }>
@@ -327,6 +333,8 @@ function joinBoundaryToolResults(existing: ChatMessage[], newerPage: ChatMessage
   let changed = false
 
   for (let index = 0; open.size && index < (firstPrompt < 0 ? page.length : firstPrompt); index++) {
+    let consumedResultRows = 0
+    const consumedNativeRows = new Set<string>()
     const parts = page[index].parts.filter(part => {
       const id = part.type === 'tool-call' && part.unpairedStoredToolResult ? part.toolCallId : undefined
       const target = id === undefined ? undefined : open.get(id)
@@ -337,6 +345,14 @@ function joinBoundaryToolResults(existing: ChatMessage[], newerPage: ChatMessage
 
       const [messageIndex, partIndex] = target
       const message = joined[messageIndex]
+      const resultNativeRowId = part.sourceNativeRowId
+        ? nativeRowKey(part.sourceNativeRowId)
+        : nativeTranscriptRowIds(page[index]).length === 1
+          ? nativeTranscriptRowIds(page[index])[0]
+          : undefined
+      const nativeRowIds = resultNativeRowId
+        ? [...new Set([...nativeTranscriptRowIds(message), resultNativeRowId])]
+        : message.nativeRowIds
 
       const answered: ToolCallPart = {
         ...(message.parts[partIndex] as ToolCallPart),
@@ -357,15 +373,37 @@ function joinBoundaryToolResults(existing: ChatMessage[], newerPage: ChatMessage
 
       joined[messageIndex] = {
         ...message,
+        ...(nativeRowIds?.length ? { nativeRowIds } : {}),
+        serverRowSpan: (message.serverRowSpan ?? 1) + 1,
         parts: message.parts.map((each, at) => (at === partIndex ? answered : each))
       }
+      if (resultNativeRowId) {
+        consumedNativeRows.add(resultNativeRowId)
+      }
+      consumedResultRows += 1
       open.delete(id)
 
       return false
     })
 
     if (parts.length !== page[index].parts.length) {
-      page[index] = { ...page[index], parts }
+      const sourceRows = nativeTranscriptRowIds(page[index])
+      const remainingNativeRows = sourceRows.filter(rowId => !consumedNativeRows.has(rowId))
+      const remainingSpan = Math.max(1, (page[index].serverRowSpan ?? 1) - consumedResultRows)
+      const firstRemainingRow =
+        remainingNativeRows[0] ?? parts.find(part => part.sourceNativeRowId !== undefined)?.sourceNativeRowId
+
+      page[index] = {
+        ...page[index],
+        parts,
+        ...(sourceRows.length
+          ? {
+              nativeRowIds: remainingNativeRows,
+              ...(firstRemainingRow ? { id: nativeRowMessageId(firstRemainingRow) } : {})
+            }
+          : {}),
+        ...(remainingSpan > 1 ? { serverRowSpan: remainingSpan } : { serverRowSpan: undefined })
+      }
       changed = true
     }
   }
@@ -373,6 +411,65 @@ function joinBoundaryToolResults(existing: ChatMessage[], newerPage: ChatMessage
   return changed
     ? { existing: joined, newerPage: page.filter(message => message.parts.length > 0) }
     : { existing, newerPage }
+}
+
+/** Drop a refreshed native result whose source row is already in the held window. */
+function dropRepresentedNativeToolResults(held: ChatMessage[], newerPage: ChatMessage[]): ChatMessage[] {
+  const heldRows = new Set(held.flatMap(nativeTranscriptRowIds))
+  let changed = false
+  const retained: ChatMessage[] = []
+
+  for (const message of newerPage) {
+    const removedRows = new Set<string>()
+    let removedResults = 0
+    const parts = message.parts.filter(part => {
+      if (
+        part.type !== 'tool-call' ||
+        !part.unpairedStoredToolResult ||
+        !part.sourceNativeRowId ||
+        !heldRows.has(nativeRowKey(part.sourceNativeRowId))
+      ) {
+        return true
+      }
+
+      removedRows.add(nativeRowKey(part.sourceNativeRowId))
+      removedResults += 1
+
+      return false
+    })
+
+    if (removedResults === 0) {
+      retained.push(message)
+
+      continue
+    }
+
+    changed = true
+
+    if (!parts.length) {
+      continue
+    }
+
+    const sourceRows = nativeTranscriptRowIds(message)
+    const remainingRows = sourceRows.filter(rowId => !removedRows.has(rowId))
+    const firstRemainingRow =
+      remainingRows[0] ?? parts.find(part => part.sourceNativeRowId !== undefined)?.sourceNativeRowId
+    const remainingSpan = Math.max(1, (message.serverRowSpan ?? 1) - removedResults)
+
+    retained.push({
+      ...message,
+      parts,
+      ...(sourceRows.length
+        ? {
+            nativeRowIds: remainingRows,
+            ...(firstRemainingRow ? { id: nativeRowMessageId(firstRemainingRow) } : {})
+          }
+        : {}),
+      ...(remainingSpan > 1 ? { serverRowSpan: remainingSpan } : { serverRowSpan: undefined })
+    })
+  }
+
+  return changed ? retained : newerPage
 }
 
 /**
@@ -699,7 +796,11 @@ export function graftRefreshedTailOntoBackfill(refreshedTail: ChatMessage[], pre
   const previousHasNativeRows = previous.some(message => nativeTranscriptRowIds(message).length > 0)
 
   if (refreshedNativeRows.size > 0 && previousHasNativeRows) {
-    const anchor = previous.findIndex(message =>
+    const boundary = joinBoundaryToolResults(previous, refreshedTail)
+    const joinedPrevious = boundary.existing
+    const joinedTail = dropRepresentedNativeToolResults(joinedPrevious, boundary.newerPage)
+    const retainedNativeRows = new Set(joinedTail.flatMap(nativeTranscriptRowIds))
+    const anchor = joinedPrevious.findIndex(message =>
       nativeTranscriptRowIds(message).some(rowId => refreshedNativeRows.has(rowId))
     )
 
@@ -707,12 +808,14 @@ export function graftRefreshedTailOntoBackfill(refreshedTail: ChatMessage[], pre
       return refreshedTail
     }
 
-    const prefix = previous.slice(0, anchor + 1).flatMap(message => {
-      const retained = retainUnrefreshedNativeRows(message, refreshedNativeRows)
+    const prefix = joinedPrevious.slice(0, anchor + 1).flatMap(message => {
+      // A consumed boundary result still anchors this splice, but it now lives
+      // on the older call bubble and must not be filtered out as refreshed.
+      const retained = retainUnrefreshedNativeRows(message, retainedNativeRows)
       return retained ? [retained] : []
     })
 
-    return [...prefix, ...refreshedTail]
+    return [...prefix, ...joinedTail]
   }
 
   // The first rendered message can be a page-local tool fold whose id is not
