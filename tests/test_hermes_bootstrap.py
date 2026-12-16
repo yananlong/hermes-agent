@@ -649,17 +649,56 @@ class TestNeverFreeEnviron:
     def test_set_del_churn_of_the_same_names_keeps_memory_bounded(self):
         # Kanban ticks, the spinner pause and _restore_env set and pop the same names forever.
         subprocess.run([sys.executable, "-c", textwrap.dedent("""
-            import os, tracemalloc, hermes_bootstrap
+            import os, resource, tracemalloc, hermes_bootstrap
+            value = "v" * 4096  # make leaking native allocations visible in RSS too
             def churn(cycles):
                 for _ in range(cycles):
                     for k in range(4):
-                        os.environ[f"HERMES_ENVIRON_CHURN_{k}"] = "1"
+                        os.environ[f"HERMES_ENVIRON_CHURN_{k}"] = value
                     for k in range(4):
                         del os.environ[f"HERMES_ENVIRON_CHURN_{k}"]
             churn(50)
             tracemalloc.start()
             before = tracemalloc.get_traced_memory()[0]
+            rss_before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
             churn(5000)
             grown = tracemalloc.get_traced_memory()[0] - before
+            rss_grown = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - rss_before
             assert grown < 64 * 1024, f"20k set/del of 4 names grew the heap by {grown} bytes"
+            assert rss_grown < 8 * 1024, f"20k set/del of 4 names grew RSS by {rss_grown} KiB"
         """)], check=True, cwd=str(Path(__file__).resolve().parents[1]), timeout=120)
+
+
+@pytest.mark.platforms("linux")
+def test_native_environment_survives_python_shutdown(tmp_path):
+    """A native library may call getenv from its destructor after Python has finalized."""
+    import ctypes.util
+
+    import hermes_bootstrap
+
+    if not hermes_bootstrap._glibc_frees_environ():
+        pytest.skip("the environment replacement is only installed on glibc before 2.41")
+    tcmalloc = ctypes.util.find_library("tcmalloc")
+    if not tcmalloc:
+        pytest.skip("tcmalloc is required to exercise a native destructor calling getenv")
+
+    root = Path(__file__).resolve().parents[1]
+    code = textwrap.dedent("""
+        import os, resource, sys
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        sys.path.insert(0, sys.argv[1])
+        sys.argv = ['bootstrap-probe', 'pm', 'repair']
+        preloads = os.environ['LD_PRELOAD']
+        import hermes_bootstrap
+        assert os.environ['LD_PRELOAD'] == preloads
+        os.environ['HERMES_EXIT_PROBE'] = 'value'
+        print('ready', flush=True)
+    """)
+    env = hermes_child_env(("PATH", "LANG"))
+    math_library = ctypes.util.find_library("m")
+    preloads = ":".join(library for library in (tcmalloc, math_library) if library)
+    env.update({"HOME": str(tmp_path), "HERMES_HOME": str(tmp_path / "home"), "LD_PRELOAD": preloads})
+    child = subprocess.run([sys.executable, "-I", "-S", "-B", "-c", code, str(root)],
+                           cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30, check=False)
+    assert child.stdout == "ready\n"
+    assert child.returncode == 0, f"native shutdown failed: {child.returncode}; {child.stderr}"
