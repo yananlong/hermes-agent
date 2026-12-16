@@ -1,30 +1,22 @@
 'use client'
 
-import { type FC, useEffect, useId, useMemo, useRef, useState } from 'react'
+import { useStore } from '@nanostores/react'
+import { type FC, useEffect, useId, useRef, useState } from 'react'
 
-import { MarkdownTextContent } from '@/components/assistant-ui/markdown-text'
-import { SCAFFOLD_META_CLASS } from '@/components/chat/scaffold-row'
+import { useSessionView } from '@/app/chat/session-view'
+import { usePaneVisible } from '@/components/pane-shell/pane-visibility'
 import { Button } from '@/components/ui/button'
 import { Codicon } from '@/components/ui/codicon'
 import { useI18n } from '@/i18n'
-import { type ChatMessage, type ChatMessagePart, toChatMessages } from '@/lib/chat-messages'
-import {
-  type CodexSubagentActivity as ActivityData,
-  CODEX_SUBAGENT_ACTIVITY_TOOL,
-  codexSubagentActivityFromArgs
-} from '@/lib/codex-subagent-activity'
+import type { CodexSubagentActivity as ActivityData } from '@/lib/codex-subagent-activity'
 import { displayModelName } from '@/lib/model-status-label'
-import { cn } from '@/lib/utils'
-import { $gateway } from '@/store/gateway'
 import { requestForOwnedSession } from '@/store/session-states'
-import type { SessionMessage } from '@/types/hermes'
 
 import { openSubagentPane } from './subagent-panel'
+import { ambientRequest, isRecord, SubagentTraceRows } from './subagent-trace'
 
 const PAGE_SIZE = 100
 const LIVE_REFRESH_MS = 2000
-const MAX_TRACE_VALUE_CHARS = 65_536
-const PRIVATE_TRACE_KEYS = /(?:encrypted|agent.?thread.?id|thread.?id|agent.?path|receiver.?thread.?ids)/i
 
 interface TracePage {
   available?: boolean
@@ -44,196 +36,6 @@ interface TraceState {
 
 const EMPTY_TRACE: TraceState = { error: false, loading: false, rows: [], unavailable: false, running: false }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-}
-
-async function ambientRequest<T>(
-  method: string,
-  params: Record<string, unknown> = {},
-  timeoutMs?: number,
-  signal?: AbortSignal
-): Promise<T> {
-  const gateway = $gateway.get()
-
-  if (!gateway) {
-    throw new Error('Gateway unavailable')
-  }
-
-  return gateway.request<T>(method, params, timeoutMs, signal)
-}
-
-function sessionMessages(rows: Record<string, unknown>[]): SessionMessage[] {
-  return rows.map(row => ({
-    ...row,
-    content: row.content ?? row.text ?? '',
-    role: (row.role === 'user' || row.role === 'tool' || row.role === 'system'
-      ? row.role
-      : 'assistant') as SessionMessage['role']
-  })) as SessionMessage[]
-}
-
-function safeTraceValue(value: unknown, depth = 0): unknown {
-  if (depth > 12) {
-    return '[nested detail omitted]'
-  }
-
-  if (Array.isArray(value)) {
-    return value.map(item => safeTraceValue(item, depth + 1))
-  }
-
-  if (isRecord(value)) {
-    return Object.fromEntries(
-      Object.entries(value)
-        .filter(([key]) => !PRIVATE_TRACE_KEYS.test(key))
-        .map(([key, child]) => [key, safeTraceValue(child, depth + 1)])
-    )
-  }
-
-  return value
-}
-
-function traceValue(value: unknown): string {
-  const safeValue = safeTraceValue(value)
-  let text: string
-
-  if (typeof safeValue === 'string') {
-    const trimmed = safeValue.trim()
-
-    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
-      try {
-        const parsed: unknown = JSON.parse(trimmed)
-
-        text = parsed && typeof parsed === 'object' ? JSON.stringify(safeTraceValue(parsed), null, 2) : safeValue
-      } catch {
-        text = safeValue
-      }
-    } else {
-      text = safeValue
-    }
-  } else {
-    try {
-      text = JSON.stringify(safeValue, null, 2) ?? String(safeValue)
-    } catch {
-      text = String(safeValue)
-    }
-  }
-
-  return text.length > MAX_TRACE_VALUE_CHARS ? `${text.slice(0, MAX_TRACE_VALUE_CHARS)}\n[display truncated]` : text
-}
-
-function TraceToolPart({
-  onOpenNested,
-  part
-}: {
-  onOpenNested: (activity: ActivityData) => void
-  part: Extract<ChatMessagePart, { type: 'tool-call' }>
-}) {
-  const { t } = useI18n()
-  const copy = t.assistant.tool.codexSubagentActivity
-
-  const nestedActivity =
-    part.toolName === CODEX_SUBAGENT_ACTIVITY_TOOL ? codexSubagentActivityFromArgs(part.args) : undefined
-
-  const nestedStatus = nestedActivity?.kind ? copy.kinds[nestedActivity.kind] : copy.unknownKind
-
-  const nestedMeta = [
-    nestedActivity?.model ? displayModelName(nestedActivity.model) : '',
-    nestedActivity?.reasoningEffort
-  ].filter(Boolean)
-
-  return (
-    <div className="mt-2 min-w-0 rounded-lg border border-(--ui-stroke-tertiary) px-3 py-2" data-trace-tool="">
-      {nestedActivity?.agentThreadId ? (
-        <button
-          aria-label={copy.openTrace}
-          className="flex w-full min-w-0 items-center gap-2 text-left text-sm font-medium text-(--ui-text-secondary) hover:text-(--ui-text-primary) focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          onClick={() => onOpenNested(nestedActivity)}
-          type="button"
-        >
-          <span className="truncate">{copy.openTrace}</span>
-          <span className={SCAFFOLD_META_CLASS}>{nestedStatus}</span>
-          {nestedMeta.length > 0 && (
-            <span className={cn(SCAFFOLD_META_CLASS, 'hidden sm:inline')}>{nestedMeta.join(' · ')}</span>
-          )}
-          <span aria-hidden className="ml-auto shrink-0 text-(--ui-text-tertiary)">
-            ↗
-          </span>
-        </button>
-      ) : (
-        <div className="text-sm font-medium text-(--ui-text-secondary)">
-          {part.toolName}
-          {part.isError ? <span className="ml-2 text-destructive">{t.assistant.tool.statusError}</span> : null}
-        </div>
-      )}
-      {part.args !== undefined && (
-        <details className="mt-2 min-w-0">
-          <summary className="cursor-pointer text-xs text-(--ui-text-tertiary)">{copy.arguments}</summary>
-          <pre className="mt-2 max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-md bg-black/5 p-2 font-mono text-xs dark:bg-white/5">
-            {traceValue(part.args)}
-          </pre>
-        </details>
-      )}
-      {part.result !== undefined && part.result !== '' && (
-        <details className="mt-2 min-w-0">
-          <summary className="cursor-pointer text-xs text-(--ui-text-tertiary)">{copy.result}</summary>
-          <pre className="mt-2 max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-md bg-black/5 p-2 font-mono text-xs dark:bg-white/5">
-            {traceValue(part.result)}
-          </pre>
-        </details>
-      )}
-    </div>
-  )
-}
-
-function TraceMessage({
-  message,
-  onOpenNested
-}: {
-  message: ChatMessage
-  onOpenNested: (activity: ActivityData) => void
-}) {
-  const { t } = useI18n()
-  const copy = t.assistant.tool.codexSubagentActivity
-
-  const role =
-    message.role === 'user' ? copy.userRole : message.role === 'system' ? copy.systemRole : copy.assistantRole
-
-  return (
-    <article className="min-w-0 rounded-lg border border-(--ui-stroke-tertiary) px-3 py-2.5" data-trace-message="">
-      <h3 className="mb-2 text-xs font-semibold text-(--ui-text-secondary)">{role}</h3>
-      {message.parts.map((part, index) => {
-        if (part.type === 'text') {
-          return <MarkdownTextContent isRunning={false} key={`${message.id}:${index}`} text={part.text} />
-        }
-
-        if (part.type === 'reasoning') {
-          return (
-            <details className="mb-2 rounded-md bg-black/5 px-2.5 py-2 dark:bg-white/5" key={`${message.id}:${index}`}>
-              <summary className="cursor-pointer text-xs font-medium text-(--ui-text-tertiary)">
-                {copy.reasoningSummary}
-              </summary>
-              <div className="mt-2">
-                <MarkdownTextContent isRunning={false} text={part.text} />
-              </div>
-            </details>
-          )
-        }
-
-        if (part.type === 'tool-call') {
-          return <TraceToolPart key={`${message.id}:${index}`} onOpenNested={onOpenNested} part={part} />
-        }
-
-        return null
-      })}
-    </article>
-  )
-}
-
-function traceMessages(rows: Record<string, unknown>[]): ChatMessage[] {
-  return toChatMessages(sessionMessages(rows))
-}
-
 /** The label a trace tab and its heading carry: the surface plus the activity kind that identifies
  *  which child it is (Codex threads have no goal text to name them with). */
 export const codexTraceTitle = (traceTitle: string, status: string): string =>
@@ -242,13 +44,19 @@ export const codexTraceTitle = (traceTitle: string, status: string): string =>
 type ReadableActivity = ActivityData & { agentThreadId: string }
 
 /** A Codex child's read-only trace, rendered in a side-panel tab: the old dialog body, with
- *  nested traces pushed on its own stack so "Back to parent trace" stays inside the tab. */
-export const CodexSubagentTraceView: FC<{ parentSessionId: null | string; root: ReadableActivity }> = ({
-  parentSessionId,
-  root
-}) => {
+ *  nested traces pushed on its own stack so "Back to parent trace" stays inside the tab.
+ *
+ *  The parent session is read from the live view on every render and every request, never captured:
+ *  context compression rotates the stored id under a running chat, and a tab holding the old one
+ *  would poll a conversation that no longer exists. */
+export const CodexSubagentTraceView: FC<{ close: () => void; root: ReadableActivity }> = ({ close, root }) => {
   const { t } = useI18n()
   const copy = t.assistant.tool.codexSubagentActivity
+  const sessionView = useSessionView()
+  const storedSessionId = useStore(sessionView.$storedId)
+  const runtimeSessionId = useStore(sessionView.$runtimeId)
+  const parentSessionId = storedSessionId || runtimeSessionId
+  const paneVisible = usePaneVisible()
   const headingId = useId()
   const headingRef = useRef<HTMLHeadingElement>(null)
   const [refreshKey, setRefreshKey] = useState(0)
@@ -256,7 +64,6 @@ export const CodexSubagentTraceView: FC<{ parentSessionId: null | string; root: 
   const [trace, setTrace] = useState<TraceState>({ ...EMPTY_TRACE, loading: true })
   const currentActivity = traceStack.at(-1) ?? root
   const currentThreadId = currentActivity.agentThreadId
-  const messages = useMemo(() => traceMessages(trace.rows), [trace.rows])
 
   useEffect(() => {
     headingRef.current?.focus()
@@ -266,6 +73,11 @@ export const CodexSubagentTraceView: FC<{ parentSessionId: null | string; root: 
     if (!parentSessionId || !currentThreadId) {
       setTrace({ ...EMPTY_TRACE, unavailable: true })
 
+      return
+    }
+
+    if (!paneVisible) {
+      // A kept-alive tab stays mounted; only the visible tab polls (a reveal re-runs this effect).
       return
     }
 
@@ -363,7 +175,7 @@ export const CodexSubagentTraceView: FC<{ parentSessionId: null | string; root: 
 
       document.removeEventListener('visibilitychange', onVisibility)
     }
-  }, [currentThreadId, parentSessionId, refreshKey])
+  }, [currentThreadId, paneVisible, parentSessionId, refreshKey])
 
   const status = currentActivity.kind ? copy.kinds[currentActivity.kind] : copy.unknownKind
 
@@ -394,18 +206,23 @@ export const CodexSubagentTraceView: FC<{ parentSessionId: null | string; root: 
       className="grid min-h-0 grid-rows-[auto_minmax(0,1fr)_auto] gap-2 p-3 text-left"
       data-codex-subagent-trace=""
     >
-      <header className="min-w-0">
-        <h2
-          className="text-sm font-semibold text-(--ui-text-primary) focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          id={headingId}
-          ref={headingRef}
-          tabIndex={-1}
-        >
-          {codexTraceTitle(copy.traceTitle, status)}
-        </h2>
-        <p className="mt-1 text-xs text-(--ui-text-tertiary)">
-          {meta.length > 0 ? `${copy.traceDescription} ${meta.join(' · ')}` : copy.traceDescription}
-        </p>
+      <header className="flex min-w-0 items-start justify-between gap-2">
+        <div className="min-w-0">
+          <h2
+            className="text-sm font-semibold text-(--ui-text-primary) focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            id={headingId}
+            ref={headingRef}
+            tabIndex={-1}
+          >
+            {codexTraceTitle(copy.traceTitle, status)}
+          </h2>
+          <p className="mt-1 text-xs text-(--ui-text-tertiary)">
+            {meta.length > 0 ? `${copy.traceDescription} ${meta.join(' · ')}` : copy.traceDescription}
+          </p>
+        </div>
+        <Button onClick={close} size="xs" type="button" variant="secondary">
+          {t.common.close}
+        </Button>
       </header>
 
       <div className="grid min-h-0 gap-2 overflow-y-auto overscroll-y-contain">
@@ -421,9 +238,7 @@ export const CodexSubagentTraceView: FC<{ parentSessionId: null | string; root: 
         {!trace.loading && !trace.unavailable && !trace.error && trace.rows.length === 0 && (
           <p className="text-sm text-(--ui-text-tertiary)">{trace.running ? copy.waiting : copy.empty}</p>
         )}
-        {messages.map(message => (
-          <TraceMessage key={message.id} message={message} onOpenNested={openNestedTrace} />
-        ))}
+        <SubagentTraceRows onOpenNested={openNestedTrace} rows={trace.rows} />
         {trace.running && trace.rows.length > 0 && (
           <p className="text-xs text-(--ui-text-tertiary)" role="status">
             {copy.updating}
@@ -447,19 +262,18 @@ export const CodexSubagentTraceView: FC<{ parentSessionId: null | string; root: 
   )
 }
 
-/** Open (or re-front) this Codex child's trace tab in the right-hand side panel. */
+/** Open (or re-front) this Codex child's trace tab in the right-hand side panel. Keyed by the
+ *  child's own thread id, which no compression of the parent can change. */
 export function openCodexSubagentTrace({
   activity,
-  parentSessionId,
   title
 }: {
   activity: ReadableActivity
-  parentSessionId: string
   title: string
 }): void {
   openSubagentPane({
-    id: `hermes:subagent:codex:${parentSessionId}:${activity.agentThreadId}`,
-    render: () => <CodexSubagentTraceView parentSessionId={parentSessionId} root={activity} />,
+    id: `hermes:subagent:codex:${activity.agentThreadId}`,
+    render: close => <CodexSubagentTraceView close={close} root={activity} />,
     tabLead: () => <Codicon name="agent" size="0.8125rem" />,
     title
   })

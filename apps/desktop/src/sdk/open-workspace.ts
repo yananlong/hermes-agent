@@ -41,6 +41,7 @@ export function openPluginWorkspace(id: string, options: PluginWorkspaceOptions)
       minWidth: options.minWidth ?? '22rem',
       placement: inToolPanel ? 'right' : 'main',
       tabLead: options.tabLead,
+      transient: options.transient,
       uncloseable: options.uncloseable
     },
     id: paneId,

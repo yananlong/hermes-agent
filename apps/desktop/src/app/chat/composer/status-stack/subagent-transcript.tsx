@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 
+import { StoredSubagentTranscript } from '@/components/assistant-ui/tool/subagent-trace'
 import { usePaneVisible } from '@/components/pane-shell/pane-visibility'
 import { useI18n } from '@/i18n'
 import { knownOwnerForSession, requestForOwnedSession } from '@/store/session-states'
@@ -12,7 +13,22 @@ interface Tail {
   truncated: boolean
 }
 
-export function SubagentTranscript({ sessionId, subagentId }: { sessionId: string; subagentId: string }) {
+/** The child's own stored transcript, read when the live tail is gone (a finished child: the
+ *  roster forgets it and `subagent.tail` answers `available: false`). */
+interface StoredFallback {
+  parentSessionId: string
+  sessionId: string
+}
+
+export function SubagentTranscript({
+  sessionId,
+  storedFallback,
+  subagentId
+}: {
+  sessionId: string
+  storedFallback?: StoredFallback
+  subagentId: string
+}) {
   const { t } = useI18n()
   const paneVisible = usePaneVisible()
   const [tail, setTail] = useState<Tail | null>(null)
@@ -72,6 +88,10 @@ export function SubagentTranscript({ sessionId, subagentId }: { sessionId: strin
         <pre className="max-h-[30vh] overflow-auto overscroll-y-auto whitespace-pre-wrap break-words font-mono text-[0.68rem]">
           {tail.text}
         </pre>
+      ) : tail && storedFallback ? (
+        // The live tail is over (a finished child's record is gone): read the child's own stored
+        // transcript instead of dead-ending on "unavailable".
+        <StoredSubagentTranscript parentSessionId={storedFallback.parentSessionId} sessionId={storedFallback.sessionId} />
       ) : (
         <p className="text-(--ui-text-tertiary)">{tail ? t.agents.transcriptUnavailable : t.agents.waitingActivity}</p>
       )}
