@@ -25,8 +25,8 @@ export interface TurnWorkRow {
   id: string
   /** Index of the message's last reasoning or drawn tool-call part; -1 when it holds none. */
   lastWorkIndex: number
-  /** Tool calls the fold hides: silent tools such as `todo` draw no row, and an image or a consent
-   *  card stays outside the fold, so neither is work it can fold away. */
+  /** Tool calls the fold hides: silent tools such as `todo` draw no row, and cards explicitly kept
+   *  visible stay outside the fold. */
   tools: number
   /** A call acted on the user's computer: the folded line says so, like the row it hides. */
   userDevice: boolean

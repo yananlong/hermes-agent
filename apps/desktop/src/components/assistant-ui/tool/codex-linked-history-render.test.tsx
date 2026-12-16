@@ -1,10 +1,11 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { toChatMessages } from '@/lib/chat-messages'
 import { toRuntimeMessage } from '@/lib/chat-runtime'
 import { setShowReasoningFromConfig } from '@/store/reasoning-disclosure'
 import { $activeSessionId } from '@/store/session'
+import * as sessionStates from '@/store/session-states'
 import { setShowToolActivityFromConfig } from '@/store/tool-activity'
 import { $toolDisclosureStates } from '@/store/tool-view'
 import type { SessionMessage } from '@/types/hermes'
@@ -16,6 +17,7 @@ stubThreadEnvironment()
 stubThreadViewportSize()
 
 const SID = 'linked-codex-session'
+const CHILD_THREAD_ID = '019e1a94-352b-71e1-b214-e5c67c9ec190'
 
 /**
  * A linked Codex thread as the app receives it: native item projections, with the call ids and
@@ -97,8 +99,13 @@ const linkedHistory: SessionMessage[] = [
   }
 ] as SessionMessage[]
 
-function renderLinkedThread() {
-  const runtimeMessages = toChatMessages(linkedHistory).map(toRuntimeMessage)
+function renderLinkedThread(history: SessionMessage[] = linkedHistory, live = false) {
+  const runtimeMessages = toChatMessages(history).map(toRuntimeMessage)
+
+  if (live && runtimeMessages.length > 0) {
+    const tail = runtimeMessages.at(-1)!
+    runtimeMessages[runtimeMessages.length - 1] = { ...tail, status: { type: 'running' } }
+  }
 
   return render(
     <ThreadRuntime messages={runtimeMessages}>
@@ -111,6 +118,40 @@ function openRow(row: Element) {
   fireEvent.click(row.querySelector('button[aria-expanded]')!)
 }
 
+function subagentActivityRows(): SessionMessage[] {
+  const callId = 'codex_subagent_activity_activity-1'
+
+  return [
+    {
+      role: 'assistant',
+      content: null,
+      codex_native_row_id: 'codex:subagent-activity',
+      display_metadata: { codex_native: true },
+      tool_calls: [{
+        id: callId,
+        type: 'function',
+        function: {
+          name: 'codex_subagent_activity',
+          arguments: JSON.stringify({
+            kind: 'started',
+            agent_thread_id: CHILD_THREAD_ID,
+            agent_path: '/private/agent/config',
+            model: 'gpt-6-luna'
+          })
+        }
+      }]
+    },
+    {
+      role: 'tool',
+      content: '',
+      codex_native_row_id: 'codex:subagent-result',
+      display_metadata: { codex_native: true },
+      tool_call_id: callId,
+      tool_name: 'codex_subagent_activity'
+    }
+  ] as SessionMessage[]
+}
+
 beforeEach(() => {
   $activeSessionId.set(SID)
   setShowReasoningFromConfig(true)
@@ -120,6 +161,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+  vi.restoreAllMocks()
   $activeSessionId.set(null)
   setShowReasoningFromConfig(true)
   setShowToolActivityFromConfig(undefined)
@@ -127,6 +169,64 @@ afterEach(() => {
 })
 
 describe('linked Codex history in the desktop transcript', () => {
+  it('keeps child traces accessible when the finished turn\'s other work is folded', async () => {
+    const request = vi.spyOn(sessionStates, 'requestForOwnedSession').mockResolvedValue({
+      available: true,
+      running: false,
+      next_cursor: null,
+      rows: [{ role: 'assistant', content: 'Child investigated the failure.' }]
+    } as never)
+
+    const { container } = renderLinkedThread([
+      ...linkedHistory.slice(0, 3),
+      ...subagentActivityRows(),
+      ...linkedHistory.slice(3)
+    ])
+
+    expect(await screen.findByRole('button', { name: /^Worked/ })).toBeTruthy()
+    expect(container.querySelector('[data-codex-subagent-activity]')).not.toBeNull()
+    expect(container.querySelectorAll('[data-tool-row]')).toHaveLength(0)
+    expect(container.textContent).not.toContain(CHILD_THREAD_ID)
+    expect(container.textContent).not.toContain('/private/agent/config')
+
+    const trace = await screen.findByRole('button', { name: 'Open subagent trace' })
+    fireEvent.click(trace)
+    expect(await screen.findByText('Child investigated the failure.')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }))
+
+    fireEvent.click(screen.getByRole('button', { name: /^Worked/ }))
+    await waitFor(() => expect(container.querySelectorAll('[data-tool-row]')).toHaveLength(3))
+    expect(screen.getByRole('button', { name: 'Open subagent trace' })).toBeTruthy()
+    expect(request).toHaveBeenCalledWith(
+      SID,
+      expect.any(Function),
+      'session.transcript',
+      expect.objectContaining({ session_id: SID, codex_subagent_thread_id: CHILD_THREAD_ID }),
+      30_000,
+      expect.any(AbortSignal)
+    )
+  })
+
+  it('splits live subagent activity out of adjacent ordinary tool runs', () => {
+    const { container } = renderLinkedThread([
+      ...linkedHistory.slice(0, 3),
+      ...subagentActivityRows(),
+      ...linkedHistory.slice(3)
+    ], true)
+
+    expect(screen.queryByRole('button', { name: /^Worked/ })).toBeNull()
+    expect(screen.getByRole('button', { name: 'Open subagent trace' })).toBeTruthy()
+    expect(container.querySelectorAll('[data-tool-row]')).toHaveLength(3)
+
+    const groups = [...container.querySelectorAll('[data-tool-group]')]
+    expect(groups).toHaveLength(2)
+    expect(groups.map(group => group.querySelectorAll('[data-tool-row]').length)).toEqual([1, 2])
+
+    const adjacentWork = [...container.querySelectorAll('[data-tool-group], [data-codex-subagent-activity]')]
+    expect(adjacentWork).toHaveLength(3)
+    expect(adjacentWork[1]).toBe(container.querySelector('[data-codex-subagent-activity]'))
+  })
+
   it('paints the prompt, the reasoning, the native tool calls and their outputs', async () => {
     const { container } = renderLinkedThread()
 

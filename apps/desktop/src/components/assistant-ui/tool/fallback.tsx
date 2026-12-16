@@ -1543,8 +1543,8 @@ export const ToolGroupSlot: FC<PropsWithChildren<{ endIndex: number; startIndex:
   const messageId = useAuiState(state => state.message.id)
   const folded = useWorkFolded(messageId, startIndex)
 
-  // A finished turn's work is one line above the answer; only what the user
-  // asked for or decided on (an image, a consent card) stays out of it.
+  // A finished turn's work is one line above the answer; images, consent cards,
+  // and Codex child traces declared visible stay outside it.
   if (folded) {
     const names = toolNameKey.split('\u0000')
 

@@ -1,3 +1,5 @@
+import { CODEX_SUBAGENT_ACTIVITY_TOOL } from './codex-subagent-activity'
+
 /**
  * Which surface a tool call renders as.
  *
@@ -28,8 +30,9 @@ export function isFileEditTool(toolName: string): boolean {
 //   - `set_theme` shows a picker card while it waits for the user, then a one-line receipt.
 //   - `setup_beat` is the onboarding chat's card for one beat, then a one-line receipt.
 //
-// Everything else is ephemeral activity — reads, searches, commands — which is
-// what a run summarizes and what the live ticker cycles through.
+// Other names in this list are ephemeral activity — reads, searches, commands —
+// which a run summarizes and the live ticker cycles through. Custom-rendered
+// cards outside this list are classified separately in `isCardTool`.
 const CARD_TOOL_NAMES = [
   'clarify',
   'delegate_task',
@@ -50,18 +53,27 @@ export function isCardToolName(toolName: string): toolName is CardToolName {
 export const CONNECTION_CARD_KEY = 'manage_connections:card'
 
 export function isCardTool(toolName: string): boolean {
-  return isCardToolName(toolName) || toolName === CONNECTION_CARD_KEY || isFileEditTool(toolName)
+  // Rendered by ChainToolFallback's native Codex branch, rather than TOOL_CARDS.
+  // Keep it out of CardToolName so classification does not imply a missing card renderer.
+  return (
+    isCardToolName(toolName) ||
+    toolName === CONNECTION_CARD_KEY ||
+    toolName === CODEX_SUBAGENT_ACTIVITY_TOOL ||
+    isFileEditTool(toolName)
+  )
 }
 
 // Cards a finished turn keeps on screen when its work folds into one line: an
 // image the user asked for, and the cards they answered or set something up
-// through. Everything else (reads, commands, edits, questions, subagents) is the
-// work itself and folds with it; the changed-files card still sums the edits.
+// through, plus Codex child traces. Everything else (reads, commands, edits,
+// questions, Hermes subagents) is the work itself and folds with it; the
+// changed-files card still sums the edits.
 const VISIBLE_WHEN_WORK_FOLDED = new Set<string>([
   'image_generate',
   'manage_catalog',
   'manage_connections',
   CONNECTION_CARD_KEY,
+  CODEX_SUBAGENT_ACTIVITY_TOOL,
   'set_theme',
   'setup_beat'
 ])
