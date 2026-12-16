@@ -211,13 +211,17 @@ def _still_accepts_steer(child):
 
     A child that reached its final drain has closed acceptance
     (``_close_subagent_steering``) while ``cleanup`` has not yet detached it from
-    ``_active_children``. Its registry record is already gone by then, so the closure is read
-    off the agent first: queueing there would be counted as accepted and never read.
+    ``_active_children``. Its registry record is already gone by then, so the closure is
+    read off the agent too: queueing there would be counted as accepted and never read.
+
+    The record is read before the mark: the mark is set before the record is dropped, so
+    a record that says the child is open guarantees the mark was not set yet.
     """
     from agent.subagents import registry
-    if getattr(child, '_steer_closed', False):
-        return False
-    return registry.steer_acceptance(child) is not False
+    acceptance = registry.steer_acceptance(child)
+    if acceptance is not None:
+        return acceptance
+    return not getattr(child, '_steer_closed', False)
 
 
 def steer_active_children(agent, text, *, ticket=None):
