@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { group } from '@/components/pane-shell/tree/model'
+import { group, split } from '@/components/pane-shell/tree/model'
 import { $layoutTree, noteActiveTreeGroup } from '@/components/pane-shell/tree/store'
 import { createClientSessionState } from '@/lib/chat-runtime'
 import type { SessionInfo } from '@/types/hermes'
@@ -9,6 +9,7 @@ import type { SessionInfo } from '@/types/hermes'
 import { $rightRailActiveTabId, selectRightRailTab } from './layout'
 import {
   $browserPages,
+  $dockedVisiblePreviewTabs,
   $previewServerRestart,
   $previewServerRestartStatus,
   $previewTabs,
@@ -30,6 +31,7 @@ import {
   noteBrowserPage,
   openPreview,
   openUrlInNewBrowserTab,
+  preferredVisibleTabId,
   previewTabId,
   previewTabIdsVisibleTo,
   previewTabsFor,
@@ -43,6 +45,7 @@ import {
   setPreviewTabPinned
 } from './preview'
 import { $activeSessionId, $selectedStoredSessionId, $sessions } from './session'
+import { $focusedStoredSessionId } from './session-focus'
 import { dropSessionState, publishSessionState } from './session-states'
 
 function fileTarget(source: string): PreviewTarget {
@@ -459,6 +462,103 @@ describe('preview session scoping (#73890)', () => {
 
     setPreviewTabPinned(aTab.id, false)
     expect(paths($visiblePreviewTabs.get())).toEqual(['/work/b.html'])
+  })
+
+  it('keeps a split chat tabs listed and selected while the other chat holds focus', () => {
+    $selectedStoredSessionId.set('sess-1')
+    openPreview(fileTarget('/work/a.html'))
+    const tabId = $previewTabs.get()[0]!.id
+    expect($rightRailActiveTabId.get()).toBe(tabId)
+
+    const previousTree = $layoutTree.get()
+
+    try {
+      // Two chats on screen: sess-1's chat in the main pane, sess-2's as a split tile that takes focus.
+      $layoutTree.set(
+        split('row', [group(['workspace'], { id: 'grp-main' }), group(['session-tile:sess-2'], { id: 'grp-split' })])
+      )
+      noteActiveTreeGroup('grp-split')
+
+      expect($focusedStoredSessionId.get()).toBe('sess-2')
+      // The side panel keeps the tab the chat beside it opened, and it stays the selected tab.
+      expect(paths($visiblePreviewTabs.get())).toEqual(['/work/a.html'])
+      expect($dockedVisiblePreviewTabs.get().map(tab => tab.id)).toEqual([tabId])
+      expect(preferredVisibleTabId()).toBe(tabId)
+      expect($rightRailActiveTabId.get()).toBe(tabId)
+    } finally {
+      noteActiveTreeGroup(null)
+      $layoutTree.set(previousTree)
+    }
+  })
+
+  it('keeps the open chat tabs listed when a new chat is split off beside it', () => {
+    $selectedStoredSessionId.set('sess-1')
+    openPreview(fileTarget('/work/a.html'))
+    const tabId = $previewTabs.get()[0]!.id
+
+    const previousTree = $layoutTree.get()
+
+    try {
+      // "Open in split": the chat stays in main, a brand-new (still draft) chat takes the tile, and
+      // the user clicks into it. The chat's preview must stay in the panel beside it.
+      $layoutTree.set(
+        split('row', [group(['workspace'], { id: 'grp-main' }), group(['session-tile:draft-7'], { id: 'grp-split' })])
+      )
+      noteActiveTreeGroup('grp-split')
+
+      expect($focusedStoredSessionId.get()).toBe('draft-7')
+      expect($visiblePreviewTabs.get().map(tab => tab.id)).toEqual([tabId])
+      expect(preferredVisibleTabId()).toBe(tabId)
+    } finally {
+      noteActiveTreeGroup(null)
+      $layoutTree.set(previousTree)
+    }
+  })
+
+  it('keeps a split chat tabs listed beside a fresh draft chat', () => {
+    $selectedStoredSessionId.set('sess-1')
+    openPreview(fileTarget('/work/a.html'))
+    const tabId = $previewTabs.get()[0]!.id
+
+    const previousTree = $layoutTree.get()
+
+    try {
+      // A fresh draft in main, an existing chat split off beside it: the draft has no stored id, so
+      // the drawer widens on the number of chat PANES, not on the ids they name.
+      $selectedStoredSessionId.set(null)
+      $layoutTree.set(
+        split('row', [group(['workspace'], { id: 'grp-main' }), group(['session-tile:sess-1'], { id: 'grp-split' })])
+      )
+      noteActiveTreeGroup('grp-main')
+
+      expect($focusedStoredSessionId.get()).toBeNull()
+      expect($visiblePreviewTabs.get().map(tab => tab.id)).toEqual([tabId])
+      expect(preferredVisibleTabId()).toBe(tabId)
+    } finally {
+      noteActiveTreeGroup(null)
+      $layoutTree.set(previousTree)
+    }
+  })
+
+  it('lists only the focused chat tabs again once one chat is on screen', () => {
+    $selectedStoredSessionId.set('sess-1')
+    openPreview(fileTarget('/work/a.html'))
+
+    const previousTree = $layoutTree.get()
+
+    try {
+      // The split is closed: one chat on screen, and it is sess-2's — sess-1's tab is its own again.
+      $layoutTree.set(group(['workspace'], { id: 'grp-main' }))
+      noteActiveTreeGroup('grp-main')
+      $selectedStoredSessionId.set('sess-2')
+
+      expect($focusedStoredSessionId.get()).toBe('sess-2')
+      expect($visiblePreviewTabs.get()).toHaveLength(0)
+      expect(preferredVisibleTabId()).toBeNull()
+    } finally {
+      noteActiveTreeGroup(null)
+      $layoutTree.set(previousTree)
+    }
   })
 
   it('opens the same file as one tab per session, and re-fronts it within one', () => {

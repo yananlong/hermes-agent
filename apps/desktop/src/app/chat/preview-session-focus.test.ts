@@ -6,7 +6,7 @@ vi.mock('./right-rail/preview-console-store', () => ({ forgetPreviewConsole: () 
 
 import '@/store/session-states'
 
-import { findGroupOfPane, group } from '@/components/pane-shell/tree/model'
+import { allPaneIds, findGroupOfPane, group, split } from '@/components/pane-shell/tree/model'
 import {
   $layoutTree,
   activateTreePane,
@@ -46,6 +46,54 @@ afterEach(() => {
   $sessionTiles.set([])
   $layoutTree.set(null)
   $selectedStoredSessionId.set(null)
+})
+
+it('keeps a chat preview pane in the side panel while the split chat beside it has focus', () => {
+  registry.register({
+    area: 'panes',
+    data: { placement: 'main', uncloseable: true },
+    id: 'workspace',
+    render: () => null,
+    title: 'workspace'
+  })
+  declareDefaultTree(group(['workspace'], { active: 'workspace', id: 'main' }))
+  $selectedStoredSessionId.set('chat-a')
+  $sessionTiles.set([{ storedSessionId: 'chat-b' }])
+
+  openPreview({
+    kind: 'file',
+    label: 'a.html',
+    path: '/work/a.html',
+    previewKind: 'html',
+    source: '/work/a.html',
+    url: 'file:///work/a.html'
+  })
+  const tabId = $previewTabs.get()[0]!.id
+  const previewPane = `preview-tile:${tabId}`
+  expect(allPaneIds($layoutTree.get()!)).toContain(previewPane)
+
+  // Two chats side by side, and the side panel as its own column holding the preview tab, as the
+  // window's tree has them. The split chat then takes focus.
+  $layoutTree.set(
+    split('row', [
+      split('row', [
+        group(['workspace'], { active: 'workspace', id: 'grp-a' }),
+        group(['session-tile:chat-b'], { active: 'session-tile:chat-b', id: 'grp-b' })
+      ]),
+      group([previewPane], { active: previewPane, id: 'grp-panel' })
+    ])
+  )
+  noteActiveTreeGroup('grp-a')
+  expect(allPaneIds($layoutTree.get()!)).toContain(previewPane)
+
+  noteActiveTreeGroup('grp-b')
+  expect($focusedStoredSessionId.get()).toBe('chat-b')
+  // The preview the chat beside it opened is still a pane of the side panel.
+  expect(allPaneIds($layoutTree.get()!)).toContain(previewPane)
+  expect($visiblePreviewTabs.get().map(tab => tab.id)).toEqual([tabId])
+
+  noteActiveTreeGroup('grp-a')
+  expect(allPaneIds($layoutTree.get()!)).toContain(previewPane)
 })
 
 it('keeps chat ownership when a session-owned preview settles in the side panel', () => {

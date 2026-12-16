@@ -1,14 +1,14 @@
 import { atom, computed, type WritableAtom } from 'nanostores'
 
-import { allPaneIds, type LayoutNode } from '@/components/pane-shell/tree/model'
-import { $hiddenTreePanes, $layoutTree, $narrowViewport } from '@/components/pane-shell/tree/store'
+import { allPaneIds } from '@/components/pane-shell/tree/model'
+import { $layoutTree, $narrowViewport } from '@/components/pane-shell/tree/store'
 import { $routeCollapsedPanes, setPaneRouteCollapsed } from '@/components/pane-shell/tree/store-route-collapse'
 import { persistentAtom } from '@/lib/persisted'
 import { $fileBrowserOpen } from '@/store/layout'
 import { $overviewOpen } from '@/store/overview-pane'
 import { currentSessionId } from '@/store/preview-ownership'
 import { $reviewOpen } from '@/store/review'
-import { $focusedStoredSessionId, TILE_PANE_PREFIX } from '@/store/session-focus'
+import { $focusedStoredSessionId, $visibleChatPaneIds } from '@/store/session-focus'
 import { $portalShell } from '@/store/shell-variant'
 import { registerToolOpenState } from '@/store/tool-panel-panes'
 
@@ -118,58 +118,12 @@ export function adoptDraftToolPanel(storedSessionId: string): void {
   draftTools = null
 }
 
-const isChatPaneId = (paneId?: string): boolean => paneId === 'workspace' || Boolean(paneId?.startsWith(TILE_PANE_PREFIX))
-
-/** The pane a zone PAINTS: its front tab while that tab can show, else the first tab that can —
- *  the renderer's own fallback (renderer/strip-visibility.ts, `resolveDisplayedGroupPanes`). A
- *  zone's front tab outlives its visibility: a tool stacked into the chat's strip and then closed
- *  (Files in front, then ⌘J) stays recorded as `active` while the zone paints the chat again. */
-function paintedPaneId(
-  group: { active?: string; panes: readonly string[] },
-  hidden: ReadonlySet<string>,
-  routeCollapsed: ReadonlySet<string>
-): string | undefined {
-  const showable = group.panes.filter(id => !hidden.has(id) && !routeCollapsed.has(id))
-
-  return group.active && showable.includes(group.active) ? group.active : showable[0]
-}
-
-/** Count chat panes currently visible side-by-side in the layout tree. When more than one chat
+/** How many chats are on screen side by side (see `$visibleChatPaneIds`). When more than one chat
  *  pane is on screen at once, they share the window's right-hand tool panel: hovering or clicking
  *  between visible split panes must not open/close that panel and shift the split divider under
  *  the pointer (which causes a rapid open/close feedback loop and closes Terminal mid-reach). */
 function visibleChatPaneCount(): number {
-  const tree = $layoutTree.get()
-
-  if (!tree) {
-    return 0
-  }
-
-  const hidden = $hiddenTreePanes.get()
-  const routeCollapsed = $routeCollapsedPanes.get()
-  let count = 0
-
-  const visit = (node: LayoutNode) => {
-    if (node.type === 'split') {
-      node.children.forEach(visit)
-
-      return
-    }
-
-    if (node.minimized) {
-      return
-    }
-
-    const painted = paintedPaneId(node, hidden, routeCollapsed)
-
-    if (painted && isChatPaneId(painted)) {
-      count += 1
-    }
-  }
-
-  visit(tree)
-
-  return count
+  return $visibleChatPaneIds.get().length
 }
 
 /** Follow the focused chat: record its tools while it is focused, put them back when it returns.
