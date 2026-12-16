@@ -15,7 +15,6 @@ import { displayModelName } from '@/lib/model-status-label'
 import { useSessionSlice } from '@/lib/use-session-slice'
 import { cn } from '@/lib/utils'
 import { $subagentsBySession } from '@/store/subagents'
-import { openSessionInNewWindow } from '@/store/windows'
 
 import {
   type DelegateRow,
@@ -25,6 +24,7 @@ import {
   mergeDelegateRows
 } from './delegate-model'
 import { formatDurationSeconds, type ToolPart } from './fallback-model'
+import { openNativeSubagentPanel } from './native-subagent-panel'
 import { ToolRunTicker } from './run-ticker'
 
 // Activity lines kept mounted behind the visible one. Enough for the reel to
@@ -65,8 +65,7 @@ function statusGlyph(status: DelegateRowStatus, label: string): ReactNode {
  * activity, so a fan-out of five children costs ten lines of transcript
  * whatever they get up to.
  */
-function DelegateRowView({ row }: { row: DelegateRow }) {
-  const parentSessionId = useStore(useSessionView().$storedId)
+function DelegateRowView({ ownerSessionId, row }: { ownerSessionId: null | string; row: DelegateRow }) {
   const { t } = useI18n()
   const copy = t.assistant.tool
   const { sessionId } = row
@@ -85,8 +84,17 @@ function DelegateRowView({ row }: { row: DelegateRow }) {
     !live && row.durationSeconds ? formatDurationSeconds(row.durationSeconds) : ''
   ].filter(Boolean)
 
-  // Only a child that reported its own session id has somewhere to go.
-  const open = sessionId ? () => void openSessionInNewWindow(sessionId, { watch: true, parentSessionId }) : undefined
+  // Only a child that reported its own session id has an identity to open. In the web UI it opens
+  // in the right-hand side panel, beside the chat, instead of a second browser tab.
+  const open =
+    sessionId && ownerSessionId
+      ? () =>
+          openNativeSubagentPanel({
+            goal: row.goal,
+            ownerSessionId,
+            subagentId: row.id
+          })
+      : undefined
 
   // The scaffold mark goes on the goal row, NEVER on this wrapper: it fades to
   // 0.67, and opacity opens a stacking context around the ticker's transformed
@@ -160,7 +168,7 @@ export const DelegateTool: FC<Pick<ToolPart, 'args' | 'result' | 'toolCallId'>> 
   return (
     <div className="grid grid-cols-1 min-w-0 gap-(--tool-row-gap)" data-delegate-card="" data-slot="tool-block">
       {rows.map(row => (
-        <DelegateRowView key={row.id} row={row} />
+        <DelegateRowView key={row.id} ownerSessionId={sessionId} row={row} />
       ))}
     </div>
   )
