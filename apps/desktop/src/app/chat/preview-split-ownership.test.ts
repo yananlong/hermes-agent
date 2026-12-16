@@ -26,6 +26,7 @@ import {
   $previewTabs,
   $visiblePreviewTabs,
   closePreviewForSource,
+  openBrowserTab,
   openPreview,
   previewTabsFor,
   type PreviewTarget,
@@ -164,6 +165,28 @@ describe('a split chat keeps its own preview tabs', () => {
     expect(isPaneVisible(aPane)).toBe(true)
     // ...and the focused chat got its own Browser instead.
     expect(previewTabsFor('sess-2').map(tab => tab.target.kind)).toEqual(['url'])
+  })
+
+  // "Show Browser" is the FOCUSED chat's Browser, not whichever Browser the shared drawer happens
+  // to list: the other chat's page is not this chat's page, so a chat with none of its own lands on
+  // a blank one.
+  it('Show Browser in a chat with none opens its own blank page, never the other chat page', () => {
+    declareDefaultTree(oneChat())
+    $selectedStoredSessionId.set('sess-1')
+    openPreview(urlTarget('http://localhost:5174/a'), 'sess-1')
+    const aTab = previewTabsFor('sess-1')[0]!
+
+    $layoutTree.set(twoChats())
+    noteActiveTreeGroup('grp-b')
+    expect($focusedStoredSessionId.get()).toBe('sess-2')
+    // The drawer lists the other chat's Browser while both chats are on screen...
+    expect($visiblePreviewTabs.get().map(tab => tab.id)).toContain(aTab.id)
+
+    openBrowserTab()
+
+    // ...and this chat still opens nothing but its own blank Browser.
+    expect(previewTabsFor('sess-2').map(tab => tab.target.source)).toEqual(['about:blank'])
+    expect(previewTabsFor('sess-1').map(tab => tab.id)).toEqual([aTab.id])
   })
 
   it('keeps the fronted tab of the focused chat listed when the other chat takes focus', () => {
