@@ -126,7 +126,6 @@ function subagentActivityRows(): SessionMessage[] {
       role: 'assistant',
       content: null,
       codex_native_row_id: 'codex:subagent-activity',
-      display_metadata: { codex_native: true },
       tool_calls: [{
         id: callId,
         type: 'function',
@@ -145,7 +144,6 @@ function subagentActivityRows(): SessionMessage[] {
       role: 'tool',
       content: '',
       codex_native_row_id: 'codex:subagent-result',
-      display_metadata: { codex_native: true },
       tool_call_id: callId,
       tool_name: 'codex_subagent_activity'
     }
