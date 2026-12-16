@@ -11,7 +11,8 @@ import {
   $layoutTree,
   $narrowViewport,
   applyTree,
-  noteActiveTreeGroup
+  noteActiveTreeGroup,
+  setTreePaneHidden
 } from '@/components/pane-shell/tree/store'
 import { $routeCollapsedPanes } from '@/components/pane-shell/tree/store-route-collapse'
 import { RootTooltipProvider } from '@/components/ui/tooltip'
@@ -161,6 +162,30 @@ describe('each chat keeps its own tool panel (redesign)', () => {
     focus('chat-b')
     expect(openTools()).toEqual([])
     focus('chat-a')
+    expect(openTools()).toEqual(['terminal'])
+  })
+
+  it('counts a split chat zone whose front tab is a tool that has since been closed', () => {
+    // Files dragged into the chat's strip (a tab drop fronts it) and then closed with its toggle:
+    // bindPaneVisibility writes exactly this hidden set, and the zone paints the chat again while
+    // `active` still names Files (renderer/strip-visibility.ts resolves the same fallback).
+    act(() => {
+      $layoutTree.set(
+        split('row', [
+          group(['workspace', 'files'], { active: 'files', id: 'grp-left' }),
+          group(['session-tile:chat-b'], { id: 'grp-right' }),
+          group(['terminal'], { id: 'grp-tools' })
+        ])
+      )
+      setTreePaneHidden('files', true)
+      noteActiveTreeGroup('grp-left')
+      $terminalTakeover.set(true)
+    })
+    expect(openTools()).toEqual(['terminal'])
+
+    act(() => noteActiveTreeGroup('grp-right'))
+    expect(openTools()).toEqual(['terminal'])
+    act(() => noteActiveTreeGroup('grp-left'))
     expect(openTools()).toEqual(['terminal'])
   })
 

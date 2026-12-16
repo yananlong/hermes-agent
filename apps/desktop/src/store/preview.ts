@@ -41,8 +41,13 @@ import {
   setPendingRuntime
 } from './preview-ownership'
 import { normalizeProfileKey } from './profile'
-import { $activeSessionId, $connection, $sessions, getSessionOwnerHint, sessionMatchesStoredId } from './session'
-import { $focusedSessionIsTile, $focusedStoredSessionId } from './session-focus'
+import { $activeSessionId, $connection, $selectedStoredSessionId, $sessions, getSessionOwnerHint, sessionMatchesStoredId } from './session'
+import {
+  $focusedSessionIsTile,
+  $focusedStoredSessionId,
+  $visibleChatPaneIds,
+  $visibleChatSessionIds
+} from './session-focus'
 import { $portalShell } from './shell-variant'
 import { canOpenBrowserWindow, isBrowserWindow, openBrowserInNewWindow, windowBrowserTabId } from './windows'
 
@@ -444,12 +449,15 @@ export function previewTabIdsVisibleTo(owner: PreviewOwner): string[] {
   return buckets.flatMap(([key, tabs]) => bucketTabsFor(tabs, who, key, viewKey)).map(tab => tab.id)
 }
 
-/** Tabs the FOCUSED session sees. The layout-tree mirror renders only these,
- *  so a session switch swaps the drawer; hidden tabs stay in `$previewTabs`.
- *  The primary also shows the tabs its runtime opened before its stored id
- *  arrived: the selection can name that id a beat before the runtime binds it,
- *  and a Browser hidden in that gap would lose its page. Never under a listed
- *  session: a resume selects it a beat before it unbinds the runtime. */
+/** Tabs the FOCUSED session sees — plus, while more than one chat is on screen (a split), the tabs
+ *  the chats beside it opened: the pane set is the window's one side panel, so a chat's preview
+ *  must not leave it when another chat takes focus. A fresh draft on screen beside the focused chat
+ *  has tabs with no owner at all, and they stay listed by the draft rung (`draftOnScreen`). The
+ *  layout-tree mirror renders only these, so a session switch swaps the drawer; hidden tabs stay in
+ *  `$previewTabs`. The primary also shows the tabs its runtime opened before its stored id arrived:
+ *  the selection can name that id a beat before the runtime binds it, and a Browser hidden in that
+ *  gap would lose its page. Never under a listed session: a resume selects it a beat before it
+ *  unbinds the runtime. */
 export const $visiblePreviewTabs = computed(
   [
     $previewTabs,
@@ -458,12 +466,43 @@ export const $visiblePreviewTabs = computed(
     $pendingRuntimeByTab,
     $activeSessionId,
     $focusedSessionIsTile,
-    $selectionIsListed
+    $selectionIsListed,
+    $visibleChatPaneIds,
+    $visibleChatSessionIds,
+    $selectedStoredSessionId
   ],
-  (tabs, sessionId, rotated, pending, activeRuntime, focusedIsTile, selectionIsListed) =>
-    tabs.filter(tab =>
-      drawerShowsTab(tab, { activeRuntime, focusedIsTile, pending, rotated, selectionIsListed, sessionId })
+  (
+    tabs,
+    sessionId,
+    rotated,
+    pending,
+    activeRuntime,
+    focusedIsTile,
+    selectionIsListed,
+    chatPaneIds,
+    chatSessionIds,
+    selectedSessionId
+  ) => {
+    const split = chatPaneIds.length > 1
+    // With one chat pane on screen this is the focused session's drawer, exactly as it always was.
+    const alsoVisible = split ? chatSessionIds : []
+    // The primary chat pane (`workspace`) holds a fresh draft while nothing is selected. Its tabs
+    // are ownerless, so no stored id in `alsoVisible` can speak for them.
+    const draftOnScreen = split && chatPaneIds.includes('workspace') && selectedSessionId == null
+
+    return tabs.filter(tab =>
+      drawerShowsTab(tab, {
+        activeRuntime,
+        alsoVisible,
+        draftOnScreen,
+        focusedIsTile,
+        pending,
+        rotated,
+        selectionIsListed,
+        sessionId
+      })
     )
+  }
 )
 
 // The tab each session last had in front, so switching back to a session
@@ -669,9 +708,20 @@ export const $previewTarget = computed(
   (tabs, activeTabId) => resolveActiveTab(tabs, activeTabId)?.target ?? null
 )
 
-/** Raw `source` strings of every tab the active session sees, for the composer
- *  rows that toggle a preview open and closed by the target they were handed. */
-export const $previewTabSources = computed($visiblePreviewTabs, tabs => tabs.map(tab => tab.target.source))
+/** The FOCUSED chat's own tabs: its own plus the pinned ones. What a gesture made IN that chat (a
+ *  composer row, a transcript card, the close actions below) may act on. The DRAWER shows more
+ *  while a split is on screen (`$visiblePreviewTabs`); a gesture must never reach into the chat
+ *  beside it, so the action path resolves here — the per-chat scope it had before the drawer
+ *  widened. */
+const $focusedChatPreviewTabs = computed(
+  [$previewTabs, $focusedStoredSessionId, $rotatedSessionIds, $pendingRuntimeByTab, $activeSessionId],
+  () => previewTabsFor($focusedStoredSessionId.get())
+)
+
+/** Raw `source` strings of every tab the FOCUSED CHAT sees, for the composer rows that toggle a
+ *  preview open and closed by the target they were handed. Never the tabs of the chat beside it:
+ *  with two chats on screen, a file the other chat opened is not "open" in this chat's chip. */
+export const $previewTabSources = computed($focusedChatPreviewTabs, tabs => tabs.map(tab => tab.target.source))
 
 export interface BrowserPage {
   title: string
@@ -1572,9 +1622,14 @@ export function openBrowserTab() {
  *  parked behind a sibling tab — each re-opens through openBrowserTab's reveal
  *  path with the page it was last showing. "On screen" means the mirrored
  *  preview-tile pane the layout tree keeps is actually visible, i.e. not
- *  dismissed/hidden/minimized AND holding its zone's active slot. */
+ *  dismissed/hidden/minimized AND holding its zone's active slot.
+ *
+ *  "The Browser" is the FOCUSED CHAT's, not whichever Browser the shared panel
+ *  happens to front: while a split is on screen the panel lists both chats'
+ *  tabs, and a shortcut pressed in one chat must never fold away the pane the
+ *  other chat's tab stands in. */
 export function toggleBrowserTab() {
-  const id = browserTabId($visiblePreviewTabs.get())
+  const id = browserTabId($focusedChatPreviewTabs.get())
 
   if (isPaneVisible(`${PREVIEW_TILE_PREFIX}:${id}`)) {
     dismissTreePane(`${PREVIEW_TILE_PREFIX}:${id}`)
@@ -1707,17 +1762,17 @@ function closeRightRailTabs(tabIds: ReadonlySet<string>) {
   }
 }
 
-/** Close the tab showing `source` in the CURRENT session, if one is open.
- *  Returns whether it closed. */
+/** Close the tab showing `source` in the FOCUSED CHAT, if one is open. Returns whether it closed.
+ *  A file the chat beside it has open is not this chat's tab to close. */
 export function closePreviewForSource(source: string): boolean {
   return closePreviewMatching(source)
 }
 
-/** Close the first docked Browser tab whose current page URL matches.
- *  Browsers keep navigation state outside their persisted target so matching
- *  only target.url misses redirects and in-page navigation. */
+/** Close the first docked Browser tab whose current page URL matches. Browsers keep navigation
+ *  state outside their persisted target so matching only target.url misses redirects and in-page
+ *  navigation. Scoped to the focused chat's own tabs, like the other close actions. */
 export function closeBrowserPreviewMatchingLiveUrl(...candidates: string[]): boolean {
-  return closeBrowserMatchingLiveUrlIn($visiblePreviewTabs.get(), candidates)
+  return closeBrowserMatchingLiveUrlIn($focusedChatPreviewTabs.get(), candidates)
 }
 
 function closeBrowserMatchingLiveUrlIn(tabs: readonly PreviewTab[], candidates: string[]): boolean {
@@ -1793,17 +1848,18 @@ function closePreviewMatchingTabs(tabs: readonly PreviewTab[], candidates: strin
   return true
 }
 
-/** Close the first tab whose source, url, or label matches any candidate.
- *  Empty candidates are a no-op so a missed match cannot wipe the rail —
- *  closing the whole pane is `closeRightRail`. */
+/** Close the first tab whose source, url, or label matches any candidate — among the FOCUSED
+ *  CHAT's own tabs, never the chat beside it's (they share the panel while a split is on screen,
+ *  but a gesture in one chat must not remove the other's tab). Empty candidates are a no-op so a
+ *  missed match cannot wipe the rail — closing the whole pane is `closeRightRail`. */
 export function closePreviewMatching(...candidates: string[]): boolean {
-  return closePreviewMatchingTabs($visiblePreviewTabs.get(), candidates)
+  return closePreviewMatchingTabs($focusedChatPreviewTabs.get(), candidates)
 }
 
 /** Agent-driven close is scoped to the docked rail; an independent Browser
  *  window owns popped tabs and must not lose its backing state here. */
 export function closeDockedPreviewMatching(...candidates: string[]): boolean {
-  return closePreviewMatchingTabs(dockedTabs($visiblePreviewTabs.get()), candidates)
+  return closePreviewMatchingTabs(dockedTabs($focusedChatPreviewTabs.get()), candidates)
 }
 
 function dockedTabs(tabs: readonly PreviewTab[]): PreviewTab[] {
