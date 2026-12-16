@@ -207,13 +207,16 @@ def _is_user_run_child(child):
 
 
 def _still_accepts_steer(child):
-    """Whether *child*'s live registry record still takes a steer (True when nothing tracks it).
+    """Whether *child* still takes a steer (True when nothing tracks it).
 
-    A child that reached its final drain has closed acceptance (``_close_subagent_steering``)
-    while ``cleanup`` has not yet detached it from ``_active_children``: queueing there would be
-    counted as accepted and never read.
+    A child that reached its final drain has closed acceptance
+    (``_close_subagent_steering``) while ``cleanup`` has not yet detached it from
+    ``_active_children``. Its registry record is already gone by then, so the closure is read
+    off the agent first: queueing there would be counted as accepted and never read.
     """
     from agent.subagents import registry
+    if getattr(child, '_steer_closed', False):
+        return False
     return registry.steer_acceptance(child) is not False
 
 

@@ -131,6 +131,9 @@ def _close_subagent_steering(subagent_id: str, agent: Any) -> Optional[str]:
         if record is None or record.get("agent") is not agent:
             return None
         record["accepting_steer"] = False
+        # The record is unregistered before the child leaves the parent's ``_active_children``, so
+        # the agent carries the closure too: a fan-out that sees the child in that window must skip it.
+        setattr(agent, "_steer_closed", True)
         drain = getattr(agent, "_drain_pending_steer", None)
         if not callable(drain):
             return None
