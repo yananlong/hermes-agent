@@ -66,6 +66,9 @@ export interface PluginWorkspaceOptions {
   /** A leading icon for the pane's tab in the redesign's side panel (e.g. a Codicon), matching the
    *  built-in tools — whose hover ✕ swaps over that icon instead of covering the label. */
   tabLead?: () => ReactNode
+  /** A tab that lives only for this session (a subagent trace, a live child): the pane id names
+   *  something a reload cannot re-mount, so the saved layout never carries it. */
+  transient?: boolean
   title?: string
   uncloseable?: boolean
 }

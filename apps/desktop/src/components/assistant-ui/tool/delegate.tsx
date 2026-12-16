@@ -16,7 +16,6 @@ import { displayModelName } from '@/lib/model-status-label'
 import { useSessionSlice } from '@/lib/use-session-slice'
 import { cn } from '@/lib/utils'
 import { $subagentsBySession } from '@/store/subagents'
-import { openSessionInNewWindow } from '@/store/windows'
 
 import {
   type DelegateRow,
@@ -26,6 +25,7 @@ import {
   mergeDelegateRows
 } from './delegate-model'
 import { formatDurationSeconds, type ToolPart } from './fallback-model'
+import { openNativeSubagentPanel } from './native-subagent-panel'
 import { ToolRunTicker } from './run-ticker'
 
 // Activity lines kept mounted behind the visible one. Enough for the reel to
@@ -65,7 +65,6 @@ function statusGlyph(status: DelegateRowStatus, label: string): ReactNode {
  * whatever they get up to.
  */
 function DelegateRowView({ row }: { row: DelegateRow }) {
-  const parentSessionId = useStore(useSessionView().$storedId)
   const { t } = useI18n()
   const copy = t.assistant.tool
   const { sessionId } = row
@@ -84,8 +83,17 @@ function DelegateRowView({ row }: { row: DelegateRow }) {
     !live && row.durationSeconds ? formatDurationSeconds(row.durationSeconds) : ''
   ].filter(Boolean)
 
-  // Only a child that reported its own session id has somewhere to go.
-  const open = sessionId ? () => void openSessionInNewWindow(sessionId, { watch: true, parentSessionId }) : undefined
+  // Only a child that reported its own session id has an identity to open — and that id is the
+  // whole key: it survives the owner session's re-home and compression rotation. In the web UI it
+  // opens in the right-hand side panel, beside the chat, instead of a second browser tab.
+  const open = sessionId
+    ? () =>
+        openNativeSubagentPanel({
+          childSessionId: sessionId,
+          goal: row.goal,
+          subagentId: row.id
+        })
+    : undefined
 
   // The scaffold mark goes on the goal row, NEVER on this wrapper: it fades to
   // 0.67, and opacity opens a stacking context around the ticker's transformed

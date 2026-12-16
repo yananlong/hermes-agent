@@ -1,22 +1,65 @@
+import { useStore } from '@nanostores/react'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import { atom } from 'nanostores'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { atom, computed } from 'nanostores'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { type SessionView, SessionViewProvider } from '@/app/chat/session-view'
+import { PaneVisibleContext } from '@/components/pane-shell/pane-visibility'
+import { group, split } from '@/components/pane-shell/tree/model'
+import {
+  $collapsedTreeSides,
+  $dismissedPanes,
+  $hiddenTreePanes,
+  $layoutTree,
+  closeTreePane,
+  isPaneVisible,
+  revealTreePane
+} from '@/components/pane-shell/tree/store'
+import { ContribRender } from '@/contrib/react/boundary'
+import { $registryVersion, registry } from '@/contrib/registry'
 import { I18nProvider } from '@/i18n/context'
 import type { ChatMessage } from '@/lib/chat-messages'
+import { openPluginWorkspace } from '@/sdk/open-workspace'
+import { closeOverviewPane } from '@/store/overview-pane'
 import * as sessionStates from '@/store/session-states'
+import { $shellChoice } from '@/store/shell-variant'
 
 import { CodexSubagentActivity } from './codex-subagent-activity'
+import { subagentPaneId } from './subagent-panel'
 
 const PARENT = 'linked-parent-session'
+const OVERVIEW = 'portal-overview'
+const PANE_PREFIX = 'plugin-workspace:'
 
-function view(): SessionView {
-  return {
+// The pane host's job, reduced: mount the render callback of EVERY side-panel pane, so a
+// duplicate tab is visible as a second mounted viewer (the real host mounts each kept-alive tab).
+const $panelPanes = computed([$registryVersion], () =>
+  registry.getArea('panes').filter(pane => pane.id.startsWith(PANE_PREFIX))
+)
+
+function ToolPanelOutlet() {
+  const panes = useStore($panelPanes)
+
+  return (
+    <>
+      {panes.map(pane =>
+        pane.render ? <ContribRender key={pane.id} render={pane.render} /> : null
+      )}
+    </>
+  )
+}
+
+let stopOverview: (() => void) | undefined
+
+function makeView(runtime: string | null = PARENT, stored: string | null = PARENT) {
+  const $runtimeId = atom<string | null>(runtime)
+  const $storedId = atom<string | null>(stored)
+
+  const view: SessionView = {
     kind: 'primary',
-    $runtimeId: atom<string | null>(PARENT),
-    $storedId: atom<string | null>(PARENT),
-    $transcriptStoredId: atom<string | null>(PARENT),
+    $runtimeId,
+    $storedId,
+    $transcriptStoredId: atom<string | null>(stored),
     $messages: atom<ChatMessage[]>([]),
     $busy: atom(false),
     $awaitingResponse: atom(false),
@@ -31,28 +74,84 @@ function view(): SessionView {
     $reasoningEffortPending: atom(false),
     $reasoningEffortWire: atom('')
   } satisfies SessionView
+
+  return { $runtimeId, $storedId, view }
 }
 
 function renderCard(
-  args: unknown = { kind: 'completed', agent_thread_id: 'child-private-id', model: 'gpt-6.2-codex' }
+  args: unknown = { kind: 'completed', agent_thread_id: 'child-private-id', model: 'gpt-6.2-codex' },
+  options: { paneVisible?: boolean } = {}
 ) {
-  const tree = (cardArgs: unknown) => (
+  const session = makeView()
+
+  const tree = (cardArgs: unknown, paneVisible: boolean) => (
     <I18nProvider configClient={null} initialLocale="en">
-      <SessionViewProvider value={view()}>
-        <CodexSubagentActivity args={cardArgs} timestamp={1_700_000_000} />
+      <SessionViewProvider value={session.view}>
+        <PaneVisibleContext.Provider value={paneVisible}>
+          <ToolPanelOutlet />
+          <CodexSubagentActivity args={cardArgs} timestamp={1_700_000_000} />
+        </PaneVisibleContext.Provider>
       </SessionViewProvider>
     </I18nProvider>
   )
 
-  const rendered = render(tree(args))
+  const rendered = render(tree(args, options.paneVisible ?? true))
 
-  return { ...rendered, rerenderCard: (cardArgs: unknown) => rendered.rerender(tree(cardArgs)) }
+  return {
+    ...rendered,
+    $storedId: session.$storedId,
+    rerenderCard: (cardArgs: unknown, paneVisible = true) => rendered.rerender(tree(cardArgs, paneVisible))
+  }
 }
 
+const codexPane = (threadId: string) => subagentPaneId(`hermes:subagent:codex:${threadId}`)
+
+const panesWithId = (paneId: string) => registry.getArea('panes').filter(pane => pane.id === paneId)
+
+/** Panes whose id names this child, whatever the id's surrounding shape — a duplicate tab shows here. */
+const panesForThread = (threadId: string) =>
+  registry.getArea('panes').filter(pane => pane.id.startsWith(PANE_PREFIX) && pane.id.endsWith(`:${threadId}`))
+
+/** Every value the layout persistence wrote, so a test can prove what a reload would restore. */
+const savedLayout = () => {
+  const values: string[] = []
+
+  for (let index = 0; index < window.localStorage.length; index += 1) {
+    const key = window.localStorage.key(index) ?? ''
+    values.push(`${key}=${window.localStorage.getItem(key) ?? ''}`)
+  }
+
+  return values.join('\n')
+}
+
+
+beforeEach(() => {
+  $shellChoice.set(true)
+  $layoutTree.set(split('row', [group(['sessions']), group(['workspace']), group([OVERVIEW, 'files'])]))
+  stopOverview = registry.register({
+    area: 'panes',
+    data: { placement: 'right', uncloseable: true },
+    id: OVERVIEW,
+    render: () => null
+  })
+})
+
 afterEach(() => {
+  for (const paneId of registry.getArea('panes').map(pane => pane.id).filter(id => id.startsWith(PANE_PREFIX))) {
+    closeTreePane(paneId)
+  }
+
+  stopOverview?.()
+  stopOverview = undefined
   cleanup()
   vi.restoreAllMocks()
   vi.useRealTimers()
+  $layoutTree.set(null)
+  $collapsedTreeSides.set(new Set())
+  $dismissedPanes.set(new Set())
+  $hiddenTreePanes.set(new Set())
+  $shellChoice.set(null)
+  closeOverviewPane()
 })
 
 describe('Codex subagent trace card', () => {
@@ -65,7 +164,7 @@ describe('Codex subagent trace card', () => {
     expect(screen.queryByText('Started')).toBeNull()
   })
 
-  it('opens the parent-authorized child transcript and renders messages, reasoning, tools, and results', async () => {
+  it('opens the parent-authorized child transcript in the side panel, not a dialog', async () => {
     const request = vi.spyOn(sessionStates, 'requestForOwnedSession').mockResolvedValue({
       available: true,
       running: false,
@@ -117,16 +216,22 @@ describe('Codex subagent trace card', () => {
     expect(window.document.body.textContent).not.toContain('/private/agent/config')
     fireEvent.click(screen.getByRole('button', { name: 'Open subagent trace' }))
 
-    expect(await screen.findByRole('heading', { name: 'Codex subagent trace' })).toBeTruthy()
-    expect(await screen.findByText('I will inspect the changed file.')).toBeTruthy()
-    expect(screen.getByText('Reasoning summary')).toBeTruthy()
-    expect(screen.getByText('Check the latest diff first.')).toBeTruthy()
-    expect(screen.getByText('terminal')).toBeTruthy()
-    expect(
-      [...window.document.querySelectorAll('pre')].some(node => node.textContent?.includes('1 file changed'))
-    ).toBe(true)
+    const panel = await screen.findByRole('region', { name: /Codex subagent trace/ })
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(within(panel).getByRole('heading', { name: /Codex subagent trace/ })).toBeTruthy()
+    expect(await within(panel).findByText('I will inspect the changed file.')).toBeTruthy()
+    expect(within(panel).getByText('Reasoning summary')).toBeTruthy()
+    expect(within(panel).getByText('Check the latest diff first.')).toBeTruthy()
+    expect(within(panel).getByText('terminal')).toBeTruthy()
+    expect([...panel.querySelectorAll('pre')].some(node => node.textContent?.includes('1 file changed'))).toBe(true)
     expect(window.document.body.textContent).not.toContain('hidden-child-id')
     expect(window.document.body.textContent).not.toContain('/private/path')
+    expect(panesWithId(codexPane('child-private-id'))).toHaveLength(1)
+    expect(panesWithId(codexPane('child-private-id'))[0]?.data).toMatchObject({
+      dock: { pane: OVERVIEW, pos: 'center' },
+      placement: 'right'
+    })
+    expect(isPaneVisible(codexPane('child-private-id'))).toBe(true)
     expect(request).toHaveBeenCalledWith(
       PARENT,
       expect.any(Function),
@@ -140,11 +245,12 @@ describe('Codex subagent trace card', () => {
       30_000,
       expect.any(AbortSignal)
     )
-    fireEvent.click(screen.getByRole('button', { name: 'Return to conversation' }))
-    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+
+    act(() => closeTreePane(codexPane('child-private-id')))
+    await waitFor(() => expect(screen.queryByRole('region', { name: /Codex subagent trace/ })).toBeNull())
   })
 
-  it('opens nested child traces and returns to the parent trace', async () => {
+  it('opens nested child traces and returns to the parent trace inside the panel', async () => {
     const request = vi
       .spyOn(sessionStates, 'requestForOwnedSession')
       .mockResolvedValueOnce({
@@ -203,12 +309,12 @@ describe('Codex subagent trace card', () => {
     renderCard({ kind: 'started', agent_thread_id: 'parent-child-private-id' })
     fireEvent.click(screen.getByRole('button', { name: 'Open subagent trace' }))
 
-    const dialog = await screen.findByRole('dialog')
-    await waitFor(() => expect(within(dialog).getAllByRole('button', { name: 'Open subagent trace' })).toHaveLength(2))
-    expect(within(dialog).queryByText('Result')).toBeNull()
-    fireEvent.click(within(dialog).getAllByRole('button', { name: 'Open subagent trace' })[0]!)
+    const panel = await screen.findByRole('region', { name: /Codex subagent trace/ })
+    await waitFor(() => expect(within(panel).getAllByRole('button', { name: 'Open subagent trace' })).toHaveLength(2))
+    expect(within(panel).queryByText('Result')).toBeNull()
+    fireEvent.click(within(panel).getAllByRole('button', { name: 'Open subagent trace' })[0]!)
 
-    expect(await within(dialog).findByText('Nested child trace.')).toBeTruthy()
+    expect(await within(panel).findByText('Nested child trace.')).toBeTruthy()
     expect(request).toHaveBeenNthCalledWith(
       2,
       PARENT,
@@ -219,10 +325,15 @@ describe('Codex subagent trace card', () => {
       expect.any(AbortSignal)
     )
     expect(window.document.body.textContent).not.toContain('nested-child-private-id')
+    // The nested trace stays in the same tab: one pane, not one per depth.
+    expect(within(panel).getAllByRole('button', { name: 'Back to parent trace' })).toHaveLength(1)
 
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Back to parent trace' }))
+    const back = within(panel).getByRole('button', { name: 'Back to parent trace' })
+    back.focus()
+    expect(window.document.activeElement).toBe(back)
+    fireEvent.click(back)
 
-    expect(await within(dialog).findByText('Parent child trace.')).toBeTruthy()
+    expect(await within(panel).findByText('Parent child trace.')).toBeTruthy()
     expect(request).toHaveBeenNthCalledWith(
       3,
       PARENT,
@@ -232,6 +343,7 @@ describe('Codex subagent trace card', () => {
       30_000,
       expect.any(AbortSignal)
     )
+    expect(screen.queryByRole('dialog')).toBeNull()
   })
 
   it('honestly shows an unavailable trace when the activity has no readable target', () => {
@@ -248,8 +360,9 @@ describe('Codex subagent trace card', () => {
     renderCard({ kind: 'interrupted', agent_thread_id: 'child-no-longer-readable' })
     fireEvent.click(screen.getByRole('button', { name: 'Open subagent trace' }))
 
-    expect(await screen.findByText('Subagent trace unavailable')).toBeTruthy()
-    expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy()
+    const panel = await screen.findByRole('region', { name: /Codex subagent trace/ })
+    expect(await within(panel).findByText('Subagent trace unavailable')).toBeTruthy()
+    expect(within(panel).getByRole('button', { name: 'Retry' })).toBeTruthy()
   })
 
   it('drains short cursor pages and preserves distinct native tool calls with the same timestamp', async () => {
@@ -330,10 +443,14 @@ describe('Codex subagent trace card', () => {
     renderCard({ kind: 'interrupted', agent_thread_id: 'child-retry' })
     fireEvent.click(screen.getByRole('button', { name: 'Open subagent trace' }))
 
-    expect(await screen.findByRole('alert')).toBeTruthy()
-    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    const panel = await screen.findByRole('region', { name: /Codex subagent trace/ })
+    expect(await within(panel).findByRole('alert')).toBeTruthy()
+    const retry = within(panel).getByRole('button', { name: 'Retry' })
+    retry.focus()
+    expect(window.document.activeElement).toBe(retry)
+    fireEvent.click(retry)
 
-    expect(await screen.findByText('Recovered child history.')).toBeTruthy()
+    expect(await within(panel).findByText('Recovered child history.')).toBeTruthy()
     expect(request).toHaveBeenCalledTimes(2)
   })
 
@@ -376,5 +493,261 @@ describe('Codex subagent trace card', () => {
       30_000,
       expect.any(AbortSignal)
     )
+  })
+
+  it('shows the loading, waiting and empty states inside the panel', async () => {
+    let resolveFirstPage: (value: unknown) => void = () => {}
+    const request = vi.spyOn(sessionStates, 'requestForOwnedSession').mockImplementationOnce(
+      () =>
+        new Promise(resolve => {
+          resolveFirstPage = resolve
+        }) as never
+    )
+
+    renderCard({ kind: 'started', agent_thread_id: 'child-states' })
+    fireEvent.click(screen.getByRole('button', { name: 'Open subagent trace' }))
+
+    const panel = await screen.findByRole('region', { name: /Codex subagent trace/ })
+    expect(within(panel).getByText('Loading trace…')).toBeTruthy()
+
+    await act(async () => {
+      resolveFirstPage({ available: true, running: true, reset: false, next_cursor: null, rows: [] })
+      await Promise.resolve()
+    })
+    expect(await within(panel).findByText('Waiting for the subagent trace…')).toBeTruthy()
+
+    request.mockResolvedValueOnce({
+      available: true,
+      running: false,
+      reset: false,
+      next_cursor: null,
+      rows: []
+    } as never)
+    act(() => {
+      window.document.dispatchEvent(new Event('visibilitychange'))
+    })
+
+    expect(await within(panel).findByText('No trace entries were returned.')).toBeTruthy()
+  })
+
+  it('keeps one side-panel tab per subagent, titled and fronted on a second open', async () => {
+    vi.spyOn(sessionStates, 'requestForOwnedSession').mockResolvedValue({
+      available: true,
+      running: false,
+      reset: false,
+      next_cursor: null,
+      rows: [{ role: 'assistant', text: 'Trace body.' }]
+    } as never)
+
+    renderCard({ kind: 'completed', agent_thread_id: 'child-one', model: 'gpt-6.2-codex' })
+    const openTrace = screen.getByRole('button', { name: 'Open subagent trace' })
+    fireEvent.click(openTrace)
+
+    await screen.findByText('Trace body.')
+    const paneId = codexPane('child-one')
+    const [pane] = panesWithId(paneId)
+    expect(panesWithId(paneId)).toHaveLength(1)
+    expect(pane?.title).toContain('Codex subagent trace')
+    expect(pane?.title).toContain('Completed')
+    expect((pane?.data as { tabLead?: unknown })?.tabLead).toBeTypeOf('function')
+    expect(isPaneVisible(paneId)).toBe(true)
+
+    // Another tab takes the visible slot; opening the same subagent again fronts it, never duplicates it.
+    revealTreePane(OVERVIEW)
+    expect(isPaneVisible(paneId)).toBe(false)
+    fireEvent.click(openTrace)
+
+    expect(panesWithId(paneId)).toHaveLength(1)
+    expect(isPaneVisible(paneId)).toBe(true)
+  })
+
+  it('stops polling and forgets the tab when the side-panel tab is closed', async () => {
+    vi.useFakeTimers()
+
+    const request = vi.spyOn(sessionStates, 'requestForOwnedSession').mockResolvedValue({
+      available: true,
+      running: true,
+      reset: false,
+      next_cursor: 'cursor-1',
+      rows: []
+    } as never)
+
+    renderCard({ kind: 'started', agent_thread_id: 'child-closed' })
+    fireEvent.click(screen.getByRole('button', { name: 'Open subagent trace' }))
+
+    await act(async () => {
+      await Promise.resolve()
+    })
+    expect(request).toHaveBeenCalledTimes(1)
+
+    const paneId = codexPane('child-closed')
+    act(() => closeTreePane(paneId))
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(6000)
+    })
+    expect(request).toHaveBeenCalledTimes(1)
+    expect(panesWithId(paneId)).toHaveLength(0)
+
+    // The next open is a fresh tab and a fresh read, not a stale fronted one.
+    fireEvent.click(screen.getByRole('button', { name: 'Open subagent trace' }))
+    await act(async () => {
+      await Promise.resolve()
+    })
+    expect(panesWithId(paneId)).toHaveLength(1)
+    expect(request).toHaveBeenCalledTimes(2)
+  })
+
+  it('opens a main workspace tab instead in the classic shell', async () => {
+    $shellChoice.set(false)
+    vi.spyOn(sessionStates, 'requestForOwnedSession').mockResolvedValue({
+      available: true,
+      running: false,
+      reset: false,
+      next_cursor: null,
+      rows: [{ role: 'assistant', text: 'Classic trace.' }]
+    } as never)
+
+    renderCard({ kind: 'completed', agent_thread_id: 'child-classic' })
+    fireEvent.click(screen.getByRole('button', { name: 'Open subagent trace' }))
+
+    await screen.findByText('Classic trace.')
+    expect(panesWithId(codexPane('child-classic'))[0]?.data).toMatchObject({ placement: 'main' })
+  })
+
+  // A hidden tab stays MOUNTED behind the one on screen (tree-group keeps every ever-active pane
+  // alive); it must not keep reading the child's transcript while nobody can see it.
+  it('keeps a hidden side-panel tab quiet until it is revealed', async () => {
+    vi.useFakeTimers()
+
+    const request = vi.spyOn(sessionStates, 'requestForOwnedSession').mockResolvedValue({
+      available: true,
+      running: true,
+      reset: false,
+      next_cursor: 'cursor-1',
+      rows: []
+    } as never)
+
+    const { rerenderCard } = renderCard(
+      { kind: 'started', agent_thread_id: 'child-hidden' },
+      { paneVisible: false }
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'Open subagent trace' }))
+    await act(async () => {
+      await Promise.resolve()
+    })
+    expect(request).not.toHaveBeenCalled()
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(6000)
+    })
+    expect(request).not.toHaveBeenCalled()
+
+    // Becoming the visible tab re-arms the poll (the effect depends on visibility).
+    rerenderCard({ kind: 'started', agent_thread_id: 'child-hidden' }, true)
+    await act(async () => {
+      await Promise.resolve()
+    })
+    expect(request).toHaveBeenCalledTimes(1)
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000)
+    })
+    expect(request).toHaveBeenCalledTimes(2)
+  })
+
+  // Auto-compression forks a continuation and rotates the STORED id under the same runtime. The
+  // tab must key on the child (its thread id), so a second click fronts it, and must read with the
+  // id the conversation has NOW.
+  it('fronts one tab across a compression rotation and reads with the rotated id', async () => {
+    const request = vi.spyOn(sessionStates, 'requestForOwnedSession').mockResolvedValue({
+      available: true,
+      running: false,
+      reset: false,
+      next_cursor: null,
+      rows: [{ role: 'assistant', text: 'Trace body.' }]
+    } as never)
+
+    const { $storedId, rerenderCard } = renderCard({ kind: 'completed', agent_thread_id: 'child-rot' })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Open subagent trace' }))
+    await screen.findByText('Trace body.')
+    expect(panesForThread('child-rot')).toHaveLength(1)
+
+    act(() => $storedId.set('stored-after-compression'))
+    rerenderCard({ kind: 'completed', agent_thread_id: 'child-rot' })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Open subagent trace' }))
+    await waitFor(() =>
+      expect(screen.getAllByRole('region', { name: /Codex subagent trace/ })).toHaveLength(1)
+    )
+
+    expect(panesForThread('child-rot')).toHaveLength(1)
+    expect(request).toHaveBeenLastCalledWith(
+      'stored-after-compression',
+      expect.any(Function),
+      'session.transcript',
+      expect.objectContaining({ session_id: 'stored-after-compression' }),
+      30_000,
+      expect.any(AbortSignal)
+    )
+  })
+
+  // A subagent tab names a child no reload can re-mount, so the saved layout must not carry it —
+  // while every other feature's plugin tab keeps persisting exactly as before.
+  it('keeps a subagent tab out of the saved layout and leaves other plugin tabs in it', async () => {
+    vi.spyOn(sessionStates, 'requestForOwnedSession').mockResolvedValue({
+      available: true,
+      running: false,
+      reset: false,
+      next_cursor: null,
+      rows: [{ role: 'assistant', text: 'Trace body.' }]
+    } as never)
+
+    renderCard({ kind: 'completed', agent_thread_id: 'child-persisted' })
+    fireEvent.click(screen.getByRole('button', { name: 'Open subagent trace' }))
+    await screen.findByText('Trace body.')
+
+    expect(savedLayout()).not.toContain('hermes:subagent:codex:child-persisted')
+
+    const close = openPluginWorkspace('hermes-bots:screen:demo', {
+      render: () => null,
+      surface: 'tool-panel',
+      title: 'Demo bot'
+    })
+
+    await waitFor(() => expect(savedLayout()).toContain('plugin-workspace:hermes-bots:screen:demo'))
+
+    close()
+  })
+
+  // The dialog this replaced closed with a Close button; the tab must offer the same from inside,
+  // and the button must be in the tab order (no mouse required).
+  it('closes the tab from a keyboard-reachable Close button inside the panel', async () => {
+    vi.spyOn(sessionStates, 'requestForOwnedSession').mockResolvedValue({
+      available: true,
+      running: false,
+      reset: false,
+      next_cursor: null,
+      rows: [{ role: 'assistant', text: 'Trace body.' }]
+    } as never)
+
+    renderCard({ kind: 'completed', agent_thread_id: 'child-close' })
+    fireEvent.click(screen.getByRole('button', { name: 'Open subagent trace' }))
+
+    const panel = await screen.findByRole('region', { name: /Codex subagent trace/ })
+    const close = within(panel).getByRole('button', { name: 'Close' })
+
+    expect(close.tabIndex).toBe(0)
+    close.focus()
+    expect(window.document.activeElement).toBe(close)
+
+    fireEvent.click(close)
+    await waitFor(() => expect(panesWithId(codexPane('child-close'))).toHaveLength(0))
+    expect(screen.queryByRole('region', { name: /Codex subagent trace/ })).toBeNull()
+
+    // Closing from inside forgets the tab too: the next open is a fresh one, not a dead handle.
+    fireEvent.click(screen.getByRole('button', { name: 'Open subagent trace' }))
+    await waitFor(() => expect(panesWithId(codexPane('child-close'))).toHaveLength(1))
   })
 })

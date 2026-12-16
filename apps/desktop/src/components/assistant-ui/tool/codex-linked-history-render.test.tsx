@@ -1,11 +1,17 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { useStore } from '@nanostores/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { computed } from 'nanostores'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { closeTreePane } from '@/components/pane-shell/tree/store'
+import { ContribRender } from '@/contrib/react/boundary'
+import { $registryVersion, registry } from '@/contrib/registry'
 import { toChatMessages } from '@/lib/chat-messages'
 import { toRuntimeMessage } from '@/lib/chat-runtime'
 import { setShowReasoningFromConfig } from '@/store/reasoning-disclosure'
 import { $activeSessionId } from '@/store/session'
 import * as sessionStates from '@/store/session-states'
+import { $shellChoice } from '@/store/shell-variant'
 import { setShowToolActivityFromConfig } from '@/store/tool-activity'
 import { $toolDisclosureStates } from '@/store/tool-view'
 import type { SessionMessage } from '@/types/hermes'
@@ -13,11 +19,29 @@ import type { SessionMessage } from '@/types/hermes'
 import { stubThreadEnvironment, stubThreadViewportSize, ThreadRuntime } from '../test-utils'
 import { Thread } from '../thread'
 
+import { subagentPaneId } from './subagent-panel'
+
 stubThreadEnvironment()
 stubThreadViewportSize()
 
 const SID = 'linked-codex-session'
 const CHILD_THREAD_ID = '019e1a94-352b-71e1-b214-e5c67c9ec190'
+
+// The pane host's job, reduced: mount the render callback of the front side-panel pane.
+const $panelPanes = computed([$registryVersion], () =>
+  registry.getArea('panes').filter(pane => pane.id.startsWith('plugin-workspace:'))
+)
+
+function ToolPanelOutlet() {
+  const panes = useStore($panelPanes)
+  const pane = panes.at(-1)
+
+  if (!pane?.render) {
+    return null
+  }
+
+  return <ContribRender key={pane.id} render={pane.render} />
+}
 
 /**
  * A linked Codex thread as the app receives it: native item projections, with the call ids and
@@ -110,6 +134,7 @@ function renderLinkedThread(history: SessionMessage[] = linkedHistory, live = fa
   return render(
     <ThreadRuntime messages={runtimeMessages}>
       <Thread />
+      <ToolPanelOutlet />
     </ThreadRuntime>
   )
 }
@@ -152,15 +177,21 @@ function subagentActivityRows(): SessionMessage[] {
 
 beforeEach(() => {
   $activeSessionId.set(SID)
+  $shellChoice.set(true)
   setShowReasoningFromConfig(true)
   setShowToolActivityFromConfig(undefined)
   $toolDisclosureStates.set({})
 })
 
 afterEach(() => {
+  for (const pane of registry.getArea('panes').filter(pane => pane.id.startsWith('plugin-workspace:'))) {
+    closeTreePane(pane.id)
+  }
+
   cleanup()
   vi.restoreAllMocks()
   $activeSessionId.set(null)
+  $shellChoice.set(null)
   setShowReasoningFromConfig(true)
   setShowToolActivityFromConfig(undefined)
   $toolDisclosureStates.set({})
@@ -190,7 +221,10 @@ describe('linked Codex history in the desktop transcript', () => {
     const trace = await screen.findByRole('button', { name: 'Open subagent trace' })
     fireEvent.click(trace)
     expect(await screen.findByText('Child investigated the failure.')).toBeTruthy()
-    fireEvent.click(screen.getByRole('button', { name: 'Close' }))
+
+    // The trace lives in the side panel now: closing that tab (not a dialog) drops it.
+    act(() => closeTreePane(subagentPaneId(`hermes:subagent:codex:${CHILD_THREAD_ID}`)))
+    await waitFor(() => expect(screen.queryByText('Child investigated the failure.')).toBeNull())
 
     fireEvent.click(screen.getByRole('button', { name: /^Worked/ }))
     await waitFor(() => expect(container.querySelectorAll('[data-tool-row]')).toHaveLength(3))
