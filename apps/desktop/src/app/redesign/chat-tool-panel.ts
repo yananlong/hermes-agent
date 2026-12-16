@@ -120,6 +120,20 @@ export function adoptDraftToolPanel(storedSessionId: string): void {
 
 const isChatPaneId = (paneId?: string): boolean => paneId === 'workspace' || Boolean(paneId?.startsWith(TILE_PANE_PREFIX))
 
+/** The pane a zone PAINTS: its front tab while that tab can show, else the first tab that can —
+ *  the renderer's own fallback (renderer/strip-visibility.ts, `resolveDisplayedGroupPanes`). A
+ *  zone's front tab outlives its visibility: a tool stacked into the chat's strip and then closed
+ *  (Files in front, then ⌘J) stays recorded as `active` while the zone paints the chat again. */
+function paintedPaneId(
+  group: { active?: string; panes: readonly string[] },
+  hidden: ReadonlySet<string>,
+  routeCollapsed: ReadonlySet<string>
+): string | undefined {
+  const showable = group.panes.filter(id => !hidden.has(id) && !routeCollapsed.has(id))
+
+  return group.active && showable.includes(group.active) ? group.active : showable[0]
+}
+
 /** Count chat panes currently visible side-by-side in the layout tree. When more than one chat
  *  pane is on screen at once, they share the window's right-hand tool panel: hovering or clicking
  *  between visible split panes must not open/close that panel and shift the split divider under
@@ -146,9 +160,9 @@ function visibleChatPaneCount(): number {
       return
     }
 
-    const active = node.active ?? node.panes[0]
+    const painted = paintedPaneId(node, hidden, routeCollapsed)
 
-    if (active && isChatPaneId(active) && !hidden.has(active) && !routeCollapsed.has(active)) {
+    if (painted && isChatPaneId(painted)) {
       count += 1
     }
   }
