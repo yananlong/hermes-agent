@@ -3,7 +3,9 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { atom, computed } from 'nanostores'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { useSubagentSnapshot } from '@/app/chat/composer/status-stack/use-subagent-snapshot'
 import { type SessionView, SessionViewProvider } from '@/app/chat/session-view'
+import type { ClientSessionState } from '@/app/types'
 import { group, split } from '@/components/pane-shell/tree/model'
 import {
   $collapsedTreeSides,
@@ -18,12 +20,13 @@ import { $registryVersion, registry } from '@/contrib/registry'
 import { I18nProvider } from '@/i18n/context'
 import type { ChatMessage } from '@/lib/chat-messages'
 import { closeOverviewPane } from '@/store/overview-pane'
-import { $activeSessionId } from '@/store/session'
+import { $activeSessionId, $selectedStoredSessionId } from '@/store/session'
 import * as sessionStates from '@/store/session-states'
 import { $shellChoice } from '@/store/shell-variant'
 import { $subagentsBySession, clearSessionSubagents, upsertSubagent } from '@/store/subagents'
 
 import { DelegateTool } from './delegate'
+import { openNativeSubagentPanel } from './native-subagent-panel'
 import { subagentPaneId } from './subagent-panel'
 
 const SESSION = 'sess-delegate-test'
@@ -73,10 +76,18 @@ function makeView(runtime: null | string = SESSION) {
   return { $runtimeId, view }
 }
 
+// The composer's hydrate path, reduced to its one read: the real hook, no poll.
+function SubagentSnapshot({ sessionId }: { sessionId: string }) {
+  useSubagentSnapshot(sessionId, false)
+
+  return null
+}
+
 function renderCard(
   args: unknown = { tasks: [{ goal: 'Inspect the delegate card' }] },
   result: unknown = undefined,
-  toolCallId = 'call-1'
+  toolCallId = 'call-1',
+  hydrate = false
 ) {
   const session = makeView()
 
@@ -84,6 +95,7 @@ function renderCard(
     <I18nProvider configClient={null} initialLocale="en">
       <SessionViewProvider value={session.view}>
         <ToolPanelOutlet />
+        {hydrate && <SubagentSnapshot sessionId={SESSION} />}
         <DelegateTool args={args} result={result} toolCallId={toolCallId} />
       </SessionViewProvider>
     </I18nProvider>
@@ -91,6 +103,19 @@ function renderCard(
 
   return { ...rendered, $runtimeId: session.$runtimeId }
 }
+
+/** The side panel's real shape: no SessionViewProvider above the pane host, so nothing can supply
+ *  a chat but the identity the opener captured. */
+function renderCardBare(args: unknown, result: unknown = undefined, toolCallId = 'call-bare') {
+  return render(
+    <I18nProvider configClient={null} initialLocale="en">
+      <ToolPanelOutlet />
+      <DelegateTool args={args} result={result} toolCallId={toolCallId} />
+    </I18nProvider>
+  )
+}
+
+const clientState = (storedSessionId: null | string): ClientSessionState => ({ storedSessionId }) as ClientSessionState
 
 const nativePane = (childSessionId: string) => subagentPaneId(`hermes:subagent:native:${childSessionId}`)
 
@@ -108,6 +133,8 @@ afterEach(() => {
   clearSessionSubagents('runtime-new')
   $subagentsBySession.set({})
   $activeSessionId.set(null)
+  $selectedStoredSessionId.set(null)
+  sessionStates.$sessionStates.set({})
 })
 
 describe('delegate card fade', () => {
@@ -379,9 +406,76 @@ describe('delegate card side panel', () => {
     )
   })
 
-  // The owner session moves (a re-home / a new runtime id under the same chat). The tab is keyed
-  // by the CHILD, so a second click fronts it, and its reads follow the id the chat has now.
-  it('follows the owner session id after a re-home instead of stacking a second tab', async () => {
+  // After a reload nothing live is left: the gateway lists the children this chat already ran under
+  // `stored`, each with its own session id. The row must be openable and read that stored transcript —
+  // a disabled row is the whole defect.
+  it('opens a finished child that only subagent.list stored rows remember', async () => {
+    const request = vi.spyOn(sessionStates, 'requestForOwnedSession').mockImplementation((async (
+      _sessionId: string,
+      _request: unknown,
+      method: string
+    ) => {
+      if (method === 'subagent.list') {
+        return {
+          delegations: [],
+          stored: [
+            {
+              child_session_id: CHILD,
+              delegation_id: 'deleg-stored',
+              ended_at: 1_700_000_120,
+              goal: 'Finished work',
+              started_at: 1_700_000_000,
+              status: 'completed',
+              subagent_id: 'worker-stored'
+            }
+          ],
+          subagents: []
+        }
+      }
+
+      if (method === 'subagent.tail') {
+        return { available: false, text: '', truncated: false }
+      }
+
+      return { found: true, rows: [{ role: 'assistant', text: 'stored child answer' }] }
+    }) as never)
+
+    renderCard(
+      { tasks: [{ goal: 'Finished work' }] },
+      { delegation_id: 'deleg-stored', goals: ['Finished work'], status: 'dispatched' },
+      'call-stored',
+      true
+    )
+
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 0))
+    })
+
+    const row = (await screen.findByRole('button', { name: 'Finished work' })) as HTMLButtonElement
+
+    expect(row.disabled).toBe(false)
+    expect($subagentsBySession.get()[SESSION]).toMatchObject([
+      { goal: 'Finished work', sessionId: CHILD, status: 'completed' }
+    ])
+
+    fireEvent.click(row)
+
+    const panel = await screen.findByRole('region', { name: 'Finished work' })
+
+    expect(await within(panel).findByText('stored child answer')).toBeTruthy()
+    expect(request).toHaveBeenCalledWith(
+      SESSION,
+      expect.any(Function),
+      'session.transcript',
+      expect.objectContaining({ order: 'oldest', session_id: CHILD }),
+      30_000
+    )
+  })
+
+  // The owner session moves (a re-home / a new runtime id under the live view). The tab belongs to
+  // the chat that opened it, so a second click on the same child still fronts it instead of
+  // stacking another — and its reads never jump to whichever chat the view now shows.
+  it('keeps the tab on the chat that opened it when the live view moves on', async () => {
     upsertSubagent(SESSION, {
       child_session_id: CHILD,
       goal: 'Audit the API surface',
@@ -415,11 +509,9 @@ describe('delegate card side panel', () => {
     })
 
     const tailSessions = () =>
-      new Set(
-        request.mock.calls.filter(call => call[2] === 'subagent.tail').map(call => call[0] as string)
-      )
+      new Set(request.mock.calls.filter(call => call[2] === 'subagent.tail').map(call => call[0] as string))
 
-    expect([...tailSessions()].at(-1)).toBe('runtime-new')
+    expect([...tailSessions()]).toEqual([SESSION])
 
     fireEvent.click(screen.getByRole('button', { name: 'Audit the API surface' }))
     await act(async () => {
@@ -428,6 +520,162 @@ describe('delegate card side panel', () => {
 
     expect(openPanes().filter(pane => pane.id === nativePane(CHILD))).toHaveLength(1)
     expect(screen.getAllByRole('region', { name: 'Audit the API surface' })).toHaveLength(1)
+  })
+
+  // The side panel renders outside every chat tile, so `useSessionView()` there is the PRIMARY chat.
+  // A tab must keep addressing the chat that opened it even after focus moves to another one.
+  it('reads the child from the chat that opened the tab after another chat becomes primary', async () => {
+    const OWNER = 'panel-owner-runtime'
+    const OTHER = 'panel-other-runtime'
+
+    const request = vi.spyOn(sessionStates, 'requestForOwnedSession').mockImplementation((async (sessionId: string) => {
+      if (sessionId === OWNER) {
+        return { available: true, text: 'owner child output', truncated: false }
+      }
+
+      return { available: false, text: '', truncated: false }
+    }) as never)
+
+    upsertSubagent(OWNER, {
+      child_session_id: CHILD,
+      goal: 'Read the owner child',
+      status: 'running',
+      subagent_id: 'worker-owner'
+    })
+
+    $activeSessionId.set(OWNER)
+    sessionStates.$sessionStates.set({ [OWNER]: clientState('owner-stored') })
+
+    renderCardBare({ tasks: [{ goal: 'Read the owner child' }] }, undefined, 'call-owner')
+    fireEvent.click(screen.getByRole('button', { name: 'Read the owner child' }))
+
+    const panel = await screen.findByRole('region', { name: 'Read the owner child' })
+    expect(await within(panel).findByText('owner child output')).toBeTruthy()
+
+    // Another conversation becomes the primary one. The tab stays put; its reads must not follow.
+    await act(async () => {
+      $activeSessionId.set(OTHER)
+      $selectedStoredSessionId.set('other-stored')
+      sessionStates.$sessionStates.set({
+        [OWNER]: clientState('owner-stored'),
+        [OTHER]: clientState('other-stored')
+      })
+      await Promise.resolve()
+    })
+
+    expect(within(panel).getByText('owner child output')).toBeTruthy()
+
+    const tailSessions = request.mock.calls.filter(call => call[2] === 'subagent.tail').map(call => call[0])
+    expect(tailSessions.length).toBeGreaterThan(0)
+    expect(tailSessions.every(sessionId => sessionId === OWNER)).toBe(true)
+  })
+
+  // Auto-compression rotates the stored id under the SAME runtime. The panel must read its
+  // captured owner's CURRENT stored id, never the one the chat had when the tab opened.
+  it("follows the captured owner's stored id through a compression rotation", async () => {
+    const OWNER = 'panel-rotating-runtime'
+    const OTHER = 'panel-focused-runtime'
+
+    const request = vi.spyOn(sessionStates, 'requestForOwnedSession').mockImplementation((async (
+      _sessionId: string,
+      _request: unknown,
+      method: string
+    ) => {
+      if (method === 'subagent.tail') {
+        return { available: false, text: '', truncated: false }
+      }
+
+      return { found: true, rows: [{ role: 'assistant', text: 'stored child answer' }] }
+    }) as never)
+
+    upsertSubagent(OWNER, {
+      child_session_id: CHILD,
+      goal: 'Finished owner work',
+      status: 'completed',
+      subagent_id: 'worker-done'
+    })
+
+    $activeSessionId.set(OWNER)
+    sessionStates.$sessionStates.set({ [OWNER]: clientState('owner-stored-before') })
+
+    renderCardBare({ tasks: [{ goal: 'Finished owner work' }] }, undefined, 'call-done')
+    fireEvent.click(screen.getByRole('button', { name: 'Finished owner work' }))
+
+    const panel = await screen.findByRole('region', { name: 'Finished owner work' })
+    expect(await within(panel).findByText('stored child answer')).toBeTruthy()
+
+    const transcriptParents = () =>
+      request.mock.calls.filter(call => call[2] === 'session.transcript').map(call => call[0])
+
+    expect(transcriptParents()).toContain('owner-stored-before')
+
+    // Compression moves the owner's tip while another chat holds focus: the read follows the
+    // owner's new stored id and never the focused chat.
+    await act(async () => {
+      $activeSessionId.set(OTHER)
+      $selectedStoredSessionId.set('other-stored')
+      sessionStates.$sessionStates.set({
+        [OWNER]: clientState('owner-stored-after'),
+        [OTHER]: clientState('other-stored')
+      })
+      await Promise.resolve()
+    })
+
+    await waitFor(() => expect(transcriptParents()).toContain('owner-stored-after'))
+    expect(transcriptParents().every(parent => parent !== 'other-stored')).toBe(true)
+  })
+
+  // The tab's identity comes from the opener, never from the primary chat: a tab opened for a chat
+  // that is not the focused one still reads that chat's child.
+  it('reads a tab opened from a chat that is not the primary one', async () => {
+    const OWNER = 'tab-owner-runtime'
+    const OTHER = 'tab-focused-runtime'
+
+    const request = vi.spyOn(sessionStates, 'requestForOwnedSession').mockImplementation((async (
+      sessionId: string
+    ) => {
+      if (sessionId === OWNER) {
+        return { available: true, text: 'child of the owning chat', truncated: false }
+      }
+
+      return { available: false, text: '', truncated: false }
+    }) as never)
+
+    upsertSubagent(OWNER, {
+      child_session_id: CHILD,
+      goal: 'Owned elsewhere',
+      status: 'running',
+      subagent_id: 'worker-elsewhere'
+    })
+
+    $activeSessionId.set(OTHER)
+    $selectedStoredSessionId.set('focused-stored')
+    sessionStates.$sessionStates.set({
+      [OWNER]: clientState('owner-stored'),
+      [OTHER]: clientState('focused-stored')
+    })
+
+    render(
+      <I18nProvider configClient={null} initialLocale="en">
+        <ToolPanelOutlet />
+      </I18nProvider>
+    )
+
+    act(() =>
+      openNativeSubagentPanel({
+        childSessionId: CHILD,
+        goal: 'Owned elsewhere',
+        owner: { runtimeId: OWNER, storedSessionId: 'owner-stored' },
+        subagentId: 'worker-elsewhere'
+      })
+    )
+
+    const panel = await screen.findByRole('region', { name: 'Owned elsewhere' })
+    expect(await within(panel).findByText('child of the owning chat')).toBeTruthy()
+
+    const tailSessions = request.mock.calls.filter(call => call[2] === 'subagent.tail').map(call => call[0])
+    expect(tailSessions.length).toBeGreaterThan(0)
+    expect(tailSessions.every(sessionId => sessionId === OWNER)).toBe(true)
   })
 
   // The composer's Close affordance (a dialog) is gone; the tab itself must be closable without a

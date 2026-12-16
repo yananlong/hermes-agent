@@ -4,6 +4,7 @@ import { atom, computed } from 'nanostores'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { type SessionView, SessionViewProvider } from '@/app/chat/session-view'
+import type { ClientSessionState } from '@/app/types'
 import { PaneVisibleContext } from '@/components/pane-shell/pane-visibility'
 import { group, split } from '@/components/pane-shell/tree/model'
 import {
@@ -21,10 +22,12 @@ import { I18nProvider } from '@/i18n/context'
 import type { ChatMessage } from '@/lib/chat-messages'
 import { openPluginWorkspace } from '@/sdk/open-workspace'
 import { closeOverviewPane } from '@/store/overview-pane'
+import { $activeSessionId, $selectedStoredSessionId } from '@/store/session'
 import * as sessionStates from '@/store/session-states'
 import { $shellChoice } from '@/store/shell-variant'
 
 import { CodexSubagentActivity } from './codex-subagent-activity'
+import { openCodexSubagentTrace } from './codex-subagent-panel'
 import { subagentPaneId } from './subagent-panel'
 
 const PARENT = 'linked-parent-session'
@@ -104,6 +107,19 @@ function renderCard(
   }
 }
 
+/** The side panel's real shape: no SessionViewProvider above the pane host, so nothing can supply
+ *  a chat but the identity the opener captured. */
+function renderCardBare(args: unknown) {
+  return render(
+    <I18nProvider configClient={null} initialLocale="en">
+      <ToolPanelOutlet />
+      <CodexSubagentActivity args={args} timestamp={1_700_000_000} />
+    </I18nProvider>
+  )
+}
+
+const clientState = (storedSessionId: null | string): ClientSessionState => ({ storedSessionId }) as ClientSessionState
+
 const codexPane = (threadId: string) => subagentPaneId(`hermes:subagent:codex:${threadId}`)
 
 const panesWithId = (paneId: string) => registry.getArea('panes').filter(pane => pane.id === paneId)
@@ -152,6 +168,9 @@ afterEach(() => {
   $hiddenTreePanes.set(new Set())
   $shellChoice.set(null)
   closeOverviewPane()
+  $activeSessionId.set(null)
+  $selectedStoredSessionId.set(null)
+  sessionStates.$sessionStates.set({})
 })
 
 describe('Codex subagent trace card', () => {
@@ -674,7 +693,12 @@ describe('Codex subagent trace card', () => {
     await screen.findByText('Trace body.')
     expect(panesForThread('child-rot')).toHaveLength(1)
 
-    act(() => $storedId.set('stored-after-compression'))
+    act(() => {
+      $storedId.set('stored-after-compression')
+      // Compression republishes the conversation's rotated tip under the SAME runtime; that live
+      // slice is what the tab reads, so the tab never holds the pre-rotation id.
+      sessionStates.$sessionStates.set({ [PARENT]: clientState('stored-after-compression') })
+    })
     rerenderCard({ kind: 'completed', agent_thread_id: 'child-rot' })
 
     fireEvent.click(screen.getByRole('button', { name: 'Open subagent trace' }))
@@ -749,5 +773,108 @@ describe('Codex subagent trace card', () => {
     // Closing from inside forgets the tab too: the next open is a fresh one, not a dead handle.
     fireEvent.click(screen.getByRole('button', { name: 'Open subagent trace' }))
     await waitFor(() => expect(panesWithId(codexPane('child-close'))).toHaveLength(1))
+  })
+
+  // The side panel renders outside every chat tile, so `useSessionView()` there is the PRIMARY chat.
+  // The trace must stay tied to the chat that opened its tab after focus moves elsewhere.
+  it('keeps the trace on the chat that opened its tab after another chat becomes primary', async () => {
+    const OWNER = 'trace-owner-runtime'
+    const OWNER_STORED = 'trace-owner-stored'
+    const OTHER = 'trace-other-runtime'
+    const OTHER_STORED = 'trace-other-stored'
+
+    const request = vi.spyOn(sessionStates, 'requestForOwnedSession').mockImplementation((async (sessionId: string) => {
+      if (sessionId === OWNER_STORED) {
+        return {
+          available: true,
+          running: false,
+          reset: false,
+          next_cursor: null,
+          rows: [{ role: 'assistant', text: 'owner trace body' }]
+        }
+      }
+
+      return { available: false, running: false, reset: false, next_cursor: null, rows: [] }
+    }) as never)
+
+    $activeSessionId.set(OWNER)
+    $selectedStoredSessionId.set(OWNER_STORED)
+    sessionStates.$sessionStates.set({ [OWNER]: clientState(OWNER_STORED) })
+
+    renderCardBare({ kind: 'completed', agent_thread_id: 'child-owner' })
+    fireEvent.click(screen.getByRole('button', { name: 'Open subagent trace' }))
+
+    const panel = await screen.findByRole('region', { name: /Codex subagent trace/ })
+    expect(await within(panel).findByText('owner trace body')).toBeTruthy()
+
+    // Another conversation becomes the primary one. A reveal asks the still-visible tab to read
+    // again; it must ask its own chat, not the focused one.
+    await act(async () => {
+      $activeSessionId.set(OTHER)
+      $selectedStoredSessionId.set(OTHER_STORED)
+      sessionStates.$sessionStates.set({
+        [OWNER]: clientState(OWNER_STORED),
+        [OTHER]: clientState(OTHER_STORED)
+      })
+      await Promise.resolve()
+    })
+
+    act(() => {
+      window.document.dispatchEvent(new Event('visibilitychange'))
+    })
+
+    expect(within(panel).getByText('owner trace body')).toBeTruthy()
+    expect(within(panel).queryByText('Subagent trace unavailable')).toBeNull()
+
+    const reads = request.mock.calls.filter(call => call[2] === 'session.transcript')
+    expect(reads.length).toBeGreaterThan(1)
+    expect(reads.every(call => call[0] === OWNER_STORED)).toBe(true)
+    expect(reads.every(call => (call[3] as { session_id?: string }).session_id === OWNER_STORED)).toBe(true)
+  })
+
+  // The tab's identity comes from the opener, never from the primary chat: a trace tab opened for
+  // a chat that is not the focused one still reads that chat.
+  it('reads a trace tab opened from a chat that is not the primary one', async () => {
+    const OWNER = 'direct-owner-runtime'
+    const OWNER_STORED = 'direct-owner-stored'
+
+    const request = vi.spyOn(sessionStates, 'requestForOwnedSession').mockImplementation((async (
+      sessionId: string
+    ) => {
+      return sessionId === OWNER_STORED
+        ? {
+            available: true,
+            running: false,
+            reset: false,
+            next_cursor: null,
+            rows: [{ role: 'assistant', text: 'direct owner trace' }]
+          }
+        : { available: false, running: false, reset: false, next_cursor: null, rows: [] }
+    }) as never)
+
+    $activeSessionId.set('direct-other-runtime')
+    $selectedStoredSessionId.set('direct-other-stored')
+    sessionStates.$sessionStates.set({ [OWNER]: clientState(OWNER_STORED) })
+
+    render(
+      <I18nProvider configClient={null} initialLocale="en">
+        <ToolPanelOutlet />
+      </I18nProvider>
+    )
+
+    act(() =>
+      openCodexSubagentTrace({
+        activity: { agentThreadId: 'child-direct', kind: 'completed' },
+        owner: { runtimeId: OWNER, storedSessionId: OWNER_STORED },
+        title: 'Codex subagent trace · Completed'
+      })
+    )
+
+    const panel = await screen.findByRole('region', { name: /Codex subagent trace/ })
+    expect(await within(panel).findByText('direct owner trace')).toBeTruthy()
+
+    const reads = request.mock.calls.filter(call => call[2] === 'session.transcript')
+    expect(reads.length).toBeGreaterThan(0)
+    expect(reads.every(call => call[0] === OWNER_STORED)).toBe(true)
   })
 })

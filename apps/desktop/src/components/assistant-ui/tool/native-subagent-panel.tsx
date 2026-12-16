@@ -1,17 +1,16 @@
 'use client'
 
-import { useStore } from '@nanostores/react'
 import { type FC, useEffect, useId, useRef, useState } from 'react'
 
 import { SubagentRow } from '@/app/agents'
 import { SubagentControls } from '@/app/chat/composer/status-stack/subagent-controls'
 import { SubagentTranscript } from '@/app/chat/composer/status-stack/subagent-transcript'
-import { useSessionView } from '@/app/chat/session-view'
 import { Button } from '@/components/ui/button'
 import { Codicon } from '@/components/ui/codicon'
 import { useViewedInterval } from '@/hooks/use-viewed-interval'
 import { useI18n } from '@/i18n'
 import { useSessionSlice } from '@/lib/use-session-slice'
+import { type SubagentPaneOwner, useOwnerStoredSessionId } from '@/store/subagent-pane-owner'
 import { $subagentsBySession } from '@/store/subagents'
 
 import { openSubagentPane } from './subagent-panel'
@@ -26,19 +25,22 @@ function paneTitle(goal: string, fallback: string): string {
 }
 
 /** A native Hermes child in a side-panel tab: the same live controls, row, and transcript tail the
- *  composer's subagent shelf renders. The OWNER session is read from the live view on every render
- *  (a re-home or a compression rotation moves it), and the child is named by its own session id, so
- *  a second open fronts this tab instead of stacking another one. */
+ *  composer's subagent shelf renders. The OWNER is the chat that opened the tab, captured with the
+ *  tab: the panel lives outside every chat tile, so reading the live view here would address
+ *  whichever chat is focused now. The child is named by its own session id, so a second open
+ *  fronts this tab instead of stacking another one. */
 export const NativeSubagentView: FC<{
   childSessionId: string
   close: () => void
   goal: string
+  owner: SubagentPaneOwner
   subagentId: string
-}> = ({ childSessionId, close, goal, subagentId }) => {
+}> = ({ childSessionId, close, goal, owner, subagentId }) => {
   const { t } = useI18n()
   const headingId = useId()
   const headingRef = useRef<HTMLHeadingElement>(null)
-  const ownerSessionId = useStore(useSessionView().$runtimeId) ?? ''
+  const ownerSessionId = owner.runtimeId ?? ''
+  const ownerStoredSessionId = useOwnerStoredSessionId(owner)
   const items = useSessionSlice($subagentsBySession, ownerSessionId)
   const item = items.find(row => row.id === subagentId)
   const running = item?.status === 'running' || item?.status === 'queued'
@@ -86,7 +88,7 @@ export const NativeSubagentView: FC<{
         <SubagentTranscript
           key={`tail:${ownerSessionId}:${subagentId}`}
           sessionId={ownerSessionId}
-          storedFallback={{ parentSessionId: ownerSessionId, sessionId: childSessionId }}
+          storedFallback={{ parentSessionId: ownerStoredSessionId || ownerSessionId, sessionId: childSessionId }}
           subagentId={subagentId}
         />
       )}
@@ -96,20 +98,29 @@ export const NativeSubagentView: FC<{
 
 /** Open (or re-front) a native Hermes child's tab in the right-hand side panel. Keyed by the
  *  child's own session id — the parent's runtime id moves (re-home, compression), the child does
- *  not. */
+ *  not. `owner` is the chat that opened the tab, captured here so the panel never reads whichever
+ *  chat is focused when it re-renders. */
 export function openNativeSubagentPanel({
   childSessionId,
   goal,
+  owner,
   subagentId
 }: {
   childSessionId: string
   goal: string
+  owner: SubagentPaneOwner
   subagentId: string
 }): void {
   openSubagentPane({
     id: `hermes:subagent:native:${childSessionId}`,
     render: close => (
-      <NativeSubagentView childSessionId={childSessionId} close={close} goal={goal} subagentId={subagentId} />
+      <NativeSubagentView
+        childSessionId={childSessionId}
+        close={close}
+        goal={goal}
+        owner={owner}
+        subagentId={subagentId}
+      />
     ),
     tabLead: () => <Codicon name="agent" size="0.8125rem" />,
     title: paneTitle(goal, subagentId)

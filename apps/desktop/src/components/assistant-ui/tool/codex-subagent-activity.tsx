@@ -19,6 +19,7 @@ export const CodexSubagentActivity: FC<{ args: unknown; timestamp?: number }> = 
   const copy = t.assistant.tool.codexSubagentActivity
   const sessionView = useSessionView()
   const storedSessionId = useStore(sessionView.$storedId)
+  const transcriptStoredId = useStore(sessionView.$transcriptStoredId)
   const runtimeSessionId = useStore(sessionView.$runtimeId)
   const activity = useMemo(() => codexSubagentActivityFromArgs(args), [args])
   const parentSessionId = storedSessionId || runtimeSessionId
@@ -39,6 +40,7 @@ export const CodexSubagentActivity: FC<{ args: unknown; timestamp?: number }> = 
 
     openCodexSubagentTrace({
       activity: { ...activity, agentThreadId: activity.agentThreadId },
+      owner: { runtimeId: runtimeSessionId, storedSessionId: transcriptStoredId || storedSessionId },
       title: [codexTraceTitle(copy.traceTitle, status), ...meta].filter(Boolean).join(' · ')
     })
   }

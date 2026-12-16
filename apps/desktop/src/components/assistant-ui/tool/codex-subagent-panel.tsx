@@ -1,9 +1,7 @@
 'use client'
 
-import { useStore } from '@nanostores/react'
 import { type FC, useEffect, useId, useRef, useState } from 'react'
 
-import { useSessionView } from '@/app/chat/session-view'
 import { usePaneVisible } from '@/components/pane-shell/pane-visibility'
 import { Button } from '@/components/ui/button'
 import { Codicon } from '@/components/ui/codicon'
@@ -11,6 +9,7 @@ import { useI18n } from '@/i18n'
 import type { CodexSubagentActivity as ActivityData } from '@/lib/codex-subagent-activity'
 import { displayModelName } from '@/lib/model-status-label'
 import { requestForOwnedSession } from '@/store/session-states'
+import { type SubagentPaneOwner, useOwnerStoredSessionId } from '@/store/subagent-pane-owner'
 
 import { openSubagentPane } from './subagent-panel'
 import { ambientRequest, isRecord, SubagentTraceRows } from './subagent-trace'
@@ -46,16 +45,18 @@ type ReadableActivity = ActivityData & { agentThreadId: string }
 /** A Codex child's read-only trace, rendered in a side-panel tab: the old dialog body, with
  *  nested traces pushed on its own stack so "Back to parent trace" stays inside the tab.
  *
- *  The parent session is read from the live view on every render and every request, never captured:
- *  context compression rotates the stored id under a running chat, and a tab holding the old one
- *  would poll a conversation that no longer exists. */
-export const CodexSubagentTraceView: FC<{ close: () => void; root: ReadableActivity }> = ({ close, root }) => {
+ *  The parent session is the chat that opened the tab, captured with it: the panel renders outside
+ *  every chat tile, so the live `useSessionView()` there would be whichever chat is focused now.
+ *  Its stored id is read live from the owner's slice — compression rotates it under the same
+ *  runtime, and a tab holding the old one would poll a conversation that no longer exists. */
+export const CodexSubagentTraceView: FC<{
+  close: () => void
+  owner: SubagentPaneOwner
+  root: ReadableActivity
+}> = ({ close, owner, root }) => {
   const { t } = useI18n()
   const copy = t.assistant.tool.codexSubagentActivity
-  const sessionView = useSessionView()
-  const storedSessionId = useStore(sessionView.$storedId)
-  const runtimeSessionId = useStore(sessionView.$runtimeId)
-  const parentSessionId = storedSessionId || runtimeSessionId
+  const parentSessionId = useOwnerStoredSessionId(owner)
   const paneVisible = usePaneVisible()
   const headingId = useId()
   const headingRef = useRef<HTMLHeadingElement>(null)
@@ -263,17 +264,20 @@ export const CodexSubagentTraceView: FC<{ close: () => void; root: ReadableActiv
 }
 
 /** Open (or re-front) this Codex child's trace tab in the right-hand side panel. Keyed by the
- *  child's own thread id, which no compression of the parent can change. */
+ *  child's own thread id, which no compression of the parent can change. `owner` is the chat that
+ *  opened the tab, captured here so the panel never reads whichever chat is focused later. */
 export function openCodexSubagentTrace({
   activity,
+  owner,
   title
 }: {
   activity: ReadableActivity
+  owner: SubagentPaneOwner
   title: string
 }): void {
   openSubagentPane({
     id: `hermes:subagent:codex:${activity.agentThreadId}`,
-    render: close => <CodexSubagentTraceView close={close} root={activity} />,
+    render: close => <CodexSubagentTraceView close={close} owner={owner} root={activity} />,
     tabLead: () => <Codicon name="agent" size="0.8125rem" />,
     title
   })
