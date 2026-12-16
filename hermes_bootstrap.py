@@ -432,18 +432,30 @@ def install_never_free_environ() -> None:
         libc = ctypes.CDLL(None)
         environ = ctypes.c_void_p.in_dll(libc, "environ")
         getenv = libc.getenv
+        malloc, free = libc.malloc, libc.free
     except (AttributeError, OSError, ValueError):
         return
     getenv.restype, getenv.argtypes = ctypes.c_void_p, [ctypes.c_char_p]
+    malloc.restype, malloc.argtypes = ctypes.c_void_p, [ctypes.c_size_t]
+    free.restype, free.argtypes = None, [ctypes.c_void_p]
     real_putenv, real_unsetenv = os.putenv, os.unsetenv
     # Two unserialized writers both copy the live array and the later publish drops the
     # other's new name or undoes its replacement. Reentrant: audit hooks run inside it.
     lock = _thread.RLock()
     # A fork while another thread holds the lock would leave it held forever in the child.
     os.register_at_fork(before=lock.acquire, after_in_parent=lock.release, after_in_child=lock.release)
-    lines: dict[bytes, ctypes.Array] = {}  # b"NAME=value" -> its C string (glibc's known_values)
-    arrays: list[tuple[ctypes.Array, int]] = []  # every array we published + its address; only the last grows
+    # Native destructors can call getenv *after* Python has finalized. ctypes-owned buffers
+    # die with the interpreter, leaving environ dangling; native allocations intentionally
+    # live until the OS reclaims the process, just like glibc's never-freed entries.
+    lines: dict[bytes, int] = {}  # b"NAME=value" -> C string address (glibc's known_values)
+    arrays: list[tuple[Any, int, int]] = []  # pointer view, address, capacity; only the last grows
     gen = [0]  # bumped by every publish, so a nested write inside an audited call forces a redo
+
+    def _allocate(size: int) -> int:
+        address = malloc(size)
+        if not address:
+            raise MemoryError("cannot allocate environment storage")
+        return address
 
     def _putenv(key, value) -> None:
         name, val = os.fsencode(key), os.fsencode(value)
@@ -453,12 +465,17 @@ def install_never_free_environ() -> None:
         sys.audit("os.putenv", name, val)
         prefix = name + b"="
         with lock:
-            if (line := lines.get(prefix + val)) is None:
-                line = lines[prefix + val] = ctypes.create_string_buffer(prefix + val)
-            entry = ctypes.addressof(line)
-            # create_string_buffer/addressof above are audited and a hook may write os.environ
-            # re-entrantly (RLock): redo the read if any write was published before ours. The loop
-            # itself makes no audited call, so a hook that writes on every event cannot spin it.
+            if (entry := lines.get(prefix + val)) is None:
+                data = prefix + val + b"\0"
+                entry = _allocate(len(data))
+                try:
+                    ctypes.memmove(entry, data, len(data))
+                except BaseException:
+                    free(entry)
+                    raise
+                lines[prefix + val] = entry
+            # An audit hook may write os.environ re-entrantly (RLock): redo the read if
+            # any write was published before ours.
             while True:
                 start = gen[0]
                 # getenv returns a pointer just past "NAME=" inside the matching entry, so the
@@ -472,13 +489,24 @@ def install_never_free_environ() -> None:
                         hit = True
                         break
                     n += 1
-                own, own_addr = arrays[-1] if arrays else (None, None)
-                grow = not hit and not (own is not None and environ.value == own_addr and n + 2 <= len(own))
+                own, own_addr, capacity = arrays[-1] if arrays else (None, None, 0)
+                grow = not hit and not (own is not None and environ.value == own_addr and n + 2 <= capacity)
                 if grow:
-                    fresh = (ctypes.c_void_p * max(2 * (n + 2), 64))(*(live[:n] if live else ()), entry)
-                    fresh_addr = ctypes.cast(fresh, ctypes.c_void_p).value  # unaudited, unlike addressof
+                    fresh_capacity = max(2 * (n + 2), 64)
+                    word_size = ctypes.sizeof(ctypes.c_void_p)
+                    fresh_addr = _allocate(fresh_capacity * word_size)
+                    try:
+                        fresh = ctypes.cast(fresh_addr, ctypes.POINTER(ctypes.c_void_p))
+                        if live:
+                            ctypes.memmove(fresh_addr, live, n * word_size)
+                        fresh[n], fresh[n + 1] = entry, None
+                    except BaseException:
+                        free(fresh_addr)
+                        raise
                 if gen[0] == start:
                     break
+                if grow:
+                    free(fresh_addr)  # it was never published
             # No audited call from here on. Plain aligned stores: a concurrent walker sees them in
             # order on x86-64 (TSO). aarch64 may reorder them, which is theoretical there and
             # matches glibc < 2.41's own plain-store publish; Python has no cheap portable fence.
@@ -489,7 +517,7 @@ def install_never_free_environ() -> None:
                 own[n + 1] = None  # terminator first, so a walker never runs past the new entry
                 own[n] = entry
             else:
-                arrays.append((fresh, fresh_addr))
+                arrays.append((fresh, fresh_addr, fresh_capacity))
                 environ.value = fresh_addr
 
     def _unsetenv(key) -> None:
