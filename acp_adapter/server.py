@@ -791,6 +791,7 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
     ) -> str | None:
         """Mark the session running; if a turn is active, redirect it (text-only, supported
         runtime) or queue it. Returns the client message when absorbed, else None."""
+        from gateway.session_busy_controls import steer_active_children
         with state.runtime_lock:
             if not state.is_running and not state.command_op:
                 state.is_running = True
@@ -802,6 +803,10 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
             ):
                 try:
                     if state.agent.redirect(user_content):
+                        # A parent inside delegate_task drains its own buffer only after the tool
+                        # returns: the children are the work it is blocked on and take the words
+                        # now (gateway/session_busy_controls.py::steer_active_children).
+                        steer_active_children(state.agent, user_content)
                         return "Redirected the active turn with your correction."
                 except Exception:
                     logger.debug("ACP active-turn redirect failed for %s", session_id, exc_info=True)
