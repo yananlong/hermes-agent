@@ -104,6 +104,206 @@ describe('native history paging', () => {
     expect(messages[0].parts.find(part => part.type === 'text')?.sourceNativeRowId).toBe('reply-row')
   })
 
+  it('joins a native tool result to its call when older history crosses the page boundary', () => {
+    const older = toChatMessages([
+      row('prompt-row', 'run the command'),
+      {
+        role: 'assistant',
+        content: '',
+        codex_native_row_id: 'call-row',
+        tool_calls: [{ id: 'call-1', function: { name: 'exec_command', arguments: '{"command":"pwd"}' } }]
+      }
+    ])
+    const newest = toChatMessages([
+      {
+        role: 'tool',
+        content: '/repo',
+        timestamp: 1001,
+        codex_native_row_id: 'result-row',
+        tool_call_id: 'call-1',
+        tool_name: 'exec_command',
+        row_id: 42,
+        content_truncated: true,
+        content_bytes: 1200,
+        content_chars: 300,
+        display_metadata: JSON.stringify({ tool_result_metadata: { inline_diff: 'diff --git a/file b/file' } })
+      },
+      { role: 'assistant', content: 'done', codex_native_row_id: 'reply-row' }
+    ])
+
+    const merged = mergeOlderTranscriptPage(newest, older)
+    const tools = merged.flatMap(message => message.parts.filter(part => part.type === 'tool-call'))
+
+    expect(tools).toHaveLength(1)
+    expect(tools[0]).toMatchObject({
+      toolCallId: 'call-1',
+      result: '/repo',
+      completedAt: 1001,
+      sourceNativeRowId: 'call-row',
+      resultRowId: 42,
+      resultTruncated: true,
+      resultBytes: 1200,
+      resultChars: 300,
+      toolResultMetadata: { inline_diff: 'diff --git a/file b/file' }
+    })
+    const callBubble = merged.find(message => message.nativeRowIds?.includes('call-row'))
+    const replyBubble = merged.find(message => message.nativeRowIds?.includes('reply-row'))
+    const nativeRows = merged.flatMap(message => message.nativeRowIds ?? [])
+    expect(callBubble).toMatchObject({
+      id: 'codex:call-row',
+      nativeRowIds: ['call-row', 'result-row'],
+      serverRowSpan: 2
+    })
+    expect(replyBubble).toMatchObject({ id: 'codex:reply-row', nativeRowIds: ['reply-row'] })
+    expect(nativeRows).toEqual(['prompt-row', 'call-row', 'result-row', 'reply-row'])
+    expect(new Set(nativeRows).size).toBe(nativeRows.length)
+    expect(
+      merged.flatMap(message => message.parts.filter(part => part.type === 'text').map(part => part.text))
+    ).toEqual(['run the command', 'done'])
+
+    expect(mergeOlderTranscriptPage(merged, older)).toBe(merged)
+
+    const refreshed = toChatMessages([
+      {
+        role: 'tool',
+        content: '/repo',
+        codex_native_row_id: 'result-row',
+        tool_call_id: 'call-1',
+        tool_name: 'exec_command'
+      },
+      { role: 'assistant', content: 'done', codex_native_row_id: 'reply-row' }
+    ])
+    const grafted = graftRefreshedTailOntoBackfill(refreshed, merged)
+    const graftedTools = grafted.flatMap(message => message.parts.filter(part => part.type === 'tool-call'))
+    const graftedNativeRows = grafted.flatMap(message => message.nativeRowIds ?? [])
+
+    expect(graftedTools).toHaveLength(1)
+    expect(graftedTools[0]).toMatchObject({ toolCallId: 'call-1', result: '/repo' })
+    expect(graftedNativeRows).toEqual(['prompt-row', 'call-row', 'result-row', 'reply-row'])
+    expect(new Set(graftedNativeRows).size).toBe(graftedNativeRows.length)
+  })
+
+  it('does not attach a result to a reused call id across a user-turn boundary', () => {
+    const older = toChatMessages([
+      row('previous-prompt', 'first turn'),
+      {
+        role: 'assistant',
+        content: '',
+        codex_native_row_id: 'previous-call',
+        tool_calls: [{ id: 'reused-id', function: { name: 'read', arguments: '{}' } }]
+      },
+      row('next-prompt', 'second turn')
+    ])
+    const newest = toChatMessages([
+      {
+        role: 'tool',
+        content: 'result from an unloaded call',
+        codex_native_row_id: 'next-result',
+        tool_call_id: 'reused-id',
+        tool_name: 'read'
+      },
+      { role: 'assistant', content: 'next turn complete', codex_native_row_id: 'next-reply' }
+    ])
+
+    const merged = mergeOlderTranscriptPage(newest, older)
+    const tools = merged.flatMap(message => message.parts.filter(part => part.type === 'tool-call'))
+
+    expect(tools).toHaveLength(2)
+    expect(tools.find(part => part.sourceNativeRowId === 'previous-call')).not.toHaveProperty('result')
+    expect(tools.find(part => part.sourceNativeRowId === 'next-result')).toMatchObject({
+      toolCallId: 'reused-id',
+      unpairedStoredToolResult: true,
+      result: 'result from an unloaded call'
+    })
+  })
+
+  it('does not match an unrelated result id or overwrite a present null or empty result', () => {
+    const pending = toChatMessages([
+      row('prompt', 'run it'),
+      {
+        role: 'assistant',
+        content: '',
+        codex_native_row_id: 'call',
+        tool_calls: [{ id: 'call-id', function: { name: 'read', arguments: '{}' } }]
+      }
+    ])
+    const unrelated = toChatMessages([
+      {
+        role: 'tool',
+        content: 'not this call',
+        codex_native_row_id: 'other-result',
+        tool_call_id: 'different-id',
+        tool_name: 'read'
+      }
+    ])
+    const unmatched = mergeOlderTranscriptPage(unrelated, pending)
+    const unmatchedTools = unmatched.flatMap(message => message.parts.filter(part => part.type === 'tool-call'))
+
+    expect(unmatchedTools).toHaveLength(2)
+    expect(unmatchedTools.find(part => part.sourceNativeRowId === 'call')).not.toHaveProperty('result')
+    expect(unmatchedTools.find(part => part.sourceNativeRowId === 'other-result')).toMatchObject({
+      unpairedStoredToolResult: true,
+      result: 'not this call'
+    })
+
+    for (const result of [null, '']) {
+      const completed = pending.map(message => ({
+        ...message,
+        parts: message.parts.map(part => (part.type === 'tool-call' ? { ...part, result } : part))
+      }))
+      const page = toChatMessages([
+        {
+          role: 'tool',
+          content: 'late result',
+          codex_native_row_id: 'late-' + String(result),
+          tool_call_id: 'call-id',
+          tool_name: 'read'
+        }
+      ])
+      const merged = mergeOlderTranscriptPage(page, completed)
+      const tools = merged.flatMap(message => message.parts.filter(part => part.type === 'tool-call'))
+
+      expect(tools).toHaveLength(2)
+      expect(tools.find(part => part.sourceNativeRowId === 'call')).toHaveProperty('result', result)
+      expect(tools.find(part => part.unpairedStoredToolResult)).toHaveProperty('result', 'late result')
+    }
+  })
+
+  it('joins multiple result rows from the leading newer page to their calls in order', () => {
+    const older = toChatMessages([
+      row('prompt', 'run both'),
+      {
+        role: 'assistant',
+        content: '',
+        codex_native_row_id: 'calls',
+        tool_calls: [
+          { id: 'call-a', function: { name: 'read', arguments: '{"path":"a"}' } },
+          { id: 'call-b', function: { name: 'read', arguments: '{"path":"b"}' } }
+        ]
+      }
+    ])
+    const newest = toChatMessages([
+      { role: 'tool', content: 'output a', codex_native_row_id: 'result-a', tool_call_id: 'call-a', tool_name: 'read' },
+      { role: 'tool', content: 'output b', codex_native_row_id: 'result-b', tool_call_id: 'call-b', tool_name: 'read' },
+      { role: 'assistant', content: 'done', codex_native_row_id: 'reply' }
+    ])
+
+    const merged = mergeOlderTranscriptPage(newest, older)
+    const tools = merged.flatMap(message => message.parts.filter(part => part.type === 'tool-call'))
+
+    expect(tools.map(part => [part.toolCallId, part.result])).toEqual([
+      ['call-a', 'output a'],
+      ['call-b', 'output b']
+    ])
+    expect(merged.flatMap(message => message.nativeRowIds ?? [])).toEqual([
+      'prompt',
+      'calls',
+      'result-a',
+      'result-b',
+      'reply'
+    ])
+  })
+
   it('follows the captured owner and native cursor, and preserves policy notices and hidden rows', async () => {
     const newest = page([row('new')], 'older')
     recordTranscriptTail('thread', newest, owner, owner)
