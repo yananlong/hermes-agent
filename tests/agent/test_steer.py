@@ -204,6 +204,35 @@ class TestActiveTurnRedirect:
         # The parent's own buffer is untouched: a turn that does reach its drain still sees the text.
         assert agent._drain_pending_steer() == "use Postgres"
 
+    def test_a_forwarded_steer_is_not_handed_to_the_next_turn(self):
+        """The turn's cached agent keeps its buffer across turns, so the finalizer's leftover drain
+        must not leave a ticket the children already took: the next turn would append the user's
+        correction again as a fresh user message — the same words applied twice."""
+        agent = _bare_agent()
+        assert agent.steer("use Postgres", ticket="r1") is True
+        agent.correction_forwarded("r1")
+
+        # The finalizer's own drain (agent/turn_finalizer.py) runs as the turn ends.
+        assert agent._drain_leftover_steer() is None
+        assert agent._drain_pending_steer() is None, "the next turn re-applied a forwarded correction"
+        # A queued-prompt transfer settles by this same ticket: delivered, so its row is never
+        # queued again as a second turn.
+        assert agent.withdraw_steer("r1") is False
+
+    def test_a_forwarded_redirect_stays_delivered_across_the_turn_boundary(self):
+        """The turn boundary's ``clear_interrupt()`` drops a pending redirect unread and marks its
+        ticket undelivered. A redirect the children already took was delivered: marking it dropped
+        would requeue the words as the next prompt, on top of the children's work."""
+        agent = _bare_agent()
+        agent._model_request_active.set()
+        assert agent.redirect("use Postgres", ticket="r1") is True
+        agent.correction_forwarded("r1")
+
+        agent.clear_interrupt()  # the turn finalizer's own boundary clear
+
+        assert agent.correction_consumed("r1") is True, "the boundary clobbered a delivered ticket"
+        assert agent.withdraw_redirect("r1") is False, "a settled redirect must not go back to the queue"
+
     def test_a_stop_drops_a_pending_redirect_ticket_unread(self):
         agent = _bare_agent()
         agent._model_request_active.set()
