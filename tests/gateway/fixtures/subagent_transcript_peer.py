@@ -245,6 +245,12 @@ async def probe():
             receipt['unknown_session'] = await transcript(ws, 'no-such-session', 'sa-1-done')
             receipt['foreign_profile'] = await transcript(ws, sid, 'sa-1-done', profile='foreign')
             receipt['bad_cursor'] = await transcript(ws, sid, 'sa-1-done', cursor=-1)
+            # The side panel's own fallback reads a finished native child like any stored session:
+            # the child's own session id as ``session_id`` and no ``subagent_id``.
+            receipt['panel_finished'] = await rpc(ws, 'session.transcript', session_id='done-child-2',
+                                                  order='oldest', limit=100)
+            receipt['panel_running'] = await rpc(ws, 'session.transcript', session_id='live-child',
+                                                 order='oldest', limit=100)
             described = await rpc(ws, 'runtime.describe')
             receipt['capabilities'] = described['result']['capabilities']
     finally:

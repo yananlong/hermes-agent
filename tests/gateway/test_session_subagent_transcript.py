@@ -119,6 +119,24 @@ def test_child_chat_opt_in_preserves_tool_results_with_args(receipt):
     assert receipt['parent_tool_details_refused']['message'] == 'invalid_params'
 
 
+def test_the_side_panel_reads_a_finished_child_by_its_own_session_id(receipt):
+    """The desktop side panel's stored fallback sends the child's own session id with no
+    ``subagent_id`` (``StoredSubagentTranscript``), sent by a viewer of the parent."""
+    reply = receipt['panel_finished']
+    assert 'error' not in reply, reply
+    assert reply['result']['session_id'] == 'done-child-2', reply
+    assert _texts(reply['result']) == [('user', 'done goal'), ('user', 'done summary'),
+                                       ('assistant', 'done final')], reply
+    assert 'PARENT_PRIVATE' not in json.dumps(reply), reply
+
+
+def test_the_side_panel_reads_a_running_child_by_its_own_session_id(receipt):
+    reply = receipt['panel_running']
+    assert 'error' not in reply, reply
+    assert reply['result']['session_id'] == 'live-child', reply
+    assert ('user', 'live goal') in _texts(reply['result']), reply
+
+
 def test_children_of_other_conversations_are_never_served(receipt):
     for name in ('sa-0-foreign', 'sa-0-branch', 'sa-9-unknown'):
         reply = receipt[name]
