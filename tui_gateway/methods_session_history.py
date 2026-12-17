@@ -1,6 +1,12 @@
 """Session history read handler shared by the gateway's profile-aware dispatch."""
 
+import logging
+
 from .method_ctx import HandlerRegistry, bind_module
+
+# The module's own logger: a split-module function another split module imports directly resolves
+# its globals HERE (not server.py's rebound copy), so ``logger`` must exist in this module.
+logger = logging.getLogger(__name__)
 
 _registry = HandlerRegistry()
 
@@ -150,7 +156,7 @@ def read_resume_history(resume, profile_scope) -> tuple:
                     profile_home=resume.profile_home, session_db=db,
                     platform=owner_row.source if owner_row else "")
         except Exception:
-            logger.warning("Unable to load linked %s history for resume",  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
+            logger.warning("Unable to load linked %s history for resume",
                            _LINKED_AGENT_LABELS[agent], exc_info=True)
             stored = db.messages.read_resume_conversations(target)
             return [m.as_openai_message() for m in stored.model], [
@@ -207,7 +213,7 @@ def _linked_compression_result(rid, session: dict, agent, usage: dict) -> dict:
                     session_db=db, platform=owner_row.source if owner_row else "")
             rendered = _history_to_messages(display, profile_home=session.get("profile_home"))  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
         except Exception:
-            logger.warning("%s compacted but its history could not be refreshed", label, exc_info=True)  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
+            logger.warning("%s compacted but its history could not be refreshed", label, exc_info=True)
             rendered = None
     finalize_context_engine_compression_notification(agent, committed=True)
     noun = "thread" if linked_agent == "codex" else "session"
@@ -230,7 +236,7 @@ def _session_history_result(rid, session: dict) -> dict:
                     linked = _linked_foreign_target(db, row_session)
                 except ValueError:
                     # An unreadable pointer is a typed refusal, never a -32603 internal error.
-                    logger.warning("Linked session row %s has an unreadable configuration", row_session)  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
+                    logger.warning("Linked session row %s has an unreadable configuration", row_session)
                     return _linked_config_unreadable_error(rid)
                 if linked is not None:
                     agent, native_id = linked
