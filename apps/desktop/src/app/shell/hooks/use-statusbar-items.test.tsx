@@ -70,6 +70,8 @@ vi.mock('@/store/session-focus', async () => {
   // The focused pane is derived from the layout tree; a settable atom stands
   // in so a test can focus a tile without building a pane tree.
   const $focusedTreePaneId = atom<null | string>(null)
+  // No pane tree either: the one chat on screen is the primary one.
+  const $visibleChatPaneIds = atom<string[]>(['workspace'])
 
   // The preview store (reached via session-states) derives $visiblePreviewTabs
   // from $focusedStoredSessionId at import time, and the timer tests depend on
@@ -87,6 +89,16 @@ vi.mock('@/store/session-focus', async () => {
     $focusedSessionIsTile: computed($focusedTreePaneId, active => Boolean(active?.startsWith(TILE_PANE_PREFIX))),
     $focusedStoredSessionId: computed([$focusedTreePaneId, $selectedStoredSessionId], (active, selected) =>
       active?.startsWith(TILE_PANE_PREFIX) ? active.slice(TILE_PANE_PREFIX.length) : selected
+    ),
+    $visibleChatPaneIds,
+    $visibleChatSessionIds: computed([$visibleChatPaneIds, $selectedStoredSessionId], (paneIds, selected) =>
+      [
+        ...new Set(
+          paneIds
+            .map(paneId => (paneId.startsWith(TILE_PANE_PREFIX) ? paneId.slice(TILE_PANE_PREFIX.length) : selected))
+            .filter((id): id is string => Boolean(id))
+        )
+      ]
     )
   }
 })
@@ -273,9 +285,11 @@ describe('statusbar workspace menu — change working directory', () => {
 
     expect(workspaceMenuIds()).not.toContain('change-workspace-path')
 
+    // With nothing selected the picker is offered again: upstream v1.0.0 keeps it on a folderless
+    // workspace so the choice can be made for the next chat. (The fork hid it here.)
     $selectedStoredSessionId.set(null)
     $sessions.set([])
-    expect(workspaceMenuIds()).not.toContain('change-workspace-path')
+    expect(workspaceMenuIds()).toContain('change-workspace-path')
   })
 
   it('shows the picker for a cold linked row and explicitly targets its stored id', async () => {
@@ -363,10 +377,14 @@ describe('statusbar workspace menu — rows on the gateway in front', () => {
   beforeEach(() => {
     $projectTree.set([{ id: 'proj-1', label: 'Atlas', path: '/srv/atlas', repos: [], sessionCount: 1 }])
     $selectedStoredSessionId.set('existing')
+    // The row is the primary chat's own live runtime: the picker re-homes a running chat, while a
+    // cold stored row's "pick a folder" would land on the next draft instead (see the cold-row case).
+    setActiveSessionId('rt-existing')
   })
 
   afterEach(() => {
     $projectTree.set([])
+    setActiveSessionId(null)
     delete window.document.documentElement.dataset.hermesDesktopHost
   })
 
@@ -392,6 +410,9 @@ describe('statusbar workspace menu — rows on the gateway in front', () => {
 
     // A remote primary's REST rows carry its own registry id.
     $connection.set({ connectionId: 'gw-mini', mode: 'remote' } as never)
+    // The gateway in front is that remote gateway, not "local": the picker's gate compares the
+    // row's owner against the window's primary gateway connection.
+    setPrimaryGatewayConnection({ connectionId: 'gw-mini', mode: 'remote' }, 'default')
     $sessions.set([{ connection_id: 'gw-mini', cwd: '/srv/atlas', id: 'existing' }] as never)
     expect(projectIds()).toEqual(['workspace-project:proj-1'])
     expect(workspaceMenuIds()).toContain('change-workspace-path')
@@ -406,6 +427,7 @@ describe('statusbar workspace menu — rows on the gateway in front', () => {
 
     // This device's row while a remote gateway is in front is browsed on the wrong machine.
     $connection.set({ connectionId: 'gw-mini', mode: 'remote' } as never)
+    setPrimaryGatewayConnection({ connectionId: 'gw-mini', mode: 'remote' }, 'default')
     $sessions.set([{ connection_id: 'local', cwd: '/srv/atlas', id: 'existing' }] as never)
     expect(projectIds()).toEqual([])
     expect(workspaceMenuIds()).not.toContain('change-workspace-path')
