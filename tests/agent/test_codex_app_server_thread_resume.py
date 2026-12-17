@@ -271,7 +271,9 @@ def test_linked_thread_rejects_another_runtime_and_rate_limit_fallback(monkeypat
         agent._run_codex_app_server_turn = lambda **kwargs: {"error": "rate limit exceeded", "completed": False}
         monkeypatch.setattr(recovery, "activate_codex_app_server_fallback", lambda *_: pytest.fail("must not fall back"))
         state = SimpleNamespace(user_message="hello", original_user_message="hello", messages=[],
-                                effective_task_id="test", _should_review_memory=False, turn_id="turn")
+                                effective_task_id="test", _should_review_memory=False, turn_id="turn",
+                                # v1.0.6's _codex_app_server_turn reads the turn's spoken-reply note.
+                                _spoken_reply_note=None)
         assert _codex_app_server_turn(agent, state)["error"] == "rate limit exceeded"
     finally:
         db.close()
