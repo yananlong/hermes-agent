@@ -208,7 +208,7 @@ def _extract_thread_id(result: dict) -> Optional[str]:
 
 
 def _default_client_factory(codex_bin: str = "codex", codex_home: Optional[str] = None,
-                            **kwargs: Any) -> "CodexAppServerWire":
+                            **kwargs: Any) -> CodexAppServerWire:
     """Daemon-joined client when the shared daemon answers, else the spawned child.
 
     Joining the daemon is what lets Hermes append to a thread the Codex TUI/CLI has

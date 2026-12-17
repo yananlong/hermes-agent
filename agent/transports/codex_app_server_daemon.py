@@ -241,7 +241,7 @@ class CodexDaemonPeerClient:
             except Exception:  # pragma: no cover - teardown best-effort
                 logger.debug("codex daemon peer socket close failed", exc_info=True)
 
-    def __enter__(self) -> "CodexDaemonPeerClient":
+    def __enter__(self) -> CodexDaemonPeerClient:
         return self
 
     def __exit__(self, *exc: object) -> None:
@@ -355,12 +355,12 @@ def _take(q: queue.Queue, timeout: float) -> Optional[dict]:
         return None
 
 
-async def _spawn_reader(peer: "CodexDaemonPeerClient") -> asyncio.Task:
+async def _spawn_reader(peer: CodexDaemonPeerClient) -> asyncio.Task:
     """Create the reader task on the peer's loop; returns it for close() to cancel."""
     return asyncio.create_task(_read_peer_frames(peer))
 
 
-async def _read_peer_frames(peer: "CodexDaemonPeerClient") -> None:
+async def _read_peer_frames(peer: CodexDaemonPeerClient) -> None:
     """Pump every WebSocket frame into the dispatch queues; EOF fails pending requests."""
     ws = peer._ws
     if ws is None:
