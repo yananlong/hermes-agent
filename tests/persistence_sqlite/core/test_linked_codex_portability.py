@@ -1,4 +1,4 @@
-"""Linked Codex rows are pointers, not complete Hermes snapshots."""
+"""Linked foreign rows (Codex/Claude/Mistral pointers) are not complete Hermes snapshots."""
 
 import json
 import pytest
@@ -9,33 +9,22 @@ from tests.fixtures.storage_read import transcript_rows
 from tests.fixtures.storage_seed import seed_session
 
 
-def test_linked_codex_exports_refuse_instead_of_returning_empty_history(tmp_path):
+def test_linked_foreign_exports_refuse_instead_of_returning_empty_history(tmp_path):
     db = open_persistence(profile_scope(home=tmp_path))
     try:
-        seed_session(
-            db, "linked",
-            "desktop",
-            model_config={
-                "codex_thread_id": "native-thread",
-                "codex_linked_thread": True,
-            },
-        )
-        db.sessions.set_title("linked", "Native thread")
-        with pytest.raises(
-            LinkedCodexExportUnavailable,
-            match="history is stored in Codex",
+        for sid, config in (
+            ("linked-codex", {"codex_thread_id": "native-thread", "codex_linked_thread": True}),
+            ("linked-claude", {"claude_session_id": "native-claude", "claude_linked_thread": True}),
+            ("linked-mistral", {"mistral_session_id": "native-mistral", "mistral_linked_thread": True}),
         ):
-            db.maintenance.export_session("linked")
-        with pytest.raises(
-            LinkedCodexExportUnavailable,
-            match="history is stored in Codex",
-        ):
+            seed_session(db, sid, "desktop", model_config=config)
+            db.sessions.set_title(sid, f"Native session {sid}")
+            with pytest.raises(LinkedCodexExportUnavailable, match="history is stored in Codex"):
+                db.maintenance.export_session(sid)
+            with pytest.raises(LinkedCodexExportUnavailable, match="history is stored in Codex"):
+                db.maintenance.export_session_lineage(sid)
+        with pytest.raises(LinkedCodexExportUnavailable):
             db.maintenance.export_all()
-        with pytest.raises(
-            LinkedCodexExportUnavailable,
-            match="history is stored in Codex",
-        ):
-            db.maintenance.export_session_lineage("linked")
     finally:
         db.close()
 
@@ -59,6 +48,19 @@ def test_import_refuses_linked_pointer_but_keeps_ordinary_codex_snapshot_behavio
         assert not result.ok
         assert "native history" in result.errors[0]["error"]
         assert db.sessions.get("linked") is None
+
+        linked_foreign = {
+            **linked,
+            "id": "linked-foreign",
+            "model_config": {
+                "claude_session_id": "native-claude",
+                "claude_linked_thread": True,
+            },
+        }
+        foreign_result = db.maintenance.import_sessions([linked_foreign])
+        assert not foreign_result.ok
+        assert "native history" in foreign_result.errors[0]["error"]
+        assert db.sessions.get("linked-foreign") is None
 
         linked_json = {
             **linked,
