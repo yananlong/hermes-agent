@@ -105,6 +105,7 @@ import {
   useSettingsPageSearch
 } from './settings-page-search'
 import { SimplifiedAgentFeedback } from './simplified-agent-feedback'
+import { TerminalFontControls } from './terminal-font-controls'
 import { TerminalFontSetting } from './terminal-font-setting'
 import { useSettingDeepLink } from './use-setting-deep-link'
 
@@ -692,9 +693,7 @@ function AppearanceTypographySettings() {
       <div id={settingElementId(ids.chatFont)}>
         <ChatFontSetting />
       </div>
-      <div id={settingElementId(ids.terminalFont)}>
-        <TerminalFontSetting />
-      </div>
+      <TerminalFontControls />
     </>
   )
 }
@@ -1535,7 +1534,7 @@ function AppearanceSettingsDetail({ search, subpage }: AppearanceSettingsDetailP
         )}
 
         <div className={subpage === undefined ? 'mt-2' : undefined}>
-      {bodyRows}
+          {bodyRows}
         </div>
       </div>
 
