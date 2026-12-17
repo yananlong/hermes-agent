@@ -1,5 +1,5 @@
-"""Pure pet spritesheet helpers (revision id, per-row frame counts, row taxonomy, payload clone) for
-the ``pet.*`` RPCs in ``tui_gateway.server``."""
+"""Pure pet spritesheet helpers (revision id, per-row frame counts, row taxonomy, payload clone,
+kitty payload) for the ``pet.*`` RPCs in ``tui_gateway.server``."""
 
 from __future__ import annotations
 
@@ -52,3 +52,21 @@ def _pet_state_rows(spritesheet) -> list[str]:
             row_count = max(1, image.height // constants.FRAME_H)
         return list(constants.state_rows_for_grid(row_count))
     return list(constants.STATE_ROWS)
+
+
+def _pet_kitty_cells(pet, pet_cfg: dict, state: str, scale: float, terminal: str) -> dict | None:
+    """kitty payload for a TTY that speaks it; only kitty is grid-safe in Ink. ``auto`` trusts the client's *terminal*."""
+    from agent.pet import constants, render
+    from agent.terminal_image import kitty_color_hex
+    configured = str(pet_cfg.get("render_mode", "auto") or "auto").lower()
+    if (terminal if configured in ("", "auto") else configured) != "kitty":
+        return None
+    image_id = render.kitty_image_id(pet.slug)
+    # kitty sizes from scaled pixels, so unicode_cols is moot here.
+    payload = render.PetRenderer(str(pet.spritesheet), mode="kitty", scale=scale).kitty_payload(state, image_id=image_id)
+    if not payload:
+        return None
+    return {"graphics": "kitty", "imageId": image_id, "color": kitty_color_hex(image_id),
+            "cols": payload["cols"], "rows": payload["rows"], "placeholder": payload["placeholder"],
+            "frames": payload["frames"], "frameMs": constants.LOOP_MS / max(1, len(payload["frames"]) or 1),
+            "scale": scale}
