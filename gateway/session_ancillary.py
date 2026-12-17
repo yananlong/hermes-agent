@@ -318,7 +318,10 @@ async def read(connection, ref, params, *, kind):
                 # Transcript file I/O runs AFTER releasing live.event_stream.lock so streamed tokens never stall on disk.
                 path = locked_projection(
                     authority, live, ref, partial(_project_tail_path, authority, ref, params['subagent_id'], target))
-                return _read_tail_file(params['subagent_id'], path)
+                # The fast path is the one clients actually take, so the session's reasoning
+                # preference must be applied here too (see ``_project``'s tail branch).
+                return _read_tail_file(params['subagent_id'], path,
+                                       show_reasoning=_session_shows_reasoning(authority, ref))
             lineage = _process_lineage(authority, ref, live) if kind == 'processes' else frozenset()
             stored = _compression_lineage(getattr(authority, 'persistence', None), target) if kind == 'subagents' else None
             finished = _stored_roster(authority, target) if kind == 'subagents' else ()
