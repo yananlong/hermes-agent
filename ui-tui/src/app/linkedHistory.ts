@@ -50,7 +50,9 @@ export async function linkedHistoryPage(request: HistoryRequest, sessionId: stri
   )
 
   const page = validatePage(response, sessionId, cursor)
-  if (page.linked_codex !== true) throw new Error('The linked history identity changed')
+  if (page.linked_codex !== true) {
+    throw new Error('The linked history identity changed')
+  }
   return page
 }
 
@@ -114,7 +116,9 @@ export class LinkedHistoryWindow {
 
     const page = windowPage(before, response)
     const boundaries = new Set([...this.pages, ...this.newer].map(item => item.before))
-    if (page.after !== null && boundaries.has(page.after)) throw new Error('Linked history returned a repeating cursor')
+    if (page.after !== null && boundaries.has(page.after)) {
+      throw new Error('Linked history returned a repeating cursor')
+    }
     this.pages.unshift(page)
     this.bytes += page.size
     this.lastAdded = page.rows
