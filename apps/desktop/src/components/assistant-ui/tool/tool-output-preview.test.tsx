@@ -30,10 +30,21 @@ vi.mock('@assistant-ui/react', async importOriginal => ({
 const { ToolFallback } = await import('./fallback')
 
 describe('tool output previews and on-demand Show all (HADESK-352)', () => {
-  const api = vi.fn()
+  // A transcript read asks the session's details first (is this a linked native thread?), then the
+  // transcript. Tests queue answers for the transcript alone, so the detail request is answered
+  // here as an ordinary, unlinked session and never consumes one of them. A single tool-result
+  // request (`.../messages/<id>`) is not a transcript read and keeps drawing on the queue.
+  const queued = vi.fn()
+  const isTranscriptRequest = (request?: { path?: string }) => /\/messages(\?|$)/.test(request?.path ?? '')
+  const answer = (request: { path?: string }) =>
+    isTranscriptRequest(request) ? queued(request) : Promise.resolve({ id: 'stored-preview-sess', profile: 'work' })
+  const api = vi.fn(answer)
+  const transcriptCalls = () => api.mock.calls.filter(([request]) => isTranscriptRequest(request))
 
   beforeEach(() => {
     api.mockReset()
+    queued.mockReset()
+    api.mockImplementation(answer)
     writeClipboardText.mockClear()
     clearToolOutputExpansions()
     $toolDisclosureStates.set({})
@@ -57,7 +68,7 @@ describe('tool output previews and on-demand Show all (HADESK-352)', () => {
   })
 
   it('requests opt-in 2 KB tool previews on getLatestSessionMessages', async () => {
-    api.mockResolvedValueOnce({
+    queued.mockResolvedValueOnce({
       messages: [],
       pagination: { limit: 120, offset: 0, order: 'latest', returned: 0 },
       profile: 'work',
@@ -66,11 +77,9 @@ describe('tool output previews and on-demand Show all (HADESK-352)', () => {
 
     await getLatestSessionMessages('stored-preview-sess', 'work')
 
-    expect(api).toHaveBeenCalledWith(
-      expect.objectContaining({
-        path: expect.stringContaining('tool_preview_chars=2048')
-      })
-    )
+    expect(transcriptCalls()[0]?.[0]).toEqual(expect.objectContaining({
+      path: expect.stringContaining('tool_preview_chars=2048')
+    }))
   })
 
   it('hydrates truncated preview metadata and expands full output on Show all', async () => {
