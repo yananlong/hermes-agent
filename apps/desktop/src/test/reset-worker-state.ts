@@ -1,7 +1,4 @@
-// `process.getBuiltinModule` keeps the builtin reachable from the jsdom project, whose
-// setup runs through Vite's browser pipeline: a bare `node:` import is externalized there
-// and then cannot be resolved.
-const { promisify } = process.getBuiltinModule('node:util')
+import { promisify } from 'node:util'
 
 import { batch } from 'nanostores'
 
