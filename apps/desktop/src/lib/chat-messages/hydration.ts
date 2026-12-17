@@ -750,9 +750,9 @@ function storedRowParts(message: SessionMessage, text: StoredRowText, replyText:
 
   if (replyText.reply) {
     parts.push(
-      text.displayRole === 'assistant'
-        ? assistantTextPart(replyText.reply, message.timestamp)
-        : textPart(replyText.reply, message.timestamp)
+      ...(text.displayRole === 'assistant'
+        ? legacyActivityParts(replyText.reply, message.timestamp)
+        : [textPart(replyText.reply, message.timestamp)])
     )
   }
 
