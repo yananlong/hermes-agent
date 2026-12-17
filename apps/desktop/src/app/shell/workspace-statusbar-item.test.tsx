@@ -51,9 +51,13 @@ function WorkspaceBarHarness({
     currentCwd,
     focusedOnOtherGateway,
     focusedRuntimeId,
+    focusedStoredSessionId: null,
+    focusedStoredSessionLinkedCodex: false,
+    focusedWorkspaceOtherGateway: false,
     focusedWorkspaceRemote: false,
     offerLocalReveal: true,
-    primaryFocused
+    primaryFocused,
+    primaryRuntimeId: null
   })
 
   return (
