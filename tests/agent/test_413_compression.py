@@ -546,6 +546,9 @@ class TestPreflightCompression:
         agent._session_db = SimpleNamespace(
             get_compression_lock_holder=lambda _session_id: "other-agent",
             try_acquire_compression_lock=lambda *_args, **_kwargs: False,
+            # The bound store must answer a row read: the linked-pointer gate (agent/
+            # linked_foreign_turn.py) refuses a turn when it cannot prove the row ordinary.
+            get_session=lambda _session_id: None,
         )
         events = []
         agent.status_callback = lambda event, message: events.append((event, message))
