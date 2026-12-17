@@ -18,7 +18,7 @@ from websockets.sync.client import connect
 from agent.memory_provider import spawn_context_thread
 from hermes_cli.web_server_session_token import configured_session_token
 from hermes_constants import get_hermes_home
-from tools.environments.local import build_subprocess_env, served_profile_child_env
+from terminal_backends.local import build_subprocess_env, served_profile_child_env
 
 DEFAULT_DASHBOARD_URL = "http://127.0.0.1:9119"
 _log = logging.getLogger(__name__)

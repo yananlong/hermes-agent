@@ -213,7 +213,7 @@ def child_env_for_vibe_store(store_root: Path, base_env: Mapping[str, str] | Non
     verify. Otherwise the child keeps its own resolution and the journal check below decides.
     """
     try:
-        from tools.environments.local import hermes_subprocess_env
+        from terminal_backends.local import hermes_subprocess_env
         env = hermes_subprocess_env(
             inherit_credentials=True,
             base_env=dict(base_env) if base_env is not None else None)
