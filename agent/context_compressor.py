@@ -3559,7 +3559,7 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
             # candidate itself is discarded downstream by the working-attempt check; bail here so the
             # attribute writes never land. Entry-generation claims (lock sit-outs) do not count; the
             # working marker is the ownership boundary for summary state.
-            from agent.conversation_compression import _raise_if_stale_attempt
+            from agent.conversation_compression_attempts import _raise_if_stale_attempt
 
             _raise_if_stale_attempt(self)
             self._record_summary_success(summary)
@@ -3743,7 +3743,7 @@ Write only the summary body. Do not include any preamble or prefix."""
         """Classify a summary-call failure; retry once on the main model (returning its result) or arm a cooldown (None)."""
         # A detached stale attempt must not arm a failure cooldown or stamp error state the fallback
         # attempt owns; unwind as a cancellation so none of the shared-state writes below can land.
-        from agent.conversation_compression import _raise_if_stale_attempt
+        from agent.conversation_compression_attempts import _raise_if_stale_attempt
 
         _raise_if_stale_attempt(self)
         # Clear any prior server-error abort before recording this fresh attempt (cooldown bypasses this).
@@ -4714,7 +4714,7 @@ Write only the summary body. Do not include any preamble or prefix."""
         # Roll back the self-heal rehydration so the aborted attempt is a true no-op (#57835). Only the
         # attempt still owning summary work may roll back: a detached stale attempt (reachable here via
         # the deterministic summary pin) must not revert the fallback's _previous_summary.
-        from agent.conversation_compression import _caller_attempt_is_current
+        from agent.conversation_compression_attempts import _caller_attempt_is_current
 
         if _caller_attempt_is_current(self):
             self._previous_summary = previous_summary_before_scan
@@ -4918,7 +4918,7 @@ Write only the summary body. Do not include any preamble or prefix."""
         """
         # A detached stale attempt must not even reset per-call state the fallback owns. Staleness that
         # arises mid-compress is caught by the write-point gates below; this covers stale-at-entry.
-        from agent.conversation_compression import _raise_if_stale_attempt
+        from agent.conversation_compression_attempts import _raise_if_stale_attempt
 
         _raise_if_stale_attempt(self)
         telemetry = self._begin_compress_attempt(current_tokens, force)
@@ -4985,7 +4985,7 @@ Write only the summary body. Do not include any preamble or prefix."""
         # Choke point for staleness that arose during phases 1-2: everything below writes shared state
         # (feasibility counters, fallback diagnostics, finalize's cursor/rearm resets), and the inner
         # _summarize_window/_generate_summary gates cover staleness arising during the LLM call itself.
-        from agent.conversation_compression import _raise_if_stale_attempt
+        from agent.conversation_compression_attempts import _raise_if_stale_attempt
 
         _raise_if_stale_attempt(self)
         feasibility_skip = not (force or prepared) and (
