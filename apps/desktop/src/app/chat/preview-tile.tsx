@@ -282,8 +282,11 @@ export function watchPreviewTiles(): void {
   // `passive` is the re-select a session switch or a split neighbour's focus
   // move causes: it must not undo a Close. The panel's own toggle hides the
   // page (see `hiddenByPanelToggle`), and "Show Browser" dismisses its pane
-  // while keeping the tab — only an explicit open (the panel's `+` menu, the
-  // drawer's tab press through `$previewReveal`) brings either back.
+  // while keeping the tab. Only an explicit open brings either back. A
+  // dismissed page is skipped on that re-select in the redesign shell alone:
+  // there an explicit open sends its own request (`$previewReveal`, set by
+  // `openPreview`, which the panel's `+` menu calls), while the classic shell
+  // has none and reopens the page through the re-select that follows the open.
   const reveal = ({ passive = false } = {}) => {
     const tabId = $rightRailActiveTabId.get()
 
@@ -293,7 +296,7 @@ export function watchPreviewTiles(): void {
 
     const paneId = `${PREVIEW_TILE_PREFIX}:${tabId}`
 
-    if (hiddenByPanelToggle(paneId) || (passive && $dismissedPanes.get().has(paneId))) {
+    if (hiddenByPanelToggle(paneId) || (passive && $portalShell.get() && $dismissedPanes.get().has(paneId))) {
       return
     }
 
