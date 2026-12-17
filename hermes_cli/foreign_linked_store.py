@@ -215,9 +215,7 @@ def row_model_config(store, session_id: str) -> dict:
                 f"session {session_id} could not be read from its store") from exc
         if record is None:
             return {}
-        raw = getattr(record, "model_config_json", None)
-        if raw is None:
-            raw = getattr(record, "model_config", None)
+        raw = _record_cell(record, "model_config_json", "model_config")
     else:
         get_session = getattr(store, "get_session", None)
         if not callable(get_session):
@@ -231,6 +229,22 @@ def row_model_config(store, session_id: str) -> dict:
             return {}
         raw = row.get("model_config")
     return _validated_row_config(raw, session_id)
+
+
+def _record_cell(record, *names):
+    """The first of *names* that holds a stored ``model_config`` cell, else ``None``.
+
+    This schema writes the cell as JSON text, an already-parsed mapping, or null. A record double
+    (a ``unittest.mock`` in an unrelated test, a duck-typed shim) answers ``getattr`` for every
+    name with an object that is not a stored cell: reading that as a configuration refused whole
+    ordinary turns ("this session's stored configuration cannot be read"). Only the shapes this
+    schema writes count here; anything else is an attribute to skip, not a row to refuse.
+    """
+    for name in names:
+        value = getattr(record, name, None)
+        if isinstance(value, (str, Mapping)):
+            return value
+    return None
 
 
 def _validated_row_config(raw, session_id: str) -> dict:
