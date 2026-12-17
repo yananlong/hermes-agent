@@ -93,11 +93,18 @@ def count_vibe_messages(session_dir: Path) -> int:
 
 
 def linked_mistral_session_id(store, session_id: str) -> str | None:
-    """Return the native identity, rejecting a damaged linked-session record."""
-    row = store.sessions.get(session_id)
-    if row is None or row.model_config.get("mistral_linked_thread") is not True:
+    """Return the native identity, rejecting a damaged linked-session record.
+
+    Reads through the shared tolerant reader (``row_model_config``): the store is either shape
+    (the persistence handle's ``sessions.get``, or ``SessionDB.get_session``), and a row that
+    exists but cannot be validated raises instead of detaching the thread.
+    """
+    from hermes_cli.foreign_linked_store import row_model_config
+
+    config = row_model_config(store, session_id)
+    if config.get("mistral_linked_thread") is not True:
         return None
-    native_id = row.model_config.get("mistral_session_id")
+    native_id = config.get("mistral_session_id")
     if not isinstance(native_id, str) or not native_id:
         raise ValueError("Linked Mistral session has no session ID")
     return native_id
