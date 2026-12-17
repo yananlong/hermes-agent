@@ -223,7 +223,6 @@ function SnapshotImportView({
             <Button
               disabled={Boolean(blockedByAgent.get('codex'))}
               onClick={onOpenCodex}
-              title={blockedByAgent.get('codex') ? blockedNote('codex', host) : undefined}
               variant="secondary"
             >
               {copy.codexThreads}
@@ -231,7 +230,6 @@ function SnapshotImportView({
             <Button
               disabled={Boolean(blockedByAgent.get('claude'))}
               onClick={onOpenClaude}
-              title={blockedByAgent.get('claude') ? blockedNote('claude', host) : undefined}
               variant="secondary"
             >
               {copy.claudeThreads}
@@ -239,7 +237,6 @@ function SnapshotImportView({
             <Button
               disabled={Boolean(blockedByAgent.get('mistral'))}
               onClick={onOpenMistral}
-              title={blockedByAgent.get('mistral') ? blockedNote('mistral', host) : undefined}
               variant="secondary"
             >
               {copy.mistralThreads}

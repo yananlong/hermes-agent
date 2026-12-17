@@ -60,7 +60,6 @@ export function ThreadListStatus({
  * disabled when the connected host cannot read that tool's store.
  */
 interface ThreadLinkFooterProps {
-  blockedText: string
   error: string
   handoff: string
   linkBlocked: boolean
@@ -72,7 +71,6 @@ interface ThreadLinkFooterProps {
 }
 
 export function ThreadLinkFooter({
-  blockedText,
   error,
   handoff,
   linkBlocked,
@@ -85,7 +83,7 @@ export function ThreadLinkFooter({
   return (
     <footer className="flex flex-wrap items-center justify-between gap-4 border-t border-(--ui-stroke-tertiary) px-8 py-5">
       <p className="max-w-xs text-xs leading-5 text-(--ui-text-secondary)">{handoff}</p>
-      <Button disabled={pending || Boolean(linkBlocked)} onClick={onLink} title={blockedText || undefined}>
+      <Button disabled={pending || Boolean(linkBlocked)} onClick={onLink}>
         {pending ? linkingLabel : linkLabel}
         <Codicon name="arrow-right" />
       </Button>

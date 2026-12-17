@@ -167,7 +167,6 @@ export function CodexThreadView({ owner, onBack, onClose, onOpenSession }: Codex
                   )}
                 </div>
                 <ThreadLinkFooter
-                  blockedText={blockedText}
                   error={error}
                   handoff={copy.codexHandoff}
                   linkBlocked={Boolean(linkBlocked)}
