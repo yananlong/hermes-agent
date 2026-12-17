@@ -2,7 +2,7 @@
 
 The verbs live in ``runtime_meta`` (epoch, picks, policy refresh, viewer closes, retirement reads, the ledger-gated ends) and ``mutation`` (``prepare_mutation``, ``mutate``), with the command handlers in ``mutation_commands`` and the guards and local snapshot in ``mutation_guards``. Every public method runs under the backend-wide lock, so a verb is one atomic step. The local policy receipt and history-control bindings are the binding reference's own stored values, so both repositories read one store.
 
-Reference limits: ``mutate`` with ``Reset``, ``Branch`` or ``Compress`` runs its fences and then refuses ``CapabilityUnsupported`` (see ``mutation_commands``); the rewind receipt's ``target_message`` is the reference's replay projection of the row.
+Reference limits: ``mutate`` with ``Reset``, ``Branch`` or ``Compress`` runs its fences and then refuses ``CapabilityUnsupported`` (see ``mutation_commands``); the rewind receipt's ``target_message`` is the reference's replay projection of the row. The native-compaction verbs (``native_compaction``) refuse the same way: the reference keeps no native thread.
 """
 
 from __future__ import annotations
@@ -13,12 +13,13 @@ from typing import Any, Mapping
 from .._authority import AuthorityState, authority_state, record_retirement
 from ..backend import register_repository
 from .mutation import RECEIPT_FAILPOINT, MutationMixin
+from .native_compaction import NativeCompactionMixin
 from .runtime_meta import RuntimeMetaMixin
 
 __all__ = ["RECEIPT_FAILPOINT", "InMemorySessionRuntimeRepository"]
 
 
-class InMemorySessionRuntimeRepository(MutationMixin, RuntimeMetaMixin):
+class InMemorySessionRuntimeRepository(MutationMixin, RuntimeMetaMixin, NativeCompactionMixin):
     """See ``persistence.authority.runtime.SessionRuntimeRepository`` for the contract each method implements."""
 
     def __init__(self, backend: Any) -> None:
