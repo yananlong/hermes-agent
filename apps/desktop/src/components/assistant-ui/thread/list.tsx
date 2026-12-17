@@ -38,7 +38,6 @@ import {
   publishThreadAtBottom,
   readThreadScrollResizeMetrics,
   resetPublishedThreadScroll,
-  saveThreadScrollPosition,
   shouldReapplyFrozenThreadScrollOffset,
   THREAD_SCROLL_BOTTOM,
   type ThreadScrollState,
@@ -66,11 +65,13 @@ import { holdSessionSwitching } from './session-switching'
 import { TranscriptOpening } from './transcript-opening'
 import { resolveShowEarlierAction, useTranscriptWindow } from './transcript-window'
 import { useMessagesBelow } from './use-messages-below'
+import { recordSettledReadingPosition, usePersistReadingPositionOnClose } from './use-persist-reading-position'
 import { usePrependMeasurementKeys } from './use-prepend-measurement-keys'
 import { type ReaderHold, useReaderHold } from './use-reader-hold'
 import { useScrollbackRelease } from './use-scrollback-release'
 import { useStickyPromptClip } from './use-sticky-prompt-clip'
 import { useThreadResizePin } from './use-thread-resize-pin'
+import { useThreadRestoreLedger } from './use-thread-restore-ledger'
 import { useTimelineReveal } from './use-timeline-reveal'
 import { useNewerPagePin, useTranscriptEdgePaging } from './use-transcript-edge-paging'
 import { useWheelScrollHoverRest } from './use-wheel-scroll-hover-rest'
@@ -976,46 +977,29 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
     visibleRowKeysRef
   } = usePrependMeasurementKeys(sessionKey, renderBudget, structuralSignature)
 
-  // Where to land after a prepend, in distance-from-bottom (survives the
-  // height change). Shared by "Show earlier" and the budget backfill below.
-  const restoreFromBottomRef = useRef<number | null>(null)
-  // scrollHeight when the anchor was recorded. The restore effect below also
-  // runs on commits that do not grow the content (the transcript arriving
-  // under the first-paint budget; a "Show earlier" whose page comes from the
-  // store a commit later); consuming the anchor there spends it as a no-op and
-  // leaves the real prepend unanchored. Only a taller tree is the prepend.
-  const anchorHeightRef = useRef<number | null>(null)
-  // False from a session switch until the settle loop below parks the
-  // transcript at its true bottom. While false, scrollTop is a way-point of a
-  // load in progress, not a reading position anyone chose — never anchor to it.
-  const loadSettledRef = useRef(false)
-  // True while the switch settle loop is still writing scrollTop. Backfill
-  // waits it out so the reveal frame only lays out the first paint.
-  const settleActiveRef = useRef(false)
-  // What the in-flight load is steering toward; decides whether a backfill
-  // step may anchor while the load is still unsettled.
-  const loadTargetRef = useRef<ThreadScrollState>(THREAD_SCROLL_BOTTOM)
-  const cancelRestoreRef = useRef<(() => void) | null>(null)
-  const applyRestoreRef = useRef<(() => void) | null>(null)
-  // Pages auto-spent toward the current parked offset; reset at each park.
-  const autoGrowPagesRef = useRef(0)
-  // Bumped when the settle loop parks an offset, so the grow effect below
-  // re-runs with fresh state even when no other dependency changed.
-  const [restoreGrowTick, setRestoreGrowTick] = useState(0)
-  const windowRequestRef = useRef<object | null>(null)
-  const windowCommitRef = useRef<string | null>(null)
-  const jumpRestoreRef = useRef<((animation: Animation) => unknown) | null>(null)
+  // Where to land after a prepend, whether the load settled, and which pages
+  // were already spent: the scroll sequence's hand-off state.
+  const isRunning = useAuiState(s => s.thread.isRunning)
+  const {
+    anchorHeightRef,
+    applyRestoreRef,
+    autoGrowPagesRef,
+    cancelRestoreRef,
+    clearanceRef,
+    isRunningRef,
+    jumpRestoreRef,
+    loadSettledRef,
+    loadTargetRef,
+    restoreFromBottomRef,
+    restoreGrowTick,
+    setRestoreGrowTick,
+    settleActiveRef,
+    settleKeyRef,
+    windowCommitRef,
+    windowRequestRef
+  } = useThreadRestoreLedger(isRunning, sessionKey)
   const { smoothJumpRef, startJump } = useThreadJumpStarter({ hold, jumpRestoreRef, scrollToBottomUnlessSelecting })
   const requestToLatest = useThreadJumpToLatest({ isHistorical, returnToLatest, startJump, stopScroll })
-  const isRunning = useAuiState(s => s.thread.isRunning)
-  // Read by the resize-pin callback so a turn boundary doesn't rebuild its
-  // scroll listener and ResizeObserver.
-  const isRunningRef = useRef(isRunning)
-  isRunningRef.current = isRunning
-  const clearanceRef = useRef<HTMLDivElement>(null)
-  // Session the settle loop last armed for, so a re-arm within the same load
-  // is distinguishable from a switch to a different transcript.
-  const settleKeyRef = useRef(sessionKey)
 
   // Record where the view should land once a prepend has grown the content,
   // measured from the BOTTOM so the added height doesn't invalidate it. A
@@ -1208,24 +1192,11 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
     stick
   })
 
-  // Persist the live position on app close, so a reading position survives a
-  // quit without a session switch (the switch cleanup below only runs on
-  // committed switches). Guarded by the same restored-content gate AND the
-  // settled gate — a close mid-settle must not persist transient clamped
-  // metrics.
-  useEffect(() => {
-    const storageKey = scrollStorageKey
-
-    const flush = () => {
-      if (sessionKey && loadSettledRef.current && restoredContentKeyRef.current === sessionKey) {
-        saveThreadScrollPosition(sessionKey, liveScrollStateRef.current, storageKey)
-      }
-    }
-
-    window.addEventListener('beforeunload', flush)
-
-    return () => window.removeEventListener('beforeunload', flush)
-  }, [scrollStorageKey, sessionKey])
+  usePersistReadingPositionOnClose(sessionKey, scrollStorageKey, {
+    liveScrollStateRef,
+    loadSettledRef,
+    restoredContentKeyRef
+  })
 
   // Reset the cap and restore the remembered scroll state on mount + every
   // session switch (messages swap in place on a long-lived runtime, so
@@ -1283,20 +1254,10 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
 
     restoredContentKeyRef.current = plan.gate
 
-    // Record only states that were actually shown under this key: the gate
-    // equals this closure's sessionKey exactly when this instance restored
-    // content (cleanups run before the next instance's effect, so a later
-    // cold-switch instance clearing the ref can't spoof it). An
-    // empty-transcript instance still holds the PREVIOUS session's live state,
-    // which must not be filed under this key. And only SETTLED states: mid-
-    // settle the ref holds transient clamped metrics (the loop writing targets
-    // into a still-arriving transcript), and persisting those would corrupt
-    // the session's real reading position.
-    const record = () => {
-      if (sessionKey && loadSettledRef.current && restoredContentKeyRef.current === sessionKey) {
-        saveThreadScrollPosition(sessionKey, liveScrollStateRef.current, storageKey)
-      }
-    }
+    // Record only states that were actually shown under this key — see
+    // recordSettledReadingPosition for the two gates.
+    const record = () =>
+      recordSettledReadingPosition(sessionKey, storageKey, { liveScrollStateRef, loadSettledRef, restoredContentKeyRef })
 
     if (plan.cold) {
       // Cold switch: transcript not landed yet (or emptied for a reload). The

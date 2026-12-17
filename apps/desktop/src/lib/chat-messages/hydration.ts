@@ -6,6 +6,7 @@ import {
   unquoteReferenceValue,
   unwrapReferenceValue
 } from '@/components/assistant-ui/reference-kinds'
+import { CODEX_SUBAGENT_ACTIVITY_TOOL, splitLegacyCodexSubagentActivity } from '@/lib/codex-subagent-activity'
 import { extractImageRefs } from '@/lib/embedded-images'
 import { parseErrorSurface } from '@/lib/error-surface'
 import { dedupeGeneratedImageEchoesInParts } from '@/lib/generated-images'
@@ -15,7 +16,6 @@ import { isTodoToolName } from '@/lib/todos'
 import type { MessageReaction, SessionMessage } from '@/types/hermes'
 
 import { startsHiddenTurn } from './hidden-turn'
-import { CODEX_SUBAGENT_ACTIVITY_TOOL, splitLegacyCodexSubagentActivity } from '@/lib/codex-subagent-activity'
 import { nativeRowKey, nativeRowMessageId } from './native-row-id'
 import {
   assistantTextPart,
@@ -649,6 +649,126 @@ function legacyActivityParts(reply: string, timestamp: number | undefined): Chat
   })
 }
 
+/** The words one stored row shows: the role it paints as, its transcript text, and the
+ *  attachment refs its bubble lists below the body instead of inside it. */
+interface StoredRowText {
+  content: unknown
+  displayContent: string | null
+  displayRole: SessionMessage['role']
+  extractedAttachmentRefs: string[] | undefined
+  rawDisplayContent: string | null
+}
+
+function storedRowText(message: SessionMessage): StoredRowText {
+  const content =
+    message.display_content !== undefined
+      ? message.display_content
+      : message.content || message.text || message.context || message.name
+
+  const rawDisplayContent = transcriptContent(
+    message.display_kind,
+    message.role,
+    timelineDisplayContent(message, displayContentForMessage(message.role, content))
+  )
+
+  const displayRole = isMachineNotice(message.display_kind) ? 'system' : message.role
+
+  // Persisted user turns carry `@image:<path>` directive lines inline in
+  // the text (see tui_gateway/server.py's persist-time rewrite). The
+  // read-only bubble clamps its body to ~2 lines, and a large inline image
+  // thumbnail pushes any caption text below the clamp's visible area — so
+  // pull image refs out into `attachmentRefs` (same shape the local
+  // optimistic composer already uses) and render them via the dedicated
+  // attachments row below the bubble instead. The leading `@file:` block
+  // (attached files, large pastes) moves there too, for the same parity.
+  const userRefs = displayRole === 'user' && rawDisplayContent ? userTurnAttachmentRefs(rawDisplayContent) : null
+
+  return {
+    content,
+    displayContent: userRefs ? userRefs.text : rawDisplayContent,
+    displayRole,
+    extractedAttachmentRefs: userRefs?.refs,
+    rawDisplayContent
+  }
+}
+
+/** The reply a stored row carries, split from the public commentary that is not that reply. */
+interface StoredRowReply {
+  commentary: string[]
+  commentaryIsReply: boolean
+  reply: string | null | undefined
+}
+
+function storedRowReply(message: SessionMessage, text: StoredRowText): StoredRowReply {
+  const codexText =
+    text.displayRole === 'assistant' && message.display_kind !== 'hidden' ? codexMessageItemText(message) : null
+
+  const commentary = codexText?.commentary ?? []
+
+  const reply = message.display_content !== undefined ? text.displayContent : text.displayContent || codexText?.reply
+
+  // Some providers also persist the joined commentary as canonical content.
+  // Keep that authoritative copy once, without treating unrelated final text
+  // as a reason to discard the earlier public messages.
+  const normalized = (value: string) => renderMediaTags(value).replace(/\s+/g, ' ').trim()
+
+  const commentaryIsReply = Boolean(
+    reply && commentary.length && normalized(commentary.join('\n\n')) === normalized(reply)
+  )
+
+  return { commentary, commentaryIsReply, reply }
+}
+
+/** The parts a stored row renders as, plus the row identity the fold and the cards need. */
+interface StoredRowParts {
+  durableComplete: boolean | undefined
+  parts: ChatMessagePart[]
+  rowId: number | undefined
+}
+
+function storedRowParts(message: SessionMessage, text: StoredRowText, replyText: StoredRowReply): StoredRowParts {
+  const parts: ChatMessagePart[] = []
+  const rowId = storedRowId(message)
+  const sourceHasTools = Array.isArray(message.tool_calls) && message.tool_calls.length > 0
+  const durableComplete = sourceHasTools ? false : rowId !== undefined ? true : undefined
+
+  const rawReasoning =
+    message.reasoning || message.reasoning_content || reasoningTextFromDetails(message.reasoning_details)
+
+  // The gateway passes stored reasoning through as it was written, so it is made text here.
+  const reasoning = textFromUnknown(
+    message.display_reasoning !== undefined ? message.display_reasoning : rawReasoning
+  )
+
+  if (reasoning && message.role === 'assistant') {
+    parts.push(reasoningPart(reasoning, message.timestamp))
+  }
+
+  if (!replyText.commentaryIsReply) {
+    parts.push(...replyText.commentary.map(line => assistantTextPart(line, message.timestamp)))
+  }
+
+  if (replyText.reply) {
+    parts.push(
+      text.displayRole === 'assistant'
+        ? assistantTextPart(replyText.reply, message.timestamp)
+        : textPart(replyText.reply, message.timestamp)
+    )
+  }
+
+  if (message.role === 'assistant' && Array.isArray(message.tool_calls)) {
+    parts.push(
+      ...message.tool_calls.map((call, callIndex) =>
+        toolPartFromStoredCall(call, callIndex, message.timestamp, message.tool_call_labels)
+      )
+    )
+  }
+
+  stampSourceRow(parts, message, rowId)
+
+  return { durableComplete, parts, rowId }
+}
+
 export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
   const result: ChatMessage[] = []
   let pendingToolParts: ChatMessagePart[] = []
@@ -896,82 +1016,11 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
       return
     }
 
-    const content =
-      message.display_content !== undefined
-        ? message.display_content
-        : message.content || message.text || message.context || message.name
-
-    const rawDisplayContent = transcriptContent(
-      message.display_kind,
-      message.role,
-      timelineDisplayContent(message, displayContentForMessage(message.role, content))
-    )
-
-    const displayRole = isMachineNotice(message.display_kind) ? 'system' : message.role
-
-    // Persisted user turns carry `@image:<path>` directive lines inline in
-    // the text (see tui_gateway/server.py's persist-time rewrite). The
-    // read-only bubble clamps its body to ~2 lines, and a large inline image
-    // thumbnail pushes any caption text below the clamp's visible area — so
-    // pull image refs out into `attachmentRefs` (same shape the local
-    // optimistic composer already uses) and render them via the dedicated
-    // attachments row below the bubble instead. The leading `@file:` block
-    // (attached files, large pastes) moves there too, for the same parity.
-    const userRefs = displayRole === 'user' && rawDisplayContent ? userTurnAttachmentRefs(rawDisplayContent) : null
-    const displayContent = userRefs ? userRefs.text : rawDisplayContent
-    const extractedAttachmentRefs = userRefs?.refs
-
-    const parts: ChatMessagePart[] = []
-    const rowId = storedRowId(message)
-    const sourceHasTools = Array.isArray(message.tool_calls) && message.tool_calls.length > 0
-    const durableComplete = sourceHasTools ? false : rowId !== undefined ? true : undefined
-
-    const codexText =
-      displayRole === 'assistant' && message.display_kind !== 'hidden' ? codexMessageItemText(message) : null
-
-    const commentary = codexText?.commentary ?? []
-
-    const rawReasoning =
-      message.reasoning || message.reasoning_content || reasoningTextFromDetails(message.reasoning_details)
-
-    // The gateway passes stored reasoning through as it was written, so it is made text here.
-    const reasoning = textFromUnknown(
-      message.display_reasoning !== undefined ? message.display_reasoning : rawReasoning
-    )
-
-    if (reasoning && message.role === 'assistant') {
-      parts.push(reasoningPart(reasoning, message.timestamp))
-    }
-
-    const reply = message.display_content !== undefined ? displayContent : displayContent || codexText?.reply
-    // Some providers also persist the joined commentary as canonical content.
-    // Keep that authoritative copy once, without treating unrelated final text
-    // as a reason to discard the earlier public messages.
-    const normalized = (value: string) => renderMediaTags(value).replace(/\s+/g, ' ').trim()
-
-    const commentaryIsReply = Boolean(
-      reply && commentary.length && normalized(commentary.join('\n\n')) === normalized(reply)
-    )
-
-    if (!commentaryIsReply) {
-      parts.push(...commentary.map(text => assistantTextPart(text, message.timestamp)))
-    }
-
-    if (reply) {
-      parts.push(
-        displayRole === 'assistant' ? assistantTextPart(reply, message.timestamp) : textPart(reply, message.timestamp)
-      )
-    }
-
-    if (message.role === 'assistant' && Array.isArray(message.tool_calls)) {
-      parts.push(
-        ...message.tool_calls.map((call, callIndex) =>
-          toolPartFromStoredCall(call, callIndex, message.timestamp, message.tool_call_labels)
-        )
-      )
-    }
-
-    stampSourceRow(parts, message, rowId)
+    const text = storedRowText(message)
+    const replyText = storedRowReply(message, text)
+    const { durableComplete, parts, rowId } = storedRowParts(message, text, replyText)
+    const { content, displayRole, extractedAttachmentRefs, rawDisplayContent } = text
+    const { reply } = replyText
 
     if (!parts.length && !extractedAttachmentRefs?.length) {
       if (message.role === 'assistant') {

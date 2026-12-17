@@ -872,6 +872,78 @@ export function clearLatestSessionMessagesPrefetch(): void {
   latestMessagesPrefetch.clear()
 }
 
+/**
+ * Join a coalesced click-prefetch read at `prefetchKey`: an in-flight entry is
+ * shared with whoever joins it, and a settled click-time seed is adopted exactly
+ * once. `undefined` means nothing may be reused and the caller goes to the
+ * network.
+ */
+function joinLatestMessagesPrefetch(
+  prefetchKey: string,
+  handoff: 'consume' | 'seed' | undefined
+): Promise<SessionMessagesResponse> | undefined {
+  pruneLatestMessagesPrefetch(Date.now())
+
+  const cached = latestMessagesPrefetch.get(prefetchKey)
+
+  if (!cached) {
+    return undefined
+  }
+
+  if (!cached.settled) {
+    // Even an in-flight join consumes the seed: once this promise settles
+    // the entry must disappear, so a later read goes to the network.
+    if (handoff === 'consume') {
+      cached.handoff = false
+    }
+
+    return cached.promise
+  }
+
+  if (handoff === 'consume' && cached.handoff) {
+    latestMessagesPrefetch.delete(prefetchKey)
+
+    return cached.promise
+  }
+
+  return undefined
+}
+
+/** Record a fresh read so a later click at the same owner can join or adopt it. */
+function rememberLatestMessagesPrefetch(
+  prefetchKey: string,
+  handoff: 'consume' | 'seed' | undefined,
+  request: Promise<SessionMessagesResponse>
+): void {
+  const entry: LatestMessagesPrefetchEntry = {
+    at: Date.now(),
+    handoff: handoff === 'seed',
+    promise: request,
+    settled: false
+  }
+
+  latestMessagesPrefetch.set(prefetchKey, entry)
+  pruneLatestMessagesPrefetch(entry.at)
+
+  request.then(
+    () => {
+      // Only a click-time handoff stays adoptable after settling; a normal
+      // read must never be served stale to the next sequential caller.
+      entry.settled = true
+      entry.at = Date.now()
+
+      if (!entry.handoff && latestMessagesPrefetch.get(prefetchKey)?.promise === request) {
+        latestMessagesPrefetch.delete(prefetchKey)
+      }
+    },
+    () => {
+      if (latestMessagesPrefetch.get(prefetchKey)?.promise === request) {
+        latestMessagesPrefetch.delete(prefetchKey)
+      }
+    }
+  )
+}
+
 export async function getLatestSessionMessages(
   id: string,
   profile?: ProfileScope,
@@ -931,27 +1003,10 @@ export async function getLatestSessionMessages(
   }
 
   if (prefetchKey) {
-    const now = Date.now()
-    pruneLatestMessagesPrefetch(now)
+    const joined = joinLatestMessagesPrefetch(prefetchKey, handoff)
 
-    const cached = latestMessagesPrefetch.get(prefetchKey)
-
-    if (cached) {
-      if (!cached.settled) {
-        // Even an in-flight join consumes the seed: once this promise settles
-        // the entry must disappear, so a later read goes to the network.
-        if (handoff === 'consume') {
-          cached.handoff = false
-        }
-
-        return cached.promise
-      }
-
-      if (handoff === 'consume' && cached.handoff) {
-        latestMessagesPrefetch.delete(prefetchKey)
-
-        return cached.promise
-      }
+    if (joined) {
+      return joined
     }
   }
 
@@ -1008,33 +1063,7 @@ export async function getLatestSessionMessages(
     return request
   }
 
-  const entry: LatestMessagesPrefetchEntry = {
-    at: Date.now(),
-    handoff: handoff === 'seed',
-    promise: request,
-    settled: false
-  }
-
-  latestMessagesPrefetch.set(prefetchKey, entry)
-  pruneLatestMessagesPrefetch(entry.at)
-
-  request.then(
-    () => {
-      // Only a click-time handoff stays adoptable after settling; a normal
-      // read must never be served stale to the next sequential caller.
-      entry.settled = true
-      entry.at = Date.now()
-
-      if (!entry.handoff && latestMessagesPrefetch.get(prefetchKey)?.promise === request) {
-        latestMessagesPrefetch.delete(prefetchKey)
-      }
-    },
-    () => {
-      if (latestMessagesPrefetch.get(prefetchKey)?.promise === request) {
-        latestMessagesPrefetch.delete(prefetchKey)
-      }
-    }
-  )
+  rememberLatestMessagesPrefetch(prefetchKey, handoff, request)
 
   return request
 }
