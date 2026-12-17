@@ -10,7 +10,7 @@ The `mistral-vibe-acp` model-provider plugin turns a local Mistral Vibe 3.2.1 in
 
 This is not the same provider as the catalog's [`mistral-acp`](https://github.com/Thorballer/hermes-mistral-acp) plugin. That one runs Vibe 2.24.5 as an ACP agent; this one calls Vibe 3.2.1's structured `execute_completion` API as pure inference.
 
-:::warning Third-party, unofficial provider
+:::warning[Third-party, unofficial provider]
 The plugin is not bundled with Hermes and is not affiliated with Mistral. It depends on private Vibe 3.2.1 APIs and is gated to exactly that version. Subscription coverage of this use is not guaranteed and may bill as pay-as-you-go; verify billing with Mistral before relying on a specific subscription bucket.
 :::
 
@@ -28,7 +28,7 @@ Model providers are plugin kinds with their own discovery path. The provider is 
 hermes plugins install <owner>/hermes-mistral-vibe-acp
 ```
 
-:::note Installing the reviewed package before the catalog entry lands
+:::note[Installing the reviewed package before the catalog entry lands]
 The standalone repository is not published yet. The reviewed package is preserved on the
 `provider/mistral-vibe-acp-port` branch of the fork at commit
 `6e8af88921ed603ffe28cb0a00dc5ea3e8c38555` (the branch tip); install exactly that commit:
