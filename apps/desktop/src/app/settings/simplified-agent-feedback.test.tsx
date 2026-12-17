@@ -66,7 +66,9 @@ it('restores the original sidebar immediately and accepts one optional reason in
   const feedback = screen.getByRole('combobox', { name: 'Why switch back? (optional)' })
   fireEvent.keyDown(feedback, { key: 'ArrowDown' })
   fireEvent.click(await screen.findByRole('option', { name: 'I prefer the classic interface' }))
-  expect(screen.getByRole('status').textContent).toContain('Thanks')
+  // The Appearance page also mounts the terminal size slider, whose <output> is role="status";
+  // the acknowledgement is still announced inline, so look for it among the live regions.
+  expect(screen.getAllByRole('status').map(node => node.textContent ?? '').join('\n')).toContain('Thanks')
   expect(screen.queryByRole('combobox', { name: 'Why switch back? (optional)' })).toBeNull()
   await vi.waitFor(() =>
     expect(request).toHaveBeenCalledWith('shared_metrics.desktop_dislike', {
