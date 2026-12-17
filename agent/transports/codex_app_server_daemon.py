@@ -460,7 +460,7 @@ def resolve_probe_codex_home(codex_home: Optional[str] = None) -> Optional[Path]
         return Path(explicit).expanduser()
     try:
         from hermes_constants import get_hermes_home
-        from tools.environments.local import _is_routed_home
+        from terminal_backends.local import _is_routed_home
 
         routed = _is_routed_home(get_hermes_home())
     except Exception:  # pragma: no cover - launch-scope resolution must not block probing
