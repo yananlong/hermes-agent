@@ -158,6 +158,18 @@ vi.mock('@/i18n', () => ({
   })
 }))
 vi.mock('@/app/open-session', () => ({ openSession: vi.fn() }))
+const clipboardMocks = vi.hoisted(() => ({ writeClipboardText: vi.fn(() => Promise.resolve()) }))
+
+const browserTransportMocks = vi.hoisted(() => ({
+  browserApi: vi.fn(() => Promise.resolve({ hermes_home: '/home/apps/.hermes', shells: { bash: true, zsh: true } })),
+  browserBootstrap: vi.fn(() => ({ authRequired: true, basePath: '', privateSession: false, token: '' }))
+}))
+
+const sessionOwnerMocks = vi.hoisted(() => ({
+  get: vi.fn((): Array<{ connectionId: string; profile: string }> => [])
+}))
+vi.mock('@/lib/clipboard', () => clipboardMocks)
+vi.mock('@/lib/browser-transport', () => browserTransportMocks)
 vi.mock('@/lib/haptics', () => ({ triggerHaptic: vi.fn() }))
 vi.mock('@/lib/profile-color', () => ({ PROFILE_SWATCHES: [] }))
 vi.mock('@/lib/session-export', () => ({ exportSession: vi.fn() }))

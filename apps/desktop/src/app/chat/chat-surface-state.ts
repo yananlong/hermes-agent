@@ -9,7 +9,7 @@ interface ShowChatBarOptions {
   /** True when the surface's session is a linked foreign (Codex / Claude /
    *  Mistral) pointer row: the transcript is read-only, so there is nothing
    *  to compose into. */
-  linkedReadOnly: boolean
+  linkedReadOnly?: boolean
   resumeExhausted: boolean
 }
 
@@ -21,7 +21,7 @@ interface ShowChatBarOptions {
 // owns the transcript (there is nothing here to append to). A chat switch keeps
 // it: the docked bar must not unmount and pop back in while the next transcript
 // loads — that was the HADESK-620 flicker.
-export function useShowChatBar({ linkedReadOnly, resumeExhausted }: ShowChatBarOptions): boolean {
+export function useShowChatBar({ linkedReadOnly = false, resumeExhausted }: ShowChatBarOptions): boolean {
   const signedOut = useStore($webappSignedOut)
 
   return !(resumeExhausted || signedOut || isWatchWindow() || linkedReadOnly)

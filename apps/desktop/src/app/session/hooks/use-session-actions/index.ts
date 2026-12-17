@@ -1257,6 +1257,7 @@ export function useSessionActions({
       // below; the fast path re-proves it against the resolved owner before
       // binding. An unproven warm cache can be a compressed runtime tail, so it
       // keeps the loader (#73646).
+      const foregroundIsTarget = warmAtEntry !== null && warmAtEntry.runtimeId === activeSessionIdRef.current
       if (warmAtEntry && !foregroundIsTarget && listedStored) {
         const entryProvenance = createPersistedDisplayTranscriptProvenance({
           lineageRootId: listedStored._lineage_root_id ?? null,

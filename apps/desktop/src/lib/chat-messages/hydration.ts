@@ -15,6 +15,7 @@ import { isTodoToolName } from '@/lib/todos'
 import type { MessageReaction, SessionMessage } from '@/types/hermes'
 
 import { startsHiddenTurn } from './hidden-turn'
+import { CODEX_SUBAGENT_ACTIVITY_TOOL, splitLegacyCodexSubagentActivity } from '@/lib/codex-subagent-activity'
 import { nativeRowKey, nativeRowMessageId } from './native-row-id'
 import {
   assistantTextPart,
@@ -996,6 +997,7 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
     }
 
     let pendingAbsorbedRows = 0
+
     let foldedId: string | undefined
 
     // A machine notice stored as an assistant row (the failed-turn boundary) is
@@ -1044,12 +1046,7 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
     const reactions = messageReactions(message.display_metadata)
 
     const contentRefused = contentRefusedField(message)
-    const nativeRowIds = [
-      ...new Set([
-        ...pendingAbsorbedNativeRowIds,
-        ...(message.codex_native_row_id ? [nativeRowKey(message.codex_native_row_id)] : [])
-      ])
-    ]
+    const nativeRowIds = message.codex_native_row_id ? [nativeRowKey(message.codex_native_row_id)] : []
     const messageId = nativeRowIds.length
       ? nativeRowMessageId(nativeRowIds[0])
       : `${message.timestamp || Date.now()}-${index}-${displayRole}`

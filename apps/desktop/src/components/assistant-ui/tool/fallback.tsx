@@ -177,7 +177,8 @@ function ToolEntryDiff({ isFileEdit, view }: { isFileEdit: boolean; view: ToolVi
 function ToolPayloadDisclosure({
   args,
   codexNative = false,
-  maxChars
+  maxChars,
+  result
 }: {
   args: unknown
   codexNative?: boolean
@@ -1002,6 +1003,7 @@ function ToolEntryBody({
   toolViewMode,
   view
 }: ToolEntryBodyProps) {
+  const codexNative = isCodexNativeToolCall(part)
   const hasCopyableOutput = typeof copyAction.text === 'function' || Boolean(copyAction.text)
 
   return (
@@ -1058,7 +1060,7 @@ function ToolEntryBody({
       {showPayload && (
         <ToolPayloadDisclosure
           args={part.args}
-          codexNative={isCodexNativeToolCall(part)}
+          codexNative={codexNative}
           maxChars={maxRenderChars}
           result={part.result}
         />

@@ -759,7 +759,7 @@ const ChatViewContent = memo(function ChatViewContent({
   const showChatBar = useShowChatBar({
     // Read-only is the FALLBACK: a linked thread keeps its hidden composer until the host says a
     // send would append to the native thread there.
-    linkedReadOnly: Boolean(linkedAgent) && !linkedAppendable,
+    linkedReadOnly: linked.linkedReadOnly,
     resumeExhausted
   })
 
