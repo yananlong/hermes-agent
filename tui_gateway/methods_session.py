@@ -7,6 +7,7 @@ server.py the same way (tests monkeypatching ``server.X`` still intercept)."""
 import contextlib
 
 from .method_ctx import HandlerRegistry, bind_module
+from .pet_sheet import _pet_kitty_cells as _pet_kitty_cells_payload
 from .resume import child_history as _resume_child_history
 from .resume import read_with_retry as _resume_read_with_retry
 from .resume import read_history as _resume_read_history
@@ -1422,24 +1423,6 @@ def _(rid, params: dict) -> dict:
                      "spritesheetRevision": _pet_sheet_revision(pet.spritesheet)})
 
 
-def _pet_kitty_cells(pet, pet_cfg: dict, state: str, scale: float, terminal: str) -> dict | None:
-    """kitty payload for a TTY that speaks it; only kitty is grid-safe in Ink. ``auto`` trusts the client's *terminal*."""
-    from agent.pet import constants, render
-    from agent.terminal_image import kitty_color_hex
-    configured = str(pet_cfg.get("render_mode", "auto") or "auto").lower()
-    if (terminal if configured in ("", "auto") else configured) != "kitty":
-        return None
-    image_id = render.kitty_image_id(pet.slug)
-    # kitty sizes from scaled pixels, so unicode_cols is moot here.
-    payload = render.PetRenderer(str(pet.spritesheet), mode="kitty", scale=scale).kitty_payload(state, image_id=image_id)
-    if not payload:
-        return None
-    return {"graphics": "kitty", "imageId": image_id, "color": kitty_color_hex(image_id),
-            "cols": payload["cols"], "rows": payload["rows"], "placeholder": payload["placeholder"],
-            "frames": payload["frames"], "frameMs": constants.LOOP_MS / max(1, len(payload["frames"]) or 1),
-            "scale": scale}
-
-
 @_pet_method("pet.cells", fail_open=_PET_OFF)
 def _(rid, params: dict) -> dict:
     """Half-block cell frames (``[tr,tg,tb,ta, br,bg,bb,ba]``) for one pet ``state``; ``cols``, ``graphics``."""
@@ -1455,7 +1438,7 @@ def _(rid, params: dict) -> dict:
     scale = float(pet_cfg.get("scale", constants.DEFAULT_SCALE) or constants.DEFAULT_SCALE)
     cols = int(params.get("cols") or 0) or constants.resolve_cols(scale, pet_cfg.get("unicode_cols", 0))
     base = {"enabled": True, "slug": pet.slug, "displayName": pet.display_name, "state": state}
-    if params.get("graphics") and (kitty := _pet_kitty_cells(pet, pet_cfg, state, scale, str(params.get("terminal")))):
+    if params.get("graphics") and (kitty := _pet_kitty_cells_payload(pet, pet_cfg, state, scale, str(params.get("terminal")))):
         return _ok(rid, {**base, **kitty})
     renderer = PetRenderer(str(pet.spritesheet), mode="unicode", scale=scale, unicode_cols=cols)
     count = renderer.frame_count(state) or 1
