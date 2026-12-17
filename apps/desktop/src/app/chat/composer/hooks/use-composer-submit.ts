@@ -28,6 +28,7 @@ import { isReplyPaused, useReplyPaused } from '@/store/paused-replies'
 import { hasBlockingPromptRequest } from '@/store/prompts'
 import { $setupGuideOnboarding } from '@/store/shell-policy'
 
+import { composerMarkdownText } from '../composer-lists'
 import { cloneAttachments, type QueueEditState } from '../composer-utils'
 import { onComposerSubmitRequest } from '../focus'
 import { pathifyRefs } from '../path-refs'
@@ -52,10 +53,14 @@ const refusesExternalSubmit = (inputDisabled: boolean, backendTransition: Backen
 // saved it there; that draft is not the sent one and stays.
 function stashStillHoldsSent(scope: string | null, text: string, attachments: ComposerAttachment[]): boolean {
   const stashed = takeSessionDraft(scope)
+  // The draft keeps the composer's `• ` bullets; the sent text carries the
+  // Markdown `- ` form it left through (both pathified and not).
+  const sent = (draft: string) =>
+    draft === text || pathifyRefs(draft) === text || composerMarkdownText(pathifyRefs(draft)) === text
 
   return (
-    (stashed.text === text || pathifyRefs(stashed.text) === text) &&
-    stashed.attachments.every(attachment => attachments.some(sent => sameOccurrence(sent, attachment)))
+    sent(stashed.text) &&
+    stashed.attachments.every(attachment => attachments.some(sentAttachment => sameOccurrence(sentAttachment, attachment)))
   )
 }
 
@@ -591,8 +596,9 @@ export function useComposerSubmit({
 
     // A path that never got its committing space (`@apps/desktop/` left by a Tab
     // descend, then Enter) is still the reference the user picked — promote it
-    // on the way out so it attaches instead of submitting as inert text.
-    return pathifyRefs(draftRef.current)
+    // on the way out so it attaches instead of submitting as inert text. The
+    // composer's bullets leave as Markdown `- `, the form the model reads.
+    return composerMarkdownText(pathifyRefs(draftRef.current))
   }
 
   const submitDraft = () => {
@@ -695,7 +701,8 @@ export function useComposerSubmit({
   // active model request with its displayed context or waits for the current
   // tool boundary. If the turn already ended, queue the words instead.
   const steerDraft = (mode: 'interrupt' | 'steer' = 'interrupt') => {
-    const text = draftRef.current.trim()
+    // A list steered mid-turn leaves as Markdown bullets, like a send.
+    const text = composerMarkdownText(draftRef.current).trim()
     // The Steer action on a restored send: queued under its id like a busy Enter (see queueRetry).
     const retry = attachments.length ? undefined : takeDraftRetry?.(draftRef.current, [])
 

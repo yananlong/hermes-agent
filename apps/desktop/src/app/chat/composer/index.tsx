@@ -46,6 +46,7 @@ import { deriveBusySubmitState } from './busy-submit-state'
 import { ComposerDockGlow, ComposerPopoutChrome, QueuedEditBanner } from './chat-bar-parts'
 import { ComposerCodingStatus } from './coding-status'
 import { useCompactControlsSheet } from './compact-controls-sheet'
+import { applyComposerListEnter, composerListMarkerOnSpace } from './composer-lists'
 import { ComposerTopSlot } from './composer-top-slot'
 import {
   acceptsTriggerCompletion,
@@ -1011,7 +1012,19 @@ export function ChatBar({
     // that immediately returned false. One snapshot now covers the pair: the
     // URL attempt does not mutate on its false path, so the same pre-edit state
     // is still valid when the path attempt runs.
-    if (event.key === ' ' && withUndoPoint(() => chipTypedUrlOnSpace(event) || chipTypedPathOnSpace(event))) {
+    // A typed list marker at the start of a line opens a bullet: `- `, `* `
+    // and `+ ` become the composer's `• ` (serialized back to `- ` on send).
+    // It runs before the chip-on-space pair because a bare marker line can
+    // never be a URL or a path, and the pair records its own undo point.
+    if (
+      event.key === ' ' &&
+      withUndoPoint(
+        () =>
+          composerListMarkerOnSpace(event.currentTarget) ||
+          chipTypedUrlOnSpace(event) ||
+          chipTypedPathOnSpace(event)
+      )
+    ) {
       event.preventDefault()
       flushEditorToDraft(event.currentTarget)
 
@@ -1246,6 +1259,16 @@ export function ChatBar({
       const hasLivePayload = editorText.trim().length > 0 || attachments.length > 0
 
       if (enterLocked(disabled, replyPaused)) {
+        return
+      }
+
+      // Enter inside a list item edits the list instead of sending: it opens
+      // the next item (same marker, numbered lists increment) or leaves an
+      // empty one. Cmd/Ctrl+Enter still queues, and the Send button still
+      // sends while the caret is in a list — the Codex composer's rule.
+      if (applyComposerListEnter(event.currentTarget, event.repeat, recordUndoPoint)) {
+        flushEditorToDraft(event.currentTarget)
+
         return
       }
 
