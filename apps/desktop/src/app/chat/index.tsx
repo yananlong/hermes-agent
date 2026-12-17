@@ -27,17 +27,13 @@ import { useStoreSelector } from '@/lib/use-session-slice'
 import { cn } from '@/lib/utils'
 import type { VoiceAside } from '@/lib/voice-aside'
 import { parkQueuedPrompts } from '@/store/composer-queue'
-import { $introSplash } from '@/store/intro-splash'
-import { $activeGatewayProfile, $gatewaySwapTarget, $hydrationSyncProfile } from '@/store/profile'
+import { $activeGatewayProfile, $hydrationSyncProfile } from '@/store/profile'
 import { $profileSwitchFailure } from '@/store/profile-switch-state'
 import {
   $connection,
   $contextSuggestions,
   $freshDraftKey,
-  $freshDraftReady,
   $gatewayState,
-  $introPersonality,
-  $introSeed,
   $resumeExhaustedSessionId,
   $sessions,
   getSessionOwnerHint,
@@ -49,11 +45,9 @@ import type { SessionOwnerRoute } from '@/store/session-request-router'
 import { $sessionStates, sessionTileDelegate } from '@/store/session-states'
 import { usePortalShell } from '@/store/shell-variant'
 import { $transcriptTailBySessionId, transcriptTailState } from '@/store/transcript-tail'
-import { isAuxiliaryWindow } from '@/store/windows'
 import type { SessionInfo } from '@/types/hermes'
 
 import { ChatDiscovery } from '../discovery/chat-discovery'
-import { useIntroUnlessHeld } from '../discovery/held-exchange'
 import { primaryRouteSelectedSessionId, routeSessionId } from '../routes'
 import { agentDisplayName, continueReason, isLinkedThreadWritable } from '../session-import/capability'
 import { useHostCapability } from '../session-import/use-host-capability'
@@ -76,20 +70,25 @@ import { useHistoryWindow } from './history-window'
 import { type DroppedFile } from './hooks/use-composer-actions'
 import { useComposerScopeMigration } from './hooks/use-composer-scope-migration'
 import { useConversationFileDrop } from './hooks/use-conversation-file-drop'
-import { shouldShowIntro } from './intro-visibility'
-import { useChatLanding, useClassicIntro, useComposerLanding } from './landing'
+import { useClassicIntro } from './landing'
 import { ResumeExhaustedOverlay } from './resume-exhausted-overlay'
-import { isRouteSessionMismatch, routeOwnerForPrimarySession } from './route-session-state'
+import { routeOwnerForPrimarySession } from './route-session-state'
 import { useRuntimeMessageRepository } from './runtime-repository'
 import { ScrollToBottomButton } from './scroll-to-bottom-button'
 import { useSessionView } from './session-view'
+import { useChatSurfacePresentation } from './surface-presentation'
 import { routedSessionIsLoading, threadLoadingState } from './thread-loading'
 import {
   backfillOlderTranscriptPage,
   mergeOlderTranscriptPage,
   transcriptBackfillAvailable
 } from './transcript-backfill'
-import { advanceSessionTranscriptWindow, type SessionWindowMemo } from './transcript-window'
+import {
+  advanceSessionTranscriptWindow,
+  type SessionWindowMemo,
+  transcriptMessages,
+  transcriptWindowReach
+} from './transcript-window'
 import { useChatAgentScope } from './use-chat-agent-scope'
 import { useChatBarState } from './use-chat-bar-state'
 import { chatOwnerRoute } from './use-chat-owner'
@@ -298,7 +297,7 @@ export function ChatRuntimeBoundary({
     return next.window
   }, [messages, windowPages])
 
-  const currentMessages = history.page?.messages ?? windowedMessages
+  const currentMessages = transcriptMessages(history.page, windowedMessages)
   const paintedMessages = usePaintedMessages(currentMessages, messages, runtimeId)
   // Release the store's paged-through history (persisted rows older than the
   // window) instead of retaining it for the window's lifetime (#77311). A
@@ -380,8 +379,9 @@ export function ChatRuntimeBoundary({
   // and the around window reports whether rows precede it. Reading that as
   // "nothing earlier" (the live-tail flags) retired every way back — the rail
   // still names older marks, so the entry point must stay live here too.
-  const olderAvailable = history.page ? history.page.olderAvailable : windowed || restBackfillAvailable
-  const isHistorical = Boolean(history.page)
+  const { isHistorical, newerAvailable, olderAvailable } = transcriptWindowReach(
+    history.page, windowed, restBackfillAvailable
+  )
   const freeLimit = useFreePlanLimitOwner({
     messages, busy, isHistorical,
     sessionId: runtimeId,
@@ -389,7 +389,6 @@ export function ChatRuntimeBoundary({
     view,
     reload: onReload
   })
-  const newerAvailable = history.page?.newerAvailable ?? false
   const { revealNewer, revealRow, returnToLatest } = history
   const historicalMessages = history.page?.messages
 
@@ -615,10 +614,6 @@ const ChatViewContent = memo(function ChatViewContent({
   const { classicPrimary, guideStarted, introHoldsThread } = useClassicIntro(isPrimary)
   const activeSessionId = useStore(view.$runtimeId)
 
-  const transcriptStoredSessionId = useStoreSelector($sessionStates, states =>
-    activeSessionId ? (states[activeSessionId]?.storedSessionId ?? null) : null
-  )
-
   const selectedSessionId = useStore(view.$storedId)
   const setupChat = useSetupChatView()
   // Multi-pane dimming: only the focused surface paints at full strength, so
@@ -642,17 +637,11 @@ const ChatViewContent = memo(function ChatViewContent({
   const currentCwd = useStore(view.$cwd)
   const currentModel = useStore(view.$model)
   const currentProvider = useStore(view.$provider)
-  const freshDraftReady = useStore($freshDraftReady)
   const freshDraftKey = useStore($freshDraftKey)
-  const gatewayState = useStore($gatewayState)
-  const gatewaySwapTarget = useStore($gatewaySwapTarget)
   const hydrationSyncProfile = useStore($hydrationSyncProfile)
   const profileSwitchFailure = useStore($profileSwitchFailure)
   const switchTarget = useSwitchSendTarget()
-  const gatewayOpen = gatewayState === 'open'
-  const introPersonality = useStore($introPersonality)
-  const introSeed = useStore($introSeed)
-  const introSplash = useStore($introSplash)
+  const gatewayOpen = useStore($gatewayState) === 'open'
   // PERF: ChatView must not subscribe to the view's $messages — the atom is
   // replaced on every streaming delta flush (~30×/s) and a subscription here
   // re-renders the entire chat shell (header, chat bar, thread wrapper) per
@@ -697,37 +686,22 @@ const ChatViewContent = memo(function ChatViewContent({
   const routedSessionId = isPrimary ? routeSessionId(location.pathname) : selectedSessionId
   const isRoutedSessionView = Boolean(routedSessionId)
 
-  // The URL points at a session the store hasn't loaded yet (sidebar / cmd-K /
-  // direct nav). Derived in render so the swap reads instantly: the same frame
-  // the id changes we drop the old transcript and show the loader, instead of
-  // waiting for the resume effect (which paints a frame later) to clear them.
-  const routeSessionMismatch = isPrimary
-    ? isRouteSessionMismatch(routedSessionId, selectedSessionId, sessions, {
-        activeRuntimeId: activeSessionId,
-        contextSwitching: Boolean(gatewaySwapTarget),
-        messagesEmpty,
-        transcriptStoredSessionId
-      })
-    : false
-
-  // The compact new-session pop-out skips the wordmark/tagline intro — it's a
-  // scratch window, not the full-height empty state. The Appearance toggle
-  // turns it off everywhere else.
-  const showIntro = shouldShowIntro({
-    activeSessionId,
-    auxiliaryWindow: isAuxiliaryWindow(),
-    enabled: introSplash,
-    freshDraftReady,
+  // Route/intro/landing: whether the route's session is still adopting, whether
+  // the intro holds the thread, and where the composer sits.
+  const { composerLanding, landing, routeSessionMismatch } = useChatSurfacePresentation({
+    composerTarget: composerScope.target,
+    gatewayOpen,
+    introHoldsThread,
+    isPrimary,
+    location,
     messagesEmpty,
-    primary: isPrimary,
+    routedSessionId,
     routedSessionView: isRoutedSessionView,
-    selectedSessionId
+    selectedSessionId,
+    sessions,
+    setupChat,
+    view
   })
-
-  // A visitor's message held until sign up takes the new chat's landing (held-exchange.tsx).
-  const introShown = useIntroUnlessHeld(showIntro, { primary: isPrimary, routed: isRoutedSessionView })
-  const landing = useChatLanding(introShown, introHoldsThread, setupChat, introPersonality, introSeed)
-  const composerLanding = useComposerLanding(landing.centered, isPrimary, composerScope.target, gatewayOpen)
 
   // Session is still loading if the route references a session we haven't
   // resumed yet. Brand-new routed drafts are empty on purpose once a runtime

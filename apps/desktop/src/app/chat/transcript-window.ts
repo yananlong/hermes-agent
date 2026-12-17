@@ -396,3 +396,35 @@ export function advanceSessionTranscriptWindow(
 
   return state
 }
+
+/** What an open history page reports about the rows on screen and the reach beyond them. */
+export interface TranscriptHistoryPage {
+  messages: ChatMessage[]
+  newerAvailable: boolean
+  olderAvailable: boolean
+}
+
+/** The rows the transcript paints: an open history page's, else the windowed live tail's. */
+export function transcriptMessages(
+  page: TranscriptHistoryPage | null | undefined,
+  windowedMessages: ChatMessage[]
+): ChatMessage[] {
+  return page?.messages ?? windowedMessages
+}
+
+/**
+ * How far the transcript can move. An open history page carries its own reach:
+ * the rail's prompt range, not the live tail's backfill flags. A retired page
+ * hands both ends back to the window and the REST tail.
+ */
+export function transcriptWindowReach(
+  page: TranscriptHistoryPage | null | undefined,
+  windowed: boolean,
+  restBackfillAvailable: boolean
+): { isHistorical: boolean; newerAvailable: boolean; olderAvailable: boolean } {
+  return {
+    isHistorical: Boolean(page),
+    newerAvailable: page?.newerAvailable ?? false,
+    olderAvailable: page ? page.olderAvailable : windowed || restBackfillAvailable
+  }
+}
