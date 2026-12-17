@@ -145,11 +145,14 @@ function useToolEntryPresentation(
   isPending: boolean,
   view: { inlineDiff?: string; status: ToolStatus }
 ) {
-  const toolViewMode = useStore($toolViewMode)
+  // Record-aware, like ToolEntry itself: a group/session record holds no arguments or result, so
+  // its rows must stay plain rows (never a diff card, never a technical payload, always a
+  // duration) even while the shell is in technical mode.
+  const toolViewMode = useRowToolViewMode()
   const hideCodeDiffs = useStore($hideCodeDiffs)
   const codexNative = isCodexNativeToolCall(part)
   const nativePatch = codexNative && part.toolName === 'apply_patch'
-  const isFileEdit = isFileEditTool(part.toolName) || nativePatch
+  const isFileEdit = useIsDrawnFileEdit(part.toolName) || nativePatch
 
   return {
     codexNative,
