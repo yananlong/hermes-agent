@@ -24,10 +24,21 @@ const page = (messages: ReturnType<typeof row>[], offset = 0): SessionMessagesRe
 })
 
 describe('session transcript pagination ownership', () => {
-  const api = vi.fn()
+  // Answers queued by a test, consumed in order by the transcript reads. The bridge below draws on
+  // these only for a transcript request.
+  const queued = vi.fn()
+  // One history read asks the session's details first (is this a linked native thread?), then the
+  // transcript. Each test queues answers for the transcript alone, so the detail request is answered
+  // here as an ordinary, unlinked session and never consumes one of them.
+  const api = vi.fn((request: { path?: string }) =>
+    /\/messages(\?|$)/.test(request?.path ?? '') ? queued(request) : Promise.resolve({ id: 'stored-session', profile: 'default' }))
+  // The transcript requests the bridge actually made (the detail request is not one of them).
+  const transcriptCalls = () => api.mock.calls.filter(([request]) => /\/messages(\?|$)/.test(request?.path ?? ''))
+  const lastTranscriptCall = () => transcriptCalls().at(-1)?.[0]
 
   beforeEach(() => {
     api.mockReset()
+    queued.mockReset()
     $transcriptTailBySessionId.set({})
     Object.defineProperty(window, 'hermesDesktop', { configurable: true, value: { api } })
     setApiRequestProfile('default')
@@ -48,7 +59,7 @@ describe('session transcript pagination ownership', () => {
       const owner = { connectionId: 'local', profile: 'default' }
       const older = Array.from({ length: 79 }, (_, index) => row(index + 1))
       const tail = Array.from({ length: LATEST_SESSION_MESSAGES_LIMIT }, (_, index) => row(older.length + index + 1))
-      api.mockResolvedValue(page(tail))
+      queued.mockResolvedValue(page(tail))
 
       // Resume, post-turn hydration, and background refresh use different scope
       // spellings, but all three requests go to the same owning backend.
@@ -61,7 +72,7 @@ describe('session transcript pagination ownership', () => {
       expect(transcriptBackfillAvailable('stored-session')).toBe(true)
 
       let messages = toChatMessages(tail)
-      api.mockResolvedValueOnce(page(older, tail.length))
+      queued.mockResolvedValueOnce(page(older, tail.length))
       expect(
         await backfillOlderTranscriptPage({
           storedSessionId: 'stored-session',
@@ -74,7 +85,7 @@ describe('session transcript pagination ownership', () => {
       ).toBe(true)
 
       // Resolve the owner for lookup, but replay the exact ambient read route.
-      expect(api).toHaveBeenLastCalledWith({
+      expect(lastTranscriptCall()).toEqual({
         ...(connectionId ? { connectionId } : {}),
         path: `/api/sessions/stored-session/messages?limit=${LATEST_SESSION_MESSAGES_LIMIT}&offset=${tail.length}&order=latest&include_compacted=true&tool_preview_chars=${TOOL_OUTPUT_PREVIEW_CHARS}`
       })
@@ -90,14 +101,14 @@ describe('session transcript pagination ownership', () => {
     // A backend built before the `order` param: FastAPI drops the unknown query
     // param, the handler pages from the OLDEST row, and the response still
     // carries `{limit, offset, returned}` — with no honoured-order echo.
-    api.mockResolvedValueOnce({
+    queued.mockResolvedValueOnce({
       session_id: 'stored-session',
       messages: oldest,
       pagination: { limit: LATEST_SESSION_MESSAGES_LIMIT, offset: 0, returned: oldest.length }
     })
     const all = Array.from({ length: 400 }, (_, index) => row(index + 1))
     // The full history that backend does serve (oldest-first paging).
-    api.mockResolvedValueOnce({
+    queued.mockResolvedValueOnce({
       session_id: 'stored-session',
       messages: all,
       pagination: { limit: 500, offset: 0, returned: all.length }
@@ -111,7 +122,7 @@ describe('session transcript pagination ownership', () => {
     expect(authoritative.messages.map(message => message.id)).toEqual(all.map(message => message.id))
     expect(authoritative.pagination).toBeUndefined()
     expect(transcriptBackfillAvailable('stored-session', owner)).toBe(false)
-    expect(api).toHaveBeenLastCalledWith({
+    expect(lastTranscriptCall()).toEqual({
       path: '/api/sessions/stored-session/messages?limit=500&offset=0&order=oldest&include_compacted=true'
     })
   })
@@ -119,19 +130,19 @@ describe('session transcript pagination ownership', () => {
   it('keeps a passive read passive when it falls back to the complete transcript', async () => {
     setApiRequestConnection(null)
     const oldest = Array.from({ length: LATEST_SESSION_MESSAGES_LIMIT }, (_, index) => row(index + 1))
-    api.mockResolvedValueOnce({
+    queued.mockResolvedValueOnce({
       session_id: 'stored-session',
       messages: oldest,
       pagination: { limit: LATEST_SESSION_MESSAGES_LIMIT, offset: 0, returned: oldest.length }
     })
-    api.mockResolvedValueOnce({ session_id: 'stored-session', messages: oldest })
+    queued.mockResolvedValueOnce({ session_id: 'stored-session', messages: oldest })
 
     await getLatestSessionMessages('stored-session', undefined, { passive: true })
 
     // A hidden tile's refresh must never cold-start or hold a backend
     // (#103375); the compatibility read inherits that.
-    expect(api).toHaveBeenCalledTimes(2)
-    expect(api).toHaveBeenLastCalledWith({
+    expect(transcriptCalls()).toHaveLength(2)
+    expect(lastTranscriptCall()).toEqual({
       path: '/api/sessions/stored-session/messages?limit=500&offset=0&order=oldest&include_compacted=true',
       passive: true
     })
@@ -146,11 +157,11 @@ describe('session transcript pagination ownership', () => {
     const all = [row(1), row(2), row(3)]
     // Served from the oldest row at offset 0 and fewer rows than the limit:
     // this already is every row, so nothing is gained by paging again.
-    api.mockResolvedValueOnce({ session_id: 'stored-session', messages: all, ...(pagination ? { pagination } : {}) })
+    queued.mockResolvedValueOnce({ session_id: 'stored-session', messages: all, ...(pagination ? { pagination } : {}) })
 
     const authoritative = await getLatestSessionMessages('stored-session')
 
-    expect(api).toHaveBeenCalledTimes(1)
+    expect(transcriptCalls()).toHaveLength(1)
     expect(authoritative.messages.map(message => message.id)).toEqual([1, 2, 3])
     expect(authoritative.pagination).toBeUndefined()
     expect(transcriptBackfillAvailable('stored-session', owner)).toBe(false)
@@ -161,7 +172,7 @@ describe('session transcript pagination ownership', () => {
     const owner = { connectionId: 'local', profile: 'default' }
     const tail = Array.from({ length: LATEST_SESSION_MESSAGES_LIMIT }, (_, index) => row(index + 1))
     const { profile: _omitted, ...legacyPage } = page(tail)
-    api.mockResolvedValue(legacyPage)
+    queued.mockResolvedValue(legacyPage)
 
     for (const scope of [owner, 'default', undefined]) {
       await getLatestSessionMessages('stored-session', scope)
@@ -178,19 +189,19 @@ describe('session transcript pagination ownership', () => {
     const profile = 'remote-alias'
     const owner = { connectionId: 'local', profile }
     const tail = Array.from({ length: LATEST_SESSION_MESSAGES_LIMIT }, (_, index) => row(index + 2))
-    api.mockResolvedValueOnce({ ...page(tail), profile: 'work' })
+    queued.mockResolvedValueOnce({ ...page(tail), profile: 'work' })
 
     await getLatestSessionMessages('stored-session', profile)
 
     // An explicit local pin would bypass Electron's per-profile remote override.
-    expect.soft(api).toHaveBeenLastCalledWith({
+    expect.soft(lastTranscriptCall()).toEqual({
       profile,
       path: `/api/sessions/stored-session/messages?profile=${profile}&limit=${LATEST_SESSION_MESSAGES_LIMIT}&order=latest&include_compacted=true&tool_preview_chars=${TOOL_OUTPUT_PREVIEW_CHARS}`
     })
     expect(transcriptBackfillAvailable('stored-session', owner)).toBe(true)
 
     const applyOlderPage = vi.fn()
-    api.mockResolvedValueOnce({ ...page([row(1)], tail.length), profile: 'work' })
+    queued.mockResolvedValueOnce({ ...page([row(1)], tail.length), profile: 'work' })
     expect(
       await backfillOlderTranscriptPage({
         storedSessionId: 'stored-session',
@@ -200,7 +211,7 @@ describe('session transcript pagination ownership', () => {
       })
     ).toBe(true)
 
-    expect(api).toHaveBeenLastCalledWith({
+    expect(lastTranscriptCall()).toEqual({
       profile,
       path: `/api/sessions/stored-session/messages?profile=${profile}&limit=${LATEST_SESSION_MESSAGES_LIMIT}&offset=${tail.length}&order=latest&include_compacted=true&tool_preview_chars=${TOOL_OUTPUT_PREVIEW_CHARS}`
     })
@@ -217,17 +228,17 @@ describe('session transcript pagination ownership', () => {
     setApiRequestConnection('source-a')
     const tail = page(Array.from({ length: LATEST_SESSION_MESSAGES_LIMIT }, (_, index) => row(index + 1)))
     let resolve!: (value: SessionMessagesResponse) => void
-    api.mockReturnValueOnce(
+    queued.mockReturnValueOnce(
       new Promise<SessionMessagesResponse>(done => {
         resolve = done
       })
     )
     const pending = getLatestSessionMessages('stored-session')
-    api.mockResolvedValueOnce(page([row(1)]))
+    queued.mockResolvedValueOnce(page([row(1)]))
     await getLatestSessionMessages('stored-session', { connectionId: 'source-a', profile: 'default' })
 
     setApiRequestConnection('source-b')
-    api.mockResolvedValueOnce(page([row(1)]))
+    queued.mockResolvedValueOnce(page([row(1)]))
     await getLatestSessionMessages('stored-session', { connectionId: 'source-b', profile: 'default' })
     resolve({ ...tail, profile: servingProfile })
     await pending
@@ -247,7 +258,7 @@ describe('session transcript pagination ownership', () => {
     const defaultA = transcriptTailState('stored-session', { connectionId: 'source-a', profile: 'default' })
     const defaultB = transcriptTailState('stored-session', ownerB)
     const applyOlderPage = vi.fn()
-    api.mockResolvedValueOnce({ ...page([row(0)], tail.messages.length), profile: servingProfile })
+    queued.mockResolvedValueOnce({ ...page([row(0)], tail.messages.length), profile: servingProfile })
     expect(
       await backfillOlderTranscriptPage({
         storedSessionId: 'stored-session',
@@ -258,7 +269,7 @@ describe('session transcript pagination ownership', () => {
     ).toBe(true)
 
     // Serving-profile metadata selects the cache entry, not the request route.
-    expect(api).toHaveBeenLastCalledWith({
+    expect(lastTranscriptCall()).toEqual({
       connectionId: 'source-a',
       path: `/api/sessions/stored-session/messages?limit=${LATEST_SESSION_MESSAGES_LIMIT}&offset=${tail.messages.length}&order=latest&include_compacted=true&tool_preview_chars=${TOOL_OUTPUT_PREVIEW_CHARS}`
     })
@@ -279,7 +290,7 @@ describe('session transcript pagination ownership', () => {
     const middle = Array.from({ length: LATEST_SESSION_MESSAGES_LIMIT }, (_, index) => row(41 + index))
     const tail = Array.from({ length: LATEST_SESSION_MESSAGES_LIMIT }, (_, index) => row(161 + index))
 
-    api.mockResolvedValueOnce({
+    queued.mockResolvedValueOnce({
       session_id: 'stored-session',
       profile: 'default',
       messages: tail,
@@ -298,7 +309,7 @@ describe('session transcript pagination ownership', () => {
 
     let messages = toChatMessages(tail)
 
-    api.mockResolvedValueOnce({
+    queued.mockResolvedValueOnce({
       session_id: 'stored-session',
       profile: 'default',
       messages: middle,
@@ -323,13 +334,13 @@ describe('session transcript pagination ownership', () => {
       })
     ).toBe(true)
 
-    expect(api).toHaveBeenLastCalledWith({
+    expect(lastTranscriptCall()).toEqual({
       connectionId: 'local',
       profile: 'default',
       path: `/api/sessions/stored-session/messages?profile=default&limit=${LATEST_SESSION_MESSAGES_LIMIT}&order=latest&include_compacted=true&tool_preview_chars=${TOOL_OUTPUT_PREVIEW_CHARS}&before_cursor=cursor-before-161`
     })
 
-    api.mockResolvedValueOnce({
+    queued.mockResolvedValueOnce({
       session_id: 'stored-session',
       profile: 'default',
       messages: oldest,
@@ -354,7 +365,7 @@ describe('session transcript pagination ownership', () => {
       })
     ).toBe(true)
 
-    expect(api).toHaveBeenLastCalledWith({
+    expect(lastTranscriptCall()).toEqual({
       connectionId: 'local',
       profile: 'default',
       path: `/api/sessions/stored-session/messages?profile=default&limit=${LATEST_SESSION_MESSAGES_LIMIT}&order=latest&include_compacted=true&tool_preview_chars=${TOOL_OUTPUT_PREVIEW_CHARS}&before_cursor=cursor-before-41`
@@ -368,7 +379,7 @@ describe('session transcript pagination ownership', () => {
     const owner = { connectionId: 'local', profile: 'default' }
     const exact = Array.from({ length: LATEST_SESSION_MESSAGES_LIMIT }, (_, index) => row(index + 1))
 
-    api.mockResolvedValueOnce({
+    queued.mockResolvedValueOnce({
       session_id: 'stored-session',
       profile: 'default',
       messages: exact,
@@ -392,11 +403,11 @@ describe('session transcript pagination ownership', () => {
     const older = Array.from({ length: 15 }, (_, index) => row(index + 1))
     const tail = Array.from({ length: LATEST_SESSION_MESSAGES_LIMIT }, (_, index) => row(16 + index))
 
-    api.mockResolvedValueOnce(page(tail, 0))
+    queued.mockResolvedValueOnce(page(tail, 0))
     await getLatestSessionMessages('stored-session', owner)
     expect(transcriptBackfillAvailable('stored-session', owner)).toBe(true)
 
-    api.mockResolvedValueOnce(page(older, tail.length))
+    queued.mockResolvedValueOnce(page(older, tail.length))
     const applied = vi.fn()
     expect(
       await backfillOlderTranscriptPage({
@@ -407,7 +418,7 @@ describe('session transcript pagination ownership', () => {
       })
     ).toBe(true)
 
-    expect(api).toHaveBeenLastCalledWith({
+    expect(lastTranscriptCall()).toEqual({
       connectionId: 'local',
       profile: 'default',
       path: `/api/sessions/stored-session/messages?profile=default&limit=${LATEST_SESSION_MESSAGES_LIMIT}&offset=${tail.length}&order=latest&include_compacted=true&tool_preview_chars=${TOOL_OUTPUT_PREVIEW_CHARS}`
@@ -435,9 +446,9 @@ describe('session transcript pagination ownership', () => {
     })
 
     // Hydrate page 1 (181..300) and backfill page 2 (61..180) so live tail is at cursor-61.
-    api.mockResolvedValueOnce(cursorPage(181, 120, 'cursor-181'))
+    queued.mockResolvedValueOnce(cursorPage(181, 120, 'cursor-181'))
     await getLatestSessionMessages('stored-session', owner)
-    api.mockResolvedValueOnce(cursorPage(61, 120, 'cursor-61'))
+    queued.mockResolvedValueOnce(cursorPage(61, 120, 'cursor-61'))
     await backfillOlderTranscriptPage({
       storedSessionId: 'stored-session',
       profile: owner,
@@ -451,7 +462,7 @@ describe('session transcript pagination ownership', () => {
     const bgPromise = new Promise<SessionMessagesResponse>(resolve => {
       resolveBg = resolve
     })
-    api.mockReturnValueOnce(bgPromise)
+    queued.mockReturnValueOnce(bgPromise)
     const bgRefresh = createTranscriptTailRefresh()
     const bgRead = getLatestSessionMessages('stored-session', owner, {
       passive: true,
@@ -459,7 +470,7 @@ describe('session transcript pagination ownership', () => {
     })
 
     // Concurrent foreground resume replaces the transcript with rows 181..300 and records cursor-181 immediately.
-    api.mockResolvedValueOnce(cursorPage(181, 120, 'cursor-181'))
+    queued.mockResolvedValueOnce(cursorPage(181, 120, 'cursor-181'))
     await getLatestSessionMessages('stored-session', owner)
     expect(transcriptTailState('stored-session', owner)?.nextCursor).toBe('cursor-181')
 
@@ -490,13 +501,13 @@ describe('session transcript pagination ownership', () => {
     })
 
     // Alpha already holds a cursor-backed tail for shared-id; beta has none yet.
-    api.mockResolvedValueOnce(cursorPage(61, 120, 'cursor-alpha-61', 'alpha'))
+    queued.mockResolvedValueOnce(cursorPage(61, 120, 'cursor-alpha-61', 'alpha'))
     await getLatestSessionMessages('shared-id', alphaOwner)
     expect(transcriptTailState('shared-id', alphaOwner)?.nextCursor).toBe('cursor-alpha-61')
 
     // Beta starts its first background refresh while alpha runs a foreground hydration.
     let resolveBeta!: (value: SessionMessagesResponse) => void
-    api.mockReturnValueOnce(
+    queued.mockReturnValueOnce(
       new Promise<SessionMessagesResponse>(resolve => {
         resolveBeta = resolve
       })
@@ -506,7 +517,7 @@ describe('session transcript pagination ownership', () => {
       tailCapture: betaRefresh.sink
     })
 
-    api.mockResolvedValueOnce(cursorPage(181, 120, 'cursor-alpha-181', 'alpha'))
+    queued.mockResolvedValueOnce(cursorPage(181, 120, 'cursor-alpha-181', 'alpha'))
     await getLatestSessionMessages('shared-id', alphaOwner)
     expect(transcriptTailState('shared-id', alphaOwner)?.nextCursor).toBe('cursor-alpha-181')
 

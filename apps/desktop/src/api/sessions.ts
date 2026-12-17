@@ -1013,35 +1013,40 @@ export async function getLatestSessionMessages(
   // Resolve the owner before picking a history transport: the REST linked
   // history endpoint uses shifting offsets, which are unsafe across appends.
   // Capture the route first so a later foreground switch cannot move this read.
-  const detail = await getSession(id, route, options)
-  if (detail?.codex_linked) {
-    const owner = {
-      connectionId: ambientConnectionId ?? null,
-      profile: route.profile || detail.profile || ambientProfile
-    }
-    const { readNativeTranscriptPage } = await import('./native-session-history')
-    const page = await readNativeTranscriptPage(detail.id || id, owner, undefined, options.passive)
-    recordTranscriptTail(id, page, owner, owner)
-    if (page.session_id !== id) {
-      recordTranscriptTail(page.session_id, page, owner, owner)
-    }
-    return page
-  }
+  // The detail read belongs to the coalesced request itself: a same-tick
+  // seed/consume pair must share it instead of each pre-reading the session.
+  const request = (async (): Promise<SessionMessagesResponse> => {
+    const detail = await getSession(id, route, options)
 
-  // includeCompacted: durable display history must include rows preserved by
-  // in-place compaction (active=0, compacted=1); without them the transcript
-  // silently ends at the compaction boundary and earlier turns are unreachable.
-  const request = getSessionMessages(
-    id,
-    profile,
-    {
-      limit: LATEST_SESSION_MESSAGES_LIMIT,
-      order: 'latest',
-      includeCompacted: true,
-      toolPreviewChars: TOOL_OUTPUT_PREVIEW_CHARS
-    },
-    requestOptions
-  ).then(async page => {
+    if (detail?.codex_linked) {
+      const owner = {
+        connectionId: ambientConnectionId ?? null,
+        profile: route.profile || detail.profile || ambientProfile
+      }
+      const { readNativeTranscriptPage } = await import('./native-session-history')
+      const page = await readNativeTranscriptPage(detail.id || id, owner, undefined, options.passive)
+      recordTranscriptTail(id, page, owner, owner)
+      if (page.session_id !== id) {
+        recordTranscriptTail(page.session_id, page, owner, owner)
+      }
+      return page
+    }
+
+    // includeCompacted: durable display history must include rows preserved by
+    // in-place compaction (active=0, compacted=1); without them the transcript
+    // silently ends at the compaction boundary and earlier turns are unreachable.
+    const page = await getSessionMessages(
+      id,
+      profile,
+      {
+        limit: LATEST_SESSION_MESSAGES_LIMIT,
+        order: 'latest',
+        includeCompacted: true,
+        toolPreviewChars: TOOL_OUTPUT_PREVIEW_CHARS
+      },
+      requestOptions
+    )
+
     // Order-echo guard. A backend built before the `order` param silently drops
     // it (FastAPI ignores unknown query params) and serves the OLDEST page
     // while still answering with a `pagination` object — so a full page looked
@@ -1057,7 +1062,7 @@ export async function getLatestSessionMessages(
     // Record the tail (and arm "Show earlier") under both the requested and
     // resolved id; callers hold either. A cached adoption re-records too.
     return recordResolvedPage(authoritativePage)
-  })
+  })()
 
   if (!prefetchKey) {
     return request
