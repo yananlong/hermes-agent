@@ -2,6 +2,7 @@
   "title": "Packaging & Releases",
   "pages": [
     "../source-update-completion",
+    "../pinned-source-installs",
     "../shared-bundle-builds",
     "../stable-releases",
     "../macos-bundle-updates",
