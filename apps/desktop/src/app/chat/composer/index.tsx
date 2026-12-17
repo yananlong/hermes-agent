@@ -53,7 +53,7 @@ import { deriveBusySubmitState } from './busy-submit-state'
 import { ComposerDockGlow, ComposerPopoutChrome, QueuedEditBanner } from './chat-bar-parts'
 import { ComposerCodingStatus } from './coding-status'
 import { useCompactControlsSheet } from './compact-controls-sheet'
-import { applyComposerListEnter, composerListMarkerOnSpace } from './composer-lists'
+import { applyComposerListEnter } from './composer-lists'
 import { ComposerTopSlot } from './composer-top-slot'
 import {
   acceptsTriggerCompletion,
@@ -66,6 +66,7 @@ import {
 import { ContextMenu } from './context-menu'
 import { COMPOSER_AREAS } from './contrib'
 import { ComposerControls } from './controls'
+import { handleComposerDeleteKey } from './delete-keys'
 import { ComposerDirectiveActions } from './directive-actions'
 import { COMPOSER_DROP_ACTIVE_CLASS, COMPOSER_DROP_FADE_CLASS } from './drop-affordance'
 import { escapeHaltsTurn } from './escape-halts-turn'
@@ -99,7 +100,7 @@ import { useStatusDrawer } from './hooks/use-status-drawer'
 import { useSessionStatusPresence } from './hooks/use-status-presence'
 import { shouldConvertPasteToAttachment } from './large-paste'
 import { ActionBadges } from './micro-actions'
-import { chipTypedPathOnSpace, pathifyRefs } from './path-refs'
+import { pathifyRefs } from './path-refs'
 import { enterLocked, pausedReplyControls } from './paused-reply'
 import { ClassicComposerBody } from './portal/classic-composer-body'
 import { usePortalAnnouncer } from './portal/portal-announcer'
@@ -110,13 +111,12 @@ import { renderComposerQueueSlot, useComposerQueueScopeKey } from './queue-slot'
 import { RestoredDraftNotice } from './restored-draft-notice'
 import {
   beginComposerComposition,
-  deleteChipBeforeCaret,
-  deleteSelectionInEditor,
   insertComposerContentsAtCaret,
   RICH_INPUT_SLOT
 } from './rich-editor'
 import { useComposerScope, useComposerSurfaceId } from './scope'
 import { SendTargetHint } from './send-target-hint'
+import { convertComposerSpace } from './space-conversions'
 import { ComposerStatusStack } from './status-stack'
 import { SessionStatusDrawer, StatusDrawerToggle } from './status-stack/drawer'
 import { extractClipboardImageBlobs, openDirectiveScope } from './text-utils'
@@ -126,7 +126,6 @@ import type { ChatBarProps } from './types'
 import { isRedoShortcut, isUndoShortcut } from './undo-history'
 import { UrlDialog } from './url-dialog'
 import {
-  chipTypedUrlOnSpace,
   linkifyUrls,
   markdownLinkFor,
   resolveExactLinkPaste,
@@ -1060,58 +1059,19 @@ export function ChatBar({
       return
     }
 
-    // Plain Backspace right after a directive chip: remove the chip + its
-    // auto-inserted trailing space as one unit, so deleting a directive never
-    // leaves an orphaned space. (Modified backspaces stay native.)
-    if (
-      event.key === 'Backspace' &&
-      !event.metaKey &&
-      !event.ctrlKey &&
-      !event.altKey &&
-      withUndoPoint(() => deleteChipBeforeCaret(event.currentTarget))
-    ) {
+    // The deletions the composer performs itself: a directive chip's Backspace
+    // and a non-collapsed selection delete — see handleComposerDeleteKey.
+    if (handleComposerDeleteKey(event, withUndoPoint)) {
       event.preventDefault()
       flushEditorToDraft(event.currentTarget)
 
       return
     }
 
-    // Non-collapsed Backspace/Delete: native selection-delete is ~O(n²) on large
-    // drafts (Ctrl+A → Delete froze ~1.3s). Collapsed carets fall through.
-    if (
-      (event.key === 'Backspace' || event.key === 'Delete') &&
-      withUndoPoint(() => deleteSelectionInEditor(event.currentTarget))
-    ) {
-      event.preventDefault()
-      flushEditorToDraft(event.currentTarget)
-
-      return
-    }
-
-    // A typed link finished with a space chips like a pasted one — the space
-    // itself rides along inside the insert. Same for a bare `@path` — a
-    // hand-typed or Tab-descended path chips into the `@file:`/`@folder:` ref it
-    // means, instead of submitting as plain text the backend never resolves.
-    //
-    // Both conversions only ever run on Space, and both bail before mutating
-    // otherwise. Taking an undo snapshot for every other key (the old shape)
-    // meant cloning the draft's whole snapshot twice per keystroke for edits
-    // that immediately returned false. One snapshot now covers the pair: the
-    // URL attempt does not mutate on its false path, so the same pre-edit state
-    // is still valid when the path attempt runs.
-    // A typed list marker at the start of a line opens a bullet: `- `, `* `
-    // and `+ ` become the composer's `• ` (serialized back to `- ` on send).
-    // It runs before the chip-on-space pair because a bare marker line can
-    // never be a URL or a path, and the pair records its own undo point.
-    if (
-      event.key === ' ' &&
-      withUndoPoint(
-        () =>
-          composerListMarkerOnSpace(event.currentTarget) ||
-          chipTypedUrlOnSpace(event) ||
-          chipTypedPathOnSpace(event)
-      )
-    ) {
+    // A typed link, a bare `@path` or a list marker is finished by the space
+    // that follows it — see convertComposerSpace for the three conversions and
+    // why they share one undo snapshot.
+    if (event.key === ' ' && convertComposerSpace(event, withUndoPoint)) {
       event.preventDefault()
       flushEditorToDraft(event.currentTarget)
 
