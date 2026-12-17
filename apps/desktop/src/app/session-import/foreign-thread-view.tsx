@@ -175,7 +175,6 @@ export function ForeignThreadView({ agent, owner, onBack, onClose, onOpenSession
                   )}
                 </div>
                 <ThreadLinkFooter
-                  blockedText={blockedText}
                   error={error}
                   handoff={copy.linkedHandoff}
                   linkBlocked={Boolean(linkBlocked)}
