@@ -751,9 +751,140 @@ function parseMouseEvent(s: string): ParsedMouse | null {
   }
 }
 
-function parseKeypress(s: string = ''): ParsedKey {
-  let parts
+/** Single control sequences that map straight to a key name. `meta: 'double'` sets meta for a
+ *  doubled sequence, `'escPrefix'` for one carrying the ESC prefix, as the old ladder did. */
+const SIMPLE_KEYS: Record<string, { ctrl?: boolean; dropRaw?: boolean; meta?: 'double' | 'escPrefix'; name: string }> =
+  {
+    '\r': { dropRaw: true, meta: 'escPrefix', name: 'return' },
+    '\n': { dropRaw: true, meta: 'escPrefix', name: 'return' },
+    '\x1b\r': { dropRaw: true, meta: 'escPrefix', name: 'return' },
+    '\x1b\n': { dropRaw: true, meta: 'escPrefix', name: 'return' },
+    '\t': { name: 'tab' },
+    '\b': { meta: 'escPrefix', name: 'backspace' },
+    '\x1b\b': { meta: 'escPrefix', name: 'backspace' },
+    '\x7f': { meta: 'escPrefix', name: 'backspace' },
+    '\x1b\x7f': { meta: 'escPrefix', name: 'backspace' },
+    '\x1b': { meta: 'double', name: 'escape' },
+    '\x1b\x1b': { meta: 'double', name: 'escape' },
+    ' ': { meta: 'double', name: 'space' },
+    '\x1b ': { meta: 'double', name: 'space' },
+    '\x1f': { ctrl: true, name: '_' }
+  }
 
+/** Nav sequences the trailing table used to spell as switch cases. */
+const NAV_KEY_SEQUENCES: Record<string, { ctrl: boolean; name: string }> = {
+  '\u001b[1~': { ctrl: false, name: 'home' },
+  '\u001b[4~': { ctrl: false, name: 'end' },
+  '\u001b[5~': { ctrl: false, name: 'pageup' },
+  '\u001b[6~': { ctrl: false, name: 'pagedown' },
+  '\u001b[1;5D': { ctrl: true, name: 'left' },
+  '\u001b[1;5C': { ctrl: true, name: 'right' }
+}
+
+/** Apply a single-key table entry. False leaves the key untouched. */
+function applySimpleKey(key: ParsedKey, s: string): boolean {
+  const spec = SIMPLE_KEYS[s]
+
+  if (!spec) {
+    return false
+  }
+
+  key.name = spec.name
+  key.ctrl = spec.ctrl === true
+
+  if (spec.meta) {
+    key.meta = spec.meta === 'double' ? s.length === 2 : s.startsWith('\x1b')
+  }
+
+  if (spec.dropRaw) {
+    key.raw = undefined
+  }
+
+  return true
+}
+
+/** Control-byte letters (Ctrl+A = \x01 ... Ctrl+Z = \x1a) → their letter with ctrl set. */
+function applyControlLetter(key: ParsedKey, s: string): boolean {
+  if (s.length !== 1 || s > '\x1a') {
+    return false
+  }
+
+  key.name = String.fromCharCode(s.charCodeAt(0) + 'a'.charCodeAt(0) - 1)
+  key.ctrl = true
+
+  return true
+}
+
+/** Digits and letters: normalised to lowercase, shift set for an uppercase letter. */
+function applyPrintableLetter(key: ParsedKey, s: string): boolean {
+  if (s.length !== 1) {
+    return false
+  }
+
+  if (s >= '0' && s <= '9') {
+    key.name = 'number'
+
+    return true
+  }
+
+  if (s >= 'a' && s <= 'z') {
+    key.name = s
+
+    return true
+  }
+
+  if (s >= 'A' && s <= 'Z') {
+    key.name = s.toLowerCase()
+    key.shift = true
+
+    return true
+  }
+
+  return false
+}
+
+/** ESC-prefixed META (`ESC x`) and function-key (`ESC [...]`) sequences. */
+function applyEscapeSequenceKey(key: ParsedKey, s: string): void {
+  const meta = META_KEY_CODE_RE.exec(s)
+
+  if (meta) {
+    key.meta = true
+    key.shift = /^[A-Z]$/.test(meta[1]!)
+
+    return
+  }
+
+  const fn = FN_KEY_RE.exec(s)
+
+  if (fn) {
+    applyFnKey(key, s, fn)
+  }
+}
+
+function applyFnKey(key: ParsedKey, s: string, parts: RegExpExecArray): void {
+  const segs = [...s]
+
+  if (segs[0] === '\u001b' && segs[1] === '\u001b') {
+    key.option = true
+  }
+
+  const code = [parts[1], parts[2], parts[4], parts[6]].filter(Boolean).join('')
+
+  const modifier = ((parts[3] || parts[5] || 1) as number) - 1
+
+  key.ctrl = !!(modifier & 4)
+  key.meta = !!(modifier & 2)
+  key.super = !!(modifier & 8)
+  key.shift = !!(modifier & 1)
+  key.code = code
+
+  key.name = keyName[code]
+  key.fn = Boolean(key.name?.startsWith('f'))
+  key.shift = isShiftKey(code) || key.shift
+  key.ctrl = isCtrlKey(code) || key.ctrl
+}
+
+function parseKeypress(s: string = ''): ParsedKey {
   const key: ParsedKey = {
     kind: 'key',
     name: '',
@@ -862,61 +993,10 @@ function parseKeypress(s: string = ''): ParsedKey {
     return createNavKey(s, 'mouse', false)
   }
 
-  if (s === '\r' || s === '\n' || s === '\x1b\r' || s === '\x1b\n') {
-    key.raw = undefined
-    key.name = 'return'
-    key.meta = s.startsWith('\x1b')
-  } else if (s === '\t') {
-    key.name = 'tab'
-  } else if (s === '\b' || s === '\x1b\b') {
-    key.name = 'backspace'
-    key.meta = s.charAt(0) === '\x1b'
-  } else if (s === '\x7f' || s === '\x1b\x7f') {
-    key.name = 'backspace'
-    key.meta = s.charAt(0) === '\x1b'
-  } else if (s === '\x1b' || s === '\x1b\x1b') {
-    key.name = 'escape'
-    key.meta = s.length === 2
-  } else if (s === ' ' || s === '\x1b ') {
-    key.name = 'space'
-    key.meta = s.length === 2
-  } else if (s === '\x1f') {
-    key.name = '_'
-    key.ctrl = true
-  } else if (s <= '\x1a' && s.length === 1) {
-    key.name = String.fromCharCode(s.charCodeAt(0) + 'a'.charCodeAt(0) - 1)
-    key.ctrl = true
-  } else if (s.length === 1 && s >= '0' && s <= '9') {
-    key.name = 'number'
-  } else if (s.length === 1 && s >= 'a' && s <= 'z') {
-    key.name = s
-  } else if (s.length === 1 && s >= 'A' && s <= 'Z') {
-    key.name = s.toLowerCase()
-    key.shift = true
-  } else if ((parts = META_KEY_CODE_RE.exec(s))) {
-    key.meta = true
-    key.shift = /^[A-Z]$/.test(parts[1]!)
-  } else if ((parts = FN_KEY_RE.exec(s))) {
-    const segs = [...s]
+  const named = applySimpleKey(key, s) || applyControlLetter(key, s) || applyPrintableLetter(key, s)
 
-    if (segs[0] === '\u001b' && segs[1] === '\u001b') {
-      key.option = true
-    }
-
-    const code = [parts[1], parts[2], parts[4], parts[6]].filter(Boolean).join('')
-
-    const modifier = ((parts[3] || parts[5] || 1) as number) - 1
-
-    key.ctrl = !!(modifier & 4)
-    key.meta = !!(modifier & 2)
-    key.super = !!(modifier & 8)
-    key.shift = !!(modifier & 1)
-    key.code = code
-
-    key.name = keyName[code]
-    key.fn = Boolean(key.name?.startsWith('f'))
-    key.shift = isShiftKey(code) || key.shift
-    key.ctrl = isCtrlKey(code) || key.ctrl
+  if (!named) {
+    applyEscapeSequenceKey(key, s)
   }
 
   // iTerm in natural text editing mode
@@ -928,27 +1008,9 @@ function parseKeypress(s: string = ''): ParsedKey {
     key.name = 'right'
   }
 
-  switch (s) {
-    case '\u001b[1~':
-      return createNavKey(s, 'home', false)
+  const nav = NAV_KEY_SEQUENCES[s]
 
-    case '\u001b[4~':
-      return createNavKey(s, 'end', false)
-
-    case '\u001b[5~':
-      return createNavKey(s, 'pageup', false)
-
-    case '\u001b[6~':
-      return createNavKey(s, 'pagedown', false)
-
-    case '\u001b[1;5D':
-      return createNavKey(s, 'left', true)
-
-    case '\u001b[1;5C':
-      return createNavKey(s, 'right', true)
-  }
-
-  return key
+  return nav ? createNavKey(s, nav.name, nav.ctrl) : key
 }
 
 function createNavKey(s: string, name: string, ctrl: boolean): ParsedKey {
