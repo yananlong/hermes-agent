@@ -55,7 +55,8 @@ class _KanbanDB:
     def __init__(self):
         self.reads = []
         self.sessions = SimpleNamespace(
-            get=lambda session_id: SimpleNamespace(as_session_row=lambda: {"id": session_id}),
+            get=lambda session_id: SimpleNamespace(as_session_row=lambda: {"id": session_id},
+                                                   model_config={}),
             get_by_title=lambda _title: None, is_kanban_owned=self._is_kanban_owned,
             retire_undrained_queue_rows=lambda _session_id: 0)
         self.lineage = SimpleNamespace(resolve_resume_target=lambda session_id: session_id,

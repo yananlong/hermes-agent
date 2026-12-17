@@ -1043,6 +1043,22 @@ def test_prompt_submit_row_id_accepts_full_lineage_ordinal(monkeypatch):
     replaced = []
 
     class _FakeDB:
+        # The lease guard reads the canonical ledger; no queued work keeps the ordinary turn going.
+        runtime = types.SimpleNamespace(pending_ledger_status=lambda key: None)
+
+        def __init__(self):
+            # The truncation write goes through the persistence interface's message repository.
+            self.messages = types.SimpleNamespace(replace_transcript=self.replace_transcript)
+
+        def replace_transcript(self, key, messages, mode, reject_active_turn_lease=False):
+            assert reject_active_turn_lease is True
+            replaced.append((key, list(messages)))
+            # The store keeps the surviving rows; hand back stamps with their live row ids.
+            return types.SimpleNamespace(rows=[
+                types.SimpleNamespace(id=501 + index, message_uid=None, db_row_snapshot=None,
+                                      tool_call_uids=None, tool_call_uid=None, timestamp=None)
+                for index, _message in enumerate(messages)])
+
         def replace_messages(
             self,
             key,
@@ -1057,6 +1073,15 @@ def test_prompt_submit_row_id_accepts_full_lineage_ordinal(monkeypatch):
     sess = _session(history=list(tip_history), display_history_prefix=display_prefix)
     server._sessions["lineage-row-sid"] = sess
     monkeypatch.setattr(server, "_get_db", lambda: _FakeDB())
+    # The double is not a persistence handle; the truncation consent gate only needs its row reader
+    # to answer "no such row", which a handle-less store does ({} model_config), so hand it through.
+    import contextlib
+
+    @contextlib.contextmanager
+    def _fake_persistence(db):
+        yield db
+
+    monkeypatch.setattr(server, "_persistence_for", _fake_persistence)
     monkeypatch.setattr(server, "_start_agent_build", lambda *a, **k: None)
 
     try:
