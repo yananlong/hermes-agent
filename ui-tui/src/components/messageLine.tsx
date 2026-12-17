@@ -61,7 +61,15 @@ function ToolRow({
   theme: Theme
   emptyLabel: string
 }) {
-  if (msg.linkedHistory) return <LinkedHistoryToolRow theme={theme} text={msg.text} />
+  if (msg.linkedHistory) {
+    return (
+      <Box alignSelf="flex-start" borderColor={theme.color.muted} borderStyle="round" marginLeft={3} paddingX={1}>
+        <Text color={theme.color.muted} wrap="truncate-end">
+          {sanitizeAnsiForRender(msg.text)}
+        </Text>
+      </Box>
+    )
+  }
   const maxChars = Math.max(24, cols - 14)
   const stripped = hasAnsi(msg.text) ? stripAnsi(msg.text) : msg.text
   const safeAnsi = hasAnsi(msg.text) ? sanitizeAnsiForRender(msg.text) : msg.text
