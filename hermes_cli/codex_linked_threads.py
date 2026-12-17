@@ -93,7 +93,7 @@ def _codex_client(*, profile_home=None):
     from hermes_constants import get_hermes_home, hermes_home_key
     from hermes_cli.codex_runtime_switch import get_configured_codex_binary
     from hermes_cli.config import load_config
-    from tools.environments.local import served_profile_child_env
+    from terminal_backends.local import served_profile_child_env
 
     active_home = Path(get_hermes_home()).expanduser()
     target_home = Path(profile_home).expanduser() if profile_home is not None else active_home
