@@ -52,6 +52,12 @@ import { MessageRenderBoundary } from '../message-render-boundary'
 import { PendingApprovalStack } from '../tool/approval'
 
 import { spliceBranchForkMarker, useThreadBranchFork } from './fork-marker'
+import {
+  guardedShowEarlier,
+  historyErrorLabel,
+  HistoryErrorNotice,
+  historyErrorVisible
+} from './history-notice'
 import { threadJumpAnimation } from './jump-scroll'
 import { prependLandingFromBottom, shouldAnchorBeforePrepend } from './prepend-anchor'
 import { responseMessageRole, ResponseMessages } from './response-group'
@@ -913,55 +919,6 @@ function useTranscriptPaneBudget() {
   const paneHidden = paneLifecycle === 'hot-hidden'
 
   return { paneBudget: transcriptPaneBudget(mountedPanes, paneHidden), paneHidden, paneVisible }
-}
-
-/** Copy for the history error notice and the Show earlier affordance. */
-interface HistoryCopy {
-  historyChanged: string
-  historyLoadFailed: string
-  reloadHistory: string
-  showEarlier: string
-}
-
-function historyErrorNoticeText(error: string, copy: HistoryCopy): string {
-  return error === 'changed' ? copy.historyChanged : copy.historyLoadFailed
-}
-
-function historyErrorLabel(error: string | null | undefined, copy: HistoryCopy): string {
-  return error === 'changed' ? copy.reloadHistory : copy.showEarlier
-}
-
-function historyErrorVisible(
-  renderEmpty: boolean,
-  error: string | null | undefined,
-  hiddenCount: number,
-  olderAvailable: boolean
-): boolean {
-  return (!renderEmpty || Boolean(error)) && (hiddenCount > 0 || olderAvailable)
-}
-
-/**
- * History that failed to load must not page on its own: wheel/PageUp at the top edge stay
- * inert while an error is showing, so the explicit Show earlier button keeps being the retry
- * path.
- */
-function guardedShowEarlier(error: string | null | undefined, showEarlier: () => void): () => void {
-  return () => {
-    if (!error) {
-      showEarlier()
-    }
-  }
-}
-
-function HistoryErrorNotice({ copy, error }: { copy: HistoryCopy; error: string | null | undefined }) {
-  if (!error) {
-    return null
-  }
-  return (
-    <p className="mx-auto mb-2 text-center text-xs text-muted-foreground" role="status">
-      {historyErrorNoticeText(error, copy)}
-    </p>
-  )
 }
 
 const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
