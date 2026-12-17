@@ -664,10 +664,10 @@ def _configured_binary(config: Mapping[str, Any] | None) -> str:
 
 def _path_binary(name: str) -> str | None:
     """An executable on PATH for *name*, as an absolute path."""
-    import shutil
+    from hermes_platform.resolver import locate_command
 
-    hit = shutil.which(name)
-    return os.path.abspath(hit) if hit else None
+    hit = locate_command(name).command
+    return os.path.abspath(hit[0]) if hit else None
 
 
 def _install_prefix_binary(name: str) -> str | None:

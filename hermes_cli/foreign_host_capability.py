@@ -28,7 +28,6 @@ import importlib.util
 import logging
 import os
 import re
-import shutil
 import socket
 import subprocess
 from pathlib import Path
@@ -173,6 +172,8 @@ def _model_bin_key(config, key: str) -> str:
 
 def _resolve_token(token: str, path_env: str | None) -> Path | None:
     """Resolve the argv[0] this gateway would spawn: an absolute file, or a PATH lookup."""
+    from hermes_platform.resolver import LookupContext, locate_command
+
     if os.sep in token or (os.altsep and os.altsep in token):
         candidate = Path(token).expanduser()
         # A relative configured path resolves against whatever cwd the gateway happens to have,
@@ -180,8 +181,8 @@ def _resolve_token(token: str, path_env: str | None) -> Path | None:
         if candidate.is_absolute() and candidate.is_file() and os.access(candidate, os.X_OK):
             return candidate
         return None
-    found = shutil.which(token, path=path_env)
-    return Path(found) if found else None
+    found = locate_command(token, LookupContext(path=path_env)).command
+    return Path(found[0]) if found else None
 
 
 def _transport_binary(agent: str, config) -> Path | None:
