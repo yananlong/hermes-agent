@@ -41,11 +41,16 @@ export function useTerminalFontController({ fitRef, termRef, webglRef }: Termina
   useEffect(() => {
     const term = termRef.current
 
-    if (
-      !mountedRef.current ||
-      !term ||
-      (term.options.fontFamily === fontFamily && term.options.fontSize === fontSize)
-    ) {
+    if (!mountedRef.current || !term) {
+      return
+    }
+
+    // Zoom composes with the configured size: apply the scaled value so a
+    // settings change under an active Webapp UI scale keeps perceived size
+    // instead of resetting the pane to the unscaled configured size.
+    const nextSize = scaledTerminalFontSize()
+
+    if (term.options.fontFamily === fontFamily && term.options.fontSize === nextSize) {
       return
     }
 
@@ -56,7 +61,7 @@ export function useTerminalFontController({ fitRef, termRef, webglRef }: Termina
       clearTextureAtlas: () => webglRef.current?.clearTextureAtlas(),
       fit: () => fitRef.current?.(),
       fontFamily,
-      fontSize,
+      fontSize: nextSize,
       isCurrent: () => !cancelled && generationRef.current === generation,
       term
     }).then(applied => {

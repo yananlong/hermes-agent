@@ -66,6 +66,36 @@ describe('useTerminalFontController', () => {
     )
   })
 
+  it('applies a profile size change at the active Webapp UI scale', async () => {
+    window.document.documentElement.style.setProperty('--browser-ui-scale', '1.25')
+
+    const term = {
+      options: { fontFamily: 'monospace', fontSize: 18.75 },
+      refresh: vi.fn(),
+      rows: 18
+    }
+
+    const fit = vi.fn()
+
+    const refs = {
+      fitRef: { current: fit },
+      termRef: { current: term },
+      webglRef: { current: { clearTextureAtlas: vi.fn() } }
+    }
+
+    const { result } = renderHook(() =>
+      useTerminalFontController(refs as unknown as Parameters<typeof useTerminalFontController>[0])
+    )
+    result.current.mountedRef.current = true
+
+    // Zoom composes with the setting: 16 under a 1.25 UI scale must land as 20, never as the
+    // unscaled 16 the pane would then paint too small.
+    act(() => $terminalFontSize.set(16))
+
+    await waitFor(() => expect(term.options.fontSize).toBe(20))
+    expect(fit).toHaveBeenCalled()
+  })
+
   it('tracks the latest profile size before xterm mounts', () => {
     const refs = {
       fitRef: { current: vi.fn() },
@@ -140,7 +170,8 @@ describe('useTerminalFontController', () => {
     }
 
     const term = {
-      options: { fontFamily: 'monospace', fontSize: 11 },
+      // Already at the configured size: a scale-1 zoom event must leave it and the fit alone.
+      options: { fontFamily: 'monospace', fontSize: DEFAULT_TERMINAL_FONT_SIZE },
       refresh: vi.fn(),
       rows: 18
     }
@@ -160,17 +191,17 @@ describe('useTerminalFontController', () => {
     result.current.mountedRef.current = true
 
     // Native Desktop fires zoom.onChanged without setting --browser-ui-scale;
-    // fontSize must remain 11 and avoid redundant refits.
+    // a pane already at the configured size must not refit.
     act(() => onZoomChanged?.())
     await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
-    expect(term.options.fontSize).toBe(11)
+    expect(term.options.fontSize).toBe(DEFAULT_TERMINAL_FONT_SIZE)
     expect(fit).not.toHaveBeenCalled()
 
-    // Webapp updates --browser-ui-scale to 1.25: fontSize scales to 13.75 and refits.
+    // Webapp updates --browser-ui-scale to 1.25: fontSize scales to 18.75 and refits.
     window.document.documentElement.style.setProperty('--browser-ui-scale', '1.25')
     act(() => onZoomChanged?.())
 
-    await waitFor(() => expect(term.options.fontSize).toBe(13.75))
+    await waitFor(() => expect(term.options.fontSize).toBe(18.75))
     await waitFor(() => expect(fit).toHaveBeenCalledTimes(2))
   })
 })

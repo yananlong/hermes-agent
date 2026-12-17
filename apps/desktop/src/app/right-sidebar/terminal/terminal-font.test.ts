@@ -13,6 +13,7 @@ import {
   prepareTerminalFontFamily,
   resolveTerminalFontFamily,
   scaledTerminalFontSize,
+  setTerminalFontSizeFromConfig,
   startTerminalFontPrewarm,
   warmTerminalFontFamily
 } from './terminal-font'
@@ -68,9 +69,12 @@ describe('terminal font prewarm', () => {
       await Promise.resolve()
       await Promise.resolve()
       const warmed = load.mock.calls.length
-      // One boot warm: the bundled face in 400, 700 and italic 400.
-      expect(warmed).toBe(3)
-      expect(String(load.mock.calls[0]?.[0])).toContain('JetBrains Mono')
+      // One boot warm at the configured size: the default stack's first face and the bundled
+      // fallback face, each in 400, 700 and italic 400.
+      expect(warmed).toBe(6)
+      expect(String(load.mock.calls[0]?.[0])).toContain('Source Code Pro')
+      expect(load.mock.calls.some(call => String(call[0]).includes('JetBrains Mono'))).toBe(true)
+      expect(load.mock.calls.every(call => String(call[0]).includes(`${DEFAULT_TERMINAL_FONT_SIZE}px`))).toBe(true)
       expect(load.mock.calls.some(call => String(call[0]).includes('Cascadia Code'))).toBe(false)
 
       startTerminalFontPrewarm()
@@ -123,10 +127,15 @@ describe('terminal font lifecycle', () => {
 
     await warmTerminalFontFamily('MesloLGS NF', 16, { load } as unknown as FontFaceSet)
 
+    // The configured face in 400, 700 and italic at the selected size, then the bundled
+    // fallback face: the family is quoted for the font shorthand, and zoom/size compose.
     expect(load.mock.calls.map(([descriptor]) => descriptor)).toEqual([
-      '400 16px MesloLGS NF',
-      '700 16px MesloLGS NF',
-      'italic 400 16px MesloLGS NF'
+      "400 16px 'MesloLGS NF'",
+      "700 16px 'MesloLGS NF'",
+      "italic 400 16px 'MesloLGS NF'",
+      "400 16px 'JetBrains Mono'",
+      "700 16px 'JetBrains Mono'",
+      "italic 400 16px 'JetBrains Mono'"
     ])
   })
 
@@ -227,10 +236,11 @@ describe('terminal font lifecycle', () => {
 
 describe('scaledTerminalFontSize', () => {
   it('scales the base font size across Webapp UI scales and falls back cleanly on invalid inputs', () => {
+    setTerminalFontSizeFromConfig(DEFAULT_TERMINAL_FONT_SIZE)
     expect(scaledTerminalFontSize(1)).toBe(BASE_TERMINAL_FONT_SIZE)
-    expect(scaledTerminalFontSize(1.25)).toBe(13.75)
-    expect(scaledTerminalFontSize(1.5)).toBe(16.5)
-    expect(scaledTerminalFontSize(0.8)).toBe(8.8)
+    expect(scaledTerminalFontSize(1.25)).toBe(18.75)
+    expect(scaledTerminalFontSize(1.5)).toBe(22.5)
+    expect(scaledTerminalFontSize(0.8)).toBe(12)
     expect(scaledTerminalFontSize(0)).toBe(BASE_TERMINAL_FONT_SIZE)
     expect(scaledTerminalFontSize(-1)).toBe(BASE_TERMINAL_FONT_SIZE)
     expect(scaledTerminalFontSize(Number.NaN)).toBe(BASE_TERMINAL_FONT_SIZE)
