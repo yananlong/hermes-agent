@@ -309,7 +309,7 @@ def test_session_history_uses_session_profile_db(monkeypatch, tmp_path):
 
         def get(self, _key):
             """No stored row: the linked-pointer readers ask ``sessions.get`` before history."""
-            return None
+            return
 
         def read_conversation(self, _key, _request):
             seen["profile"] = True
@@ -352,7 +352,7 @@ def test_session_history_ships_durable_row_ids(monkeypatch):
     class _Db(_HandleRepositories):
         def get(self, _key):
             """No stored row: the linked-pointer readers ask ``sessions.get`` before history."""
-            return None
+            return
 
         def read_conversation(self, _key, request):
             seen["include_row_ids"] = request.include_row_ids
