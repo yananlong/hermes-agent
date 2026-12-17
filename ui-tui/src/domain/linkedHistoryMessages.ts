@@ -116,11 +116,10 @@ const activityMessage = (activity: LinkedToolActivity): Msg => ({
 
 const isVisibleRow = (row: Record<string, unknown>): boolean => row.display_kind !== 'hidden'
 
-/** Pair calls with their result rows by call id before projecting the chronological window. */
-const pairToolRows = (rows: Record<string, unknown>[]) => {
+/** Calls declared on visible assistant rows, indexed by their row and by call id. */
+function collectToolCalls(rows: Record<string, unknown>[]) {
   const callsByRow = new Map<number, ToolCallEntry[]>()
   const callsById = new Map<string, ToolCallEntry[]>()
-  const pairedResultRows = new Set<number>()
 
   for (const [rowIndex, row] of rows.entries()) {
     if (!isVisibleRow(row) || row.role !== 'assistant' || row.tool_calls == null) {
@@ -141,6 +140,16 @@ const pairToolRows = (rows: Record<string, unknown>[]) => {
       }
     }
   }
+
+  return { callsById, callsByRow }
+}
+
+/** Fill each call entry from its result row; returns the result rows that were consumed. */
+function pairToolResults(
+  rows: Record<string, unknown>[],
+  callsById: Map<string, ToolCallEntry[]>
+): Set<number> {
+  const pairedResultRows = new Set<number>()
 
   for (const [rowIndex, row] of rows.entries()) {
     if (!isVisibleRow(row) || row.role !== 'tool') {
@@ -180,7 +189,14 @@ const pairToolRows = (rows: Record<string, unknown>[]) => {
     pairedResultRows.add(rowIndex)
   }
 
-  return { callsByRow, pairedResultRows }
+  return pairedResultRows
+}
+
+/** Pair calls with their result rows by call id before projecting the chronological window. */
+const pairToolRows = (rows: Record<string, unknown>[]) => {
+  const { callsById, callsByRow } = collectToolCalls(rows)
+
+  return { callsByRow, pairedResultRows: pairToolResults(rows, callsById) }
 }
 
 export function toLinkedHistoryMessages(rows: Record<string, unknown>[]): Msg[] {
