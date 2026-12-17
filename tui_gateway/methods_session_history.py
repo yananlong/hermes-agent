@@ -137,6 +137,26 @@ def read_linked_resume_history(resume, profile_scope):
     return resume.child_history(repair=True), display
 
 
+def read_ancestor_display_prefix(resume) -> list:
+    """Ancestor display rows for a linked foreign row's resume (``read_history``'s third part).
+
+    The native reader supplies the row's own projection; the ancestors above it are ordinary
+    Hermes rows, read the way the local resume path reads them (``open_long_read``, retried).
+    """
+    if resume.omit_messages:
+        return []
+
+    from .resume import read_with_retry
+
+    def read() -> list:
+        from persistence_assembly import open_long_read
+
+        with open_long_read(resume.persistence) as reader:
+            return [m.as_openai_message() for m in reader.lineage.ancestor_display_prefix(resume.target)]
+
+    return read_with_retry(read)
+
+
 def read_resume_history(resume, profile_scope) -> tuple:
     """Read resume projections and retire queue residue left by the previous process."""
     db, target = resume.persistence, resume.target
