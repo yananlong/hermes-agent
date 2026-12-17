@@ -4,6 +4,7 @@ children it has already run. The roster itself is pinned by ``tests/gateway/test
 """
 
 from types import SimpleNamespace
+import threading
 
 import pytest
 
@@ -26,8 +27,27 @@ def runtime(monkeypatch, tmp_path):
         reg.clear()
 
     def call(method, **params):
-        return server.dispatch({"id": 1, "method": method,
-                                "params": {"session_id": "ui-owner", **params}}, transport=transport)
+        """One RPC to completion: a pool-dispatched method writes its reply to the transport."""
+        done = threading.Event()
+        reply = {}
+        orig_write = transport.write
+
+        def capture(frame):
+            if isinstance(frame, dict) and frame.get("id") == 1:
+                reply["frame"] = frame
+                done.set()
+            return orig_write(frame)
+
+        transport.write = capture
+        try:
+            resp = server.dispatch({"id": 1, "method": method,
+                                    "params": {"session_id": "ui-owner", **params}}, transport=transport)
+            if resp is not None:
+                return resp
+            assert done.wait(10), f"{method} did not write a response"
+            return reply["frame"]
+        finally:
+            transport.write = orig_write
 
     yield owner, call
     for reg, snapshot in saved:
