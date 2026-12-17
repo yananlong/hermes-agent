@@ -154,6 +154,24 @@ const REDESIGN_KEEPS: Record<string, string> = {
     'cron.createDesc',
     'cron.customHint',
     'tips.items.cron.text'
+  ),
+  // Another client's own session (Codex, Claude Code, Mistral Vibe) and the linked-session store:
+  // "session" is that tool's noun for a native thread, never a Hermes chat, and the import view is
+  // about reading one before it becomes a chat here.
+  ...keep(
+    "a native tool's own session",
+    'sessionImport.codexCallbacksWarning',
+    'sessionImport.claudeThreads',
+    'sessionImport.mistralThreads',
+    'sessionImport.linkedLink',
+    'sessionImport.linkedLinking',
+    'sessionImport.linkedLinkError',
+    'sessionImport.linkedNoThreads',
+    'sessionImport.linkedHandoff',
+    'sessionImport.linkedReadonlyWarning',
+    'sessionImport.hostCapabilityUnknown',
+    'sessionImport.hostCapabilityStore',
+    'sessionImport.hostCapabilityBuild'
   )
 }
 
