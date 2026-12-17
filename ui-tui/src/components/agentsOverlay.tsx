@@ -1,11 +1,20 @@
-import { Box, NoSelect, ScrollBox, type ScrollBoxHandle, Text, useInput, useStdout } from '@hermes/ink'
+import { Box, type Key, NoSelect, ScrollBox, type ScrollBoxHandle, Text, useInput, useStdout } from '@hermes/ink'
 import type {
   DelegationPauseResponse,
   DelegationStatusResponse,
   SubagentInterruptResponse
 } from '@hermes/shared/gateway-types'
 import { useStore } from '@nanostores/react'
-import { type ReactNode, type RefObject, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  type Dispatch,
+  type ReactNode,
+  type RefObject,
+  type SetStateAction,
+  useEffect,
+  useMemo,
+  useRef,
+  useState
+} from 'react'
 
 import { useAgentRoster } from '../app/agentRoster.js'
 import {
@@ -55,6 +64,7 @@ import { OverlayScrollbar } from './overlayScrollbar.js'
 type SortMode = 'depth-first' | 'duration-desc' | 'status' | 'tools-desc'
 type FilterMode = 'all' | 'failed' | 'leaf' | 'running'
 type Status = SubagentProgress['status']
+type ViewMode = 'chat' | 'detail' | 'list' | 'steer' | 'tail'
 
 const SORT_ORDER: readonly SortMode[] = ['depth-first', 'tools-desc', 'duration-desc', 'status']
 const FILTER_ORDER: readonly FilterMode[] = ['all', 'running', 'failed', 'leaf']
@@ -670,6 +680,73 @@ function DiffView({
 
 // ── Main overlay ─────────────────────────────────────────────────────
 
+/** List-mode keys: open the selected row, move the cursor, cycle sort and filter. Returns true
+ *  when the key was consumed. */
+function handleListKeys(o: {
+  ch: string
+  key: Key
+  rowsLength: number
+  selected: SubagentNode | null
+  setCursor: Dispatch<SetStateAction<number>>
+  setFilter: Dispatch<SetStateAction<FilterMode>>
+  setMode: Dispatch<SetStateAction<ViewMode>>
+  setSort: Dispatch<SetStateAction<SortMode>>
+  setToolDetailsToggled: Dispatch<SetStateAction<boolean | null>>
+}): boolean {
+  const { ch, key, selected } = o
+
+  if (key.return && selected) {
+    o.setToolDetailsToggled(null)
+    o.setMode('chat')
+
+    return true
+  }
+
+  if ((key.rightArrow || ch === 'l') && selected) {
+    o.setMode('detail')
+
+    return true
+  }
+
+  if (key.upArrow || ch === 'k' || key.wheelUp) {
+    o.setCursor(c => Math.max(0, c - 1))
+
+    return true
+  }
+
+  if (key.downArrow || ch === 'j' || key.wheelDown) {
+    o.setCursor(c => Math.min(Math.max(0, o.rowsLength - 1), c + 1))
+
+    return true
+  }
+
+  if (ch === 'g') {
+    o.setCursor(0)
+
+    return true
+  }
+
+  if (ch === 'G') {
+    o.setCursor(Math.max(0, o.rowsLength - 1))
+
+    return true
+  }
+
+  if (ch === 's') {
+    o.setSort(m => cycle(SORT_ORDER, m))
+
+    return true
+  }
+
+  if (ch === 'f') {
+    o.setFilter(m => cycle(FILTER_ORDER, m))
+
+    return true
+  }
+
+  return false
+}
+
 /** Where the steer form returns on close: the chat it was opened from, else the detail pane. */
 const steerReturnMode = (mode: 'chat' | 'detail' | 'list' | 'steer' | 'tail'): 'chat' | 'detail' =>
   mode === 'chat' ? 'chat' : 'detail'
@@ -1044,38 +1121,20 @@ export function AgentsOverlay({ gw, initialHistoryIndex = 0, onClose, t }: Agent
     // Enter opens the child's own chat for every row (live and replay): the
     // owner-authorized transcript read serves both; the compact tail stays on
     // 't' and the snapshot detail on 'd' / '→'.
-    if (key.return && selected) {
-      setToolDetailsToggled(null)
-
-      return setMode('chat')
-    }
-
-    if ((key.rightArrow || ch === 'l') && selected) {
-      return setMode('detail')
-    }
-
-    if (key.upArrow || ch === 'k' || key.wheelUp) {
-      return setCursor(c => Math.max(0, c - 1))
-    }
-
-    if (key.downArrow || ch === 'j' || key.wheelDown) {
-      return setCursor(c => Math.min(Math.max(0, rows.length - 1), c + 1))
-    }
-
-    if (ch === 'g') {
-      return setCursor(0)
-    }
-
-    if (ch === 'G') {
-      return setCursor(Math.max(0, rows.length - 1))
-    }
-
-    if (ch === 's') {
-      return setSort(m => cycle(SORT_ORDER, m))
-    }
-
-    if (ch === 'f') {
-      return setFilter(m => cycle(FILTER_ORDER, m))
+    if (
+      handleListKeys({
+        ch,
+        key,
+        rowsLength: rows.length,
+        selected,
+        setCursor,
+        setFilter,
+        setMode,
+        setSort,
+        setToolDetailsToggled
+      })
+    ) {
+      return
     }
   })
 
