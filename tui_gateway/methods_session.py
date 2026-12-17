@@ -571,6 +571,25 @@ class _Resume:
         raw, display, prefix = self.read_history()
         return canonicalize_replay_history(raw), display, raw, prefix
 
+    def display_prefix(self) -> list:
+        """Ancestor display rows for a linked foreign row's resume (``read_history``'s third part).
+
+        The native reader supplies the row's own projection; the ancestors above it are ordinary
+        Hermes rows, read here the way the local path reads them (``open_long_read``, retried).
+        """
+        if self.omit_messages:
+            return []
+
+        from .resume import read_with_retry
+
+        def read() -> list:
+            from persistence_assembly import open_long_read
+
+            with open_long_read(self.persistence) as reader:
+                return [m.as_openai_message() for m in reader.lineage.ancestor_display_prefix(self.target)]
+
+        return read_with_retry(read)
+
     def info(self, cwd: str, overrides: dict) -> dict:
         return _lazy_resume_info(cwd, model=(overrides.get("model_override") or {}).get("model") or "",
                                  provider=overrides.get("provider_override") or "", profile=self.profile)
