@@ -294,8 +294,8 @@ def _is_display_hidden_marker(role: str | None, text: str) -> bool:
 
 
 def _expand_skill_invocation_for_replay(text: str, task_id: str) -> str:
-    """Inverse of :func:`_skill_scaffold_projection`: rewind/regenerate hands back the projected invocation,
-    and re-running it verbatim would drop the skill. Unchanged when not resolvable."""
+    """Inverse of :func:`tui_gateway.session_history_rows._skill_scaffold_projection`: rewind/regenerate
+    hands back the projected invocation, and re-running it verbatim would drop the skill. Unchanged when not resolvable."""
     head, _, arg = (text or "").strip().partition(" ")
     if not head.startswith("/"):
         return text
