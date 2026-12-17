@@ -104,7 +104,7 @@ class _RecordingLock:
 def _ancillary_fixture(monkeypatch, *, on_enter=None, snapshot=None):
     from gateway import session_ancillary
     lock = _RecordingLock(on_enter)
-    live = SimpleNamespace(event_stream=SimpleNamespace(lock=lock), source=None)
+    live = SimpleNamespace(event_stream=SimpleNamespace(lock=lock), source=None, show_reasoning=False)
     authority = SimpleNamespace(sessions={"s1": live}, persistence=None)
     monkeypatch.setattr(session_ancillary, "authorize", lambda *a, **k: None)
     monkeypatch.setattr(session_ancillary, "control_snapshot", snapshot or (lambda authority, ref: {"revision": "r1"}))
@@ -194,7 +194,7 @@ async def test_subagent_tail_reads_transcript_outside_event_stream_lock(monkeypa
 
     from gateway import session_ancillary
     lock = _TrackingLock()
-    live = SimpleNamespace(event_stream=SimpleNamespace(lock=lock), source=None)
+    live = SimpleNamespace(event_stream=SimpleNamespace(lock=lock), source=None, show_reasoning=False)
     authority = SimpleNamespace(sessions={"s1": live}, persistence=None)
     ref = SimpleNamespace(session_id="s1", profile_id="fixture")
     connection = SimpleNamespace(authority=authority)
@@ -228,7 +228,11 @@ def test_project_tail_returns_response_dict_not_raw_path(monkeypatch, tmp_path):
 
     from gateway import session_ancillary
 
-    authority = SimpleNamespace(sessions={}, persistence=None)
+    # The projection reads the session's reasoning display preference; the RPC refuses a
+    # session that is not live (not_found), so a direct call carries one.
+    authority = SimpleNamespace(
+        sessions={"s1": SimpleNamespace(show_reasoning=False, source=None)},
+        persistence=None, runner=SimpleNamespace())
     ref = SimpleNamespace(session_id="s1", profile_id="fixture")
     monkeypatch.setattr(session_ancillary, "_require_current_route", lambda *a, **k: None)
     monkeypatch.setattr(

@@ -75,7 +75,8 @@ async def probe(mode):
                 assert 'PRIVATE_' not in json.dumps(snap) and len(snap['revision']) == 64
                 assert raw_holder(authority.persistence)._conn.total_changes == before
                 for method, expected in [('process.list', {'processes': []}),
-                                         ('subagent.list', {'subagents': [], 'delegations': []})]:
+                                         # 'stored' is the owner's stored-child roster (empty here).
+                                         ('subagent.list', {'subagents': [], 'stored': [], 'delegations': []})]:
                     result = await rpc(ws, method, session_id=sid)
                     assert result.get('result') == expected, result
                 assert authority.agent(ref) is None
