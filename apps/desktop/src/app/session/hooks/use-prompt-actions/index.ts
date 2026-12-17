@@ -433,7 +433,7 @@ export function usePromptActions({
             role,
             parts: [textPart(body)],
             // Said aloud to a voice chat: the row the backend stores carries the same flag.
-            ...(options.voiceAside && { voiceAside: true as const })
+            ...(options.voiceAside && { voiceAside: true as const }),
             ...(options.correction ? { correction: true as const } : {})
           }
 

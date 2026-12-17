@@ -647,9 +647,6 @@ function legacyActivityParts(reply: string, timestamp: number | undefined): Chat
     return [{ ...activityPart, completedAt: timestamp, result: '' } as ChatMessagePart]
   })
 }
-    }
-  }
-}
 
 export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
   const result: ChatMessage[] = []
