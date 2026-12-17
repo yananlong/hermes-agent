@@ -124,6 +124,27 @@ def test_reader_reads_a_record_doubles_auto_attribute_as_no_configuration():
     assert linked_foreign_kind(_HandleStore({"row": record}), "row") is None
 
 
+def test_the_claude_and_mistral_readers_read_a_legacy_dict_row_store():
+    """Both native-id readers accept the other store shape (``get_session`` -> dict row).
+
+    They used to index ``store.sessions.get`` directly, so a legacy ``SessionDB``-shaped store
+    raised AttributeError — and a caller that gates on "is this row linked?" turned that into a
+    failure of an ordinary turn instead of a "not linked" answer.
+    """
+    from hermes_cli.claude_linked_history import linked_claude_session_id
+    from hermes_cli.mistral_linked_history import linked_mistral_session_id
+
+    db = _SpyDB({
+        "claude-row": {"model_config": json.dumps({"claude_linked_thread": True, "claude_session_id": CLAUDE_ID})},
+        "mistral-row": {"model_config": {"mistral_linked_thread": True, "mistral_session_id": MISTRAL_ID}},
+        "ordinary": {"model_config": {}},
+    })
+    assert linked_claude_session_id(db, "claude-row") == CLAUDE_ID
+    assert linked_mistral_session_id(db, "mistral-row") == MISTRAL_ID
+    assert linked_claude_session_id(db, "ordinary") is None
+    assert linked_mistral_session_id(db, "missing") is None
+
+
 @pytest.mark.parametrize("raw", ["{not json", '["a list"]', "3", "null-ish"])
 def test_reader_refuses_a_configuration_it_cannot_validate(raw):
     with pytest.raises(LinkedConfigUnreadable):
