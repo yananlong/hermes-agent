@@ -428,6 +428,72 @@ function handlePagerKey(ch: string, key: Key, pagerPageSize: number) {
   }
 }
 
+/** The prompt overlays that own the keyboard while they are up. */
+const promptOverlayOf = (overlay: OverlayState) =>
+  overlay.approval ||
+  overlay.billing ||
+  overlay.clarify ||
+  overlay.confirm ||
+  overlay.connection ||
+  overlay.rewind ||
+  overlay.subscription
+
+/** Keys that arrive while a prompt overlay blocks the composer: the in-prompt keys stay with
+ * their own handlers, Ctrl+C cancels, the pager/widgets own their chords. Returns true when the
+ * key is consumed; a scroll key falls through to the global scroll handlers (false). */
+function handleBlockedKeys(o: {
+  cancelOverlayFromCtrlC: () => void
+  ch: string
+  key: Key
+  overlay: OverlayState
+  pagerPageSize: number
+  scrollTranscript: (delta: number) => void
+}): boolean {
+  const { ch, key, overlay } = o
+  const promptOverlay = promptOverlayOf(overlay)
+  const fallThroughForScroll = promptOverlay && shouldFallThroughForScroll(key)
+  // Default-mode backtrack browses the real transcript: ↑↓/jk scroll it a row.
+  const browseRow = $overlayState.get().rewind && !NATIVE_MODE ? browseScrollRow(ch, key) : 0
+
+  if (browseRow) {
+    o.scrollTranscript(browseRow)
+
+    return true
+  }
+
+  if (promptOverlay && !fallThroughForScroll) {
+    if (isCtrl(key, ch, 'c')) {
+      o.cancelOverlayFromCtrlC()
+    }
+
+    return true
+  }
+
+  if (overlay.pager) {
+    handlePagerKey(ch, key, o.pagerPageSize)
+
+    return true
+  }
+
+  // Widget apps (SDK): the active app owns every key while open. This
+  // supersedes the demo-only handleStackedModalInput routing from #68999
+  // — grid-test/dialog are now widget apps, so the topmost-modal-owns-
+  // input contract is enforced structurally by the single active widget.
+  if (overlay.widget && dispatchWidgetInput({ ch, key })) {
+    return true
+  }
+
+  if (isCtrl(key, ch, 'c') || (key.escape && hasSensitivePrompt(overlay))) {
+    o.cancelOverlayFromCtrlC()
+  } else if (key.escape && overlay.sessions) {
+    patchOverlayState({ sessions: false })
+  }
+
+  // When a prompt overlay is up and the user pressed a scroll key, fall
+  // through to the global scroll handlers instead of consuming it.
+  return !fallThroughForScroll
+}
+
 export function useInputHandlers(ctx: InputHandlerContext): InputHandlerResult {
   const { actions, composer, gateway, terminal, voice, wheelStep } = ctx
   const { actions: cActions, refs: cRefs, state: cState } = composer
@@ -687,15 +753,6 @@ export function useInputHandlers(ctx: InputHandlerContext): InputHandlerResult {
     []
   )
 
-  const promptOverlay =
-    overlay.approval ||
-    overlay.billing ||
-    overlay.clarify ||
-    overlay.confirm ||
-    overlay.connection ||
-    overlay.rewind ||
-    overlay.subscription
-
   useInput((ch, key, event) => {
     const navigateCompletions =
       (key.upArrow || key.downArrow) && cState.completions.length && cState.input && cState.historyIdx === null
@@ -736,61 +793,16 @@ export function useInputHandlers(ctx: InputHandlerContext): InputHandlerResult {
       return
     }
 
-    if (isBlocked) {
-      // When approval/clarify/confirm overlays are active, their own useInput
-      // handlers must receive keystrokes (arrow keys, numbers, Enter).  Only
-      // intercept Ctrl+C here so the user can deny/dismiss — all other keys
-      // fall through to the component-level handlers.
-      //
-      // Scroll inputs (wheel / PageUp / PageDown / Shift+↑↓) are special:
-      // they must reach the transcript scroll handlers below even with a
-      // prompt up.  Long-thread context the prompt is asking about often
-      // lives above the visible viewport, and being unable to read it while
-      // answering felt like the prompt had locked the entire UI.  Explicitly
-      // skip the prompt-overlay early-return for scroll keys so they fall
-      // through to the wheel / PageUp / Shift+arrow handlers below.
-      const fallThroughForScroll = promptOverlay && shouldFallThroughForScroll(key)
-
-      // Default-mode backtrack browses the real transcript: ↑↓/jk scroll it a row.
-      const browseRow = $overlayState.get().rewind && !NATIVE_MODE ? browseScrollRow(ch, key) : 0
-
-      if (browseRow) {
-        return scrollTranscript(browseRow)
-      }
-
-      if (promptOverlay && !fallThroughForScroll) {
-        if (isCtrl(key, ch, 'c')) {
-          cancelOverlayFromCtrlC()
-        }
-
-        return
-      }
-
-      if (overlay.pager) {
-        return handlePagerKey(ch, key, pagerPageSize)
-      }
-
-      // Widget apps (SDK): the active app owns every key while open. This
-      // supersedes the demo-only handleStackedModalInput routing from #68999
-      // — grid-test/dialog are now widget apps, so the topmost-modal-owns-
-      // input contract is enforced structurally by the single active widget.
-      if (overlay.widget && dispatchWidgetInput({ ch, key })) {
-        return
-      }
-
-      if (isCtrl(key, ch, 'c') || (key.escape && hasSensitivePrompt(overlay))) {
-        cancelOverlayFromCtrlC()
-      } else if (key.escape && overlay.sessions) {
-        patchOverlayState({ sessions: false })
-      }
-
-      // When a prompt overlay is up and the user pressed a scroll key, fall
-      // through to the global scroll handlers below instead of returning.
-      // Otherwise nothing above this comment matched, and there's nothing
-      // useful to do for an arbitrary key while blocked.
-      if (!fallThroughForScroll) {
-        return
-      }
+    // When approval/clarify/confirm overlays are active, their own useInput
+    // handlers must receive keystrokes (arrow keys, numbers, Enter). Only
+    // Ctrl+C is intercepted here so the user can deny/dismiss; scroll inputs
+    // (wheel / PageUp / PageDown / Shift+↑↓) still fall through to the
+    // transcript handlers below.
+    if (
+      isBlocked &&
+      handleBlockedKeys({ cancelOverlayFromCtrlC, ch, key, overlay, pagerPageSize, scrollTranscript })
+    ) {
+      return
     }
 
     if (navigateCompletions) {
