@@ -14,9 +14,9 @@ from agent.context_compressor import ContextCompressor
 from agent.conversation_compression import (
     CompressionCommitFence,
     _run_summary_dispatch,
-    _working_attempt_is_current,
     compress_context,
 )
+from agent.conversation_compression_attempts import _working_attempt_is_current
 from agent.native_manual_compaction import (
     try_native_manual_compaction,
     wrap_compress_with_native_manual,

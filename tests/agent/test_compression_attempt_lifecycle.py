@@ -30,11 +30,13 @@ import agent.conversation_compression as cc
 
 from agent.conversation_compression import (
     CompressionCommitFence,
-    _claim_compressor_attempt,
-    _mark_compressor_working_attempt,
     compress_context,
     compression_blocked_transiently,
     run_compress_context_with_progress_timeout,
+)
+from agent.conversation_compression_attempts import (
+    _claim_compressor_attempt,
+    _mark_compressor_working_attempt,
 )
 from tests.fixtures.storage_seed import seed_messages, seed_session
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle

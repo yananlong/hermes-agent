@@ -15,10 +15,10 @@ from unittest.mock import patch
 
 import os
 
-from agent.conversation_compression import (
+from agent.conversation_compression import compress_context
+from agent.conversation_compression_attempts import (
     _claim_compressor_attempt,
     _mark_compressor_working_attempt,
-    compress_context,
 )
 from tests.fixtures.storage_seed import seed_messages, seed_session
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
