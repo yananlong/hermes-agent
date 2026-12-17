@@ -319,7 +319,7 @@ async def test_latched_steer_whose_agent_is_never_built_is_requeued_not_lost(tmp
         with caplog.at_level(logging.ERROR, logger='tui_gateway.contracts.registry'):
             check_result(CANONICAL_METHODS['session.steer'], reply)
         assert 'violates its wire contract' not in caplog.text
-        assert authority.pending_steers['s'][1] == [(reply['correction_id'], STEER_TEXT)]
+        assert authority.pending_steers['s'][1] == [(reply['correction_id'], STEER_TEXT, None)]
 
         release.set()  # the turn ends without ever building its agent
         await asyncio.wait_for(authority.sessions['s'].task, 5)
