@@ -260,7 +260,7 @@ def steer_active_children(agent, text, *, ticket=None):
         try:
             accepted += bool(steer(text))
         except Exception as exc:  # health: allow BLE001 -- one child's steered model call can raise anything; its sibling must still receive the correction
-            logger.warning('Steer into subagent %r failed: %s', getattr(child, '_delegate_id', child), exc)
+            logger.warning('Steer into subagent %r failed: %s', getattr(child, '_subagent_id', child), exc)
     if accepted and ticket is not None:
         forwarded = getattr(agent, 'correction_forwarded', None)
         if callable(forwarded):
