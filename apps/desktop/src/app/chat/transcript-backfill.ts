@@ -15,6 +15,7 @@
  * drift on the next page.
  */
 
+import { type NativeHistoryOwner, readNativeTranscriptPage } from '@/api/native-session-history'
 import {
   dropPageFoldsCutByTheBoundary,
   dropPageRowsOfStoppedTurns,
@@ -23,7 +24,6 @@ import {
 } from '@/app/chat/transcript-receipt-turns'
 import { transcriptRowIds } from '@/app/session/hooks/use-session-actions/pending-turn-identity'
 import { getOlderSessionMessages, getSessionMessages, type ProfileScope } from '@/hermes'
-import { readNativeTranscriptPage, type NativeHistoryOwner } from '@/api/native-session-history'
 import { type ChatMessage, chatMessageText, toChatMessages } from '@/lib/chat-messages'
 import { nativeRowKey, nativeRowMessageId } from '@/lib/chat-messages/native-row-id'
 import {
@@ -1225,13 +1225,13 @@ export function backfillOlderTranscriptPage(request: BackfillRequest): Promise<b
     const existing = transcriptTailState(storedSessionId, profile)
     if (existing?.native?.error === 'changed') {
       const owner = existing.profile
-      if (!request.applyResetPage || !owner || typeof owner !== 'object' || !owner.profile) return false
+      if (!request.applyResetPage || !owner || typeof owner !== 'object' || !owner.profile) {return false}
       try {
         const page = await readNativeTranscriptPage(storedSessionId, {
           connectionId: owner.connectionId ?? null,
           profile: owner.profile
         })
-        if (!request.isCurrent() || transcriptTailState(storedSessionId, profile) !== existing) return false
+        if (!request.isCurrent() || transcriptTailState(storedSessionId, profile) !== existing) {return false}
         request.applyResetPage(toChatMessages(page.messages))
         resetNativeTranscriptTail(storedSessionId, page, profile)
         return true

@@ -396,7 +396,7 @@ export function setNativeHistoryError(
   error: 'changed' | 'unavailable'
 ): void {
   const entry = resolveTailEntry(storedSessionId, profile)
-  if (!entry?.[1].native) return
+  if (!entry?.[1].native) {return}
   setTranscriptTailEntry(entry[0], { ...entry[1], native: { ...entry[1].native, error } })
 }
 

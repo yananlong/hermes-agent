@@ -14,8 +14,8 @@ import { type CodexLinkResult, type CodexThreadPage, codexThreadRequest } from '
 import { agentDisplayName, continueReason, linkBlockedReason } from './capability'
 import { capabilityHost, capabilityReasonText } from './capability-copy'
 import { HostCapabilityStrip } from './host-capability-strip'
-import { ThreadLinkFooter } from './thread-view-parts'
 import { ThreadListPanel } from './thread-list-panel'
+import { ThreadLinkFooter } from './thread-view-parts'
 import { useHostCapability } from './use-host-capability'
 
 interface CodexThreadViewProps {

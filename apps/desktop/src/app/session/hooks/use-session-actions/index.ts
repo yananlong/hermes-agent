@@ -4,7 +4,6 @@ import { useStore } from '@nanostores/react'
 import { useCallback, useEffect, useRef } from 'react'
 
 import { LinkedHistoryChangedError } from '@/api/native-session-history'
-import { NO_PROJECT_ID } from '@/app/chat/sidebar/projects/workspace-groups'
 import {
   extendRefreshPageToOverlap,
   graftRefreshedTailOntoBackfill,
@@ -151,6 +150,7 @@ import { clearNotificationsForDeletion, sessionDeletionPolicy } from './deletion
 import { captureDisplayHydration } from './display-hydration'
 import { paintFallbackRecovery, recoverFallbackInFlightTurn } from './fallback-journal-recovery'
 import { type FreshSessionDraftOptions, normalizeNewChatWorkspaceTarget, revealWorkspaceOnFreshDraft } from './fresh-draft-options'
+import { linkedResumeEntry } from './linked-resume-entry'
 import { applyNewSessionTitle } from './new-session-title'
 import type { BranchLoadedSessionOptions, BranchTarget, SessionActionsOptions } from './options'
 import {
@@ -179,13 +179,8 @@ import {
   recoveredTurnFields,
   rereadPageAfterResumeBarrier
 } from './resume-barrier-reread'
-import { linkedResumeEntry } from './linked-resume-entry'
-import { lostTranscriptLatch } from './resume-lost-latch'
-import { readWarmCache } from './warm-cache'
-import { preferredResumeMessages } from './resume-preferred-messages'
-import { projectResumedPrompts } from './resume-prompt-projection'
-import { prefetchAgainstAttach } from './resume-prefetch'
 import { clearResumeLatches, clearResumeToasts, notifyResumeFailed, type ResumeAttemptOptions } from './resume-latches'
+import { lostTranscriptLatch } from './resume-lost-latch'
 import {
   ambientResumeConnectionId,
   closeSettingsRoute,
@@ -202,7 +197,6 @@ import { coldTranscriptPrefetch, prefetchAgainstAttach, resumeScopeProfile, star
 import { projectResumedPrompts } from './resume-prompt-projection'
 import {
   livePromptStreamId,
-  liveTurnSettledDuringResume,
   reconcileAuthoritativeChatMessages,
   reconcileAuthoritativeMessages,
   resumedStreamTarget,

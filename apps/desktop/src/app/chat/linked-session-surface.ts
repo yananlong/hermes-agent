@@ -6,7 +6,7 @@
 
 import { useMemo } from 'react'
 
-import { useI18n } from '@/i18n'
+import type { useI18n } from '@/i18n'
 import { linkedForeignAgent } from '@/lib/linked-session'
 import { useStoreSelector } from '@/lib/use-session-slice'
 import { $sessions, sessionMatchesStoredId } from '@/store/session'

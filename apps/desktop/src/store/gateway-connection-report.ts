@@ -2,12 +2,12 @@
 // mirror a backend's socket state into the global composer state, holding OS notifications
 // and per-build capability caches on open. Extracted from ``gateway.ts`` for the file ratchet.
 
-import { markNativeNotifyBaseline } from '@/store/notify-baseline'
-import { resetHostCapabilityCache } from '@/store/host-capability-cache'
-import { setGatewayState } from '@/store/session'
-
 import type { ConnectionState } from '@hermes/shared'
+
 import { gatewayState } from '@/store/gateway-registry-state'
+import { resetHostCapabilityCache } from '@/store/host-capability-cache'
+import { markNativeNotifyBaseline } from '@/store/notify-baseline'
+import { setGatewayState } from '@/store/session'
 
 const g = gatewayState()
 
