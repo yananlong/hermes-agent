@@ -57,39 +57,9 @@ export interface ToolResultDetails {
   text?: string
 }
 
-const terminalEnvelope = (value: unknown): ToolResultDetails | undefined => {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    return undefined
-  }
-
-  const record = value as Record<string, unknown>
-
-  if (typeof record.output !== 'string' || (!('exit_code' in record) && !('error' in record))) {
-    return undefined
-  }
-
-  const parts: string[] = []
-
-  if (record.output) {
-    parts.push(record.output)
-  }
-
-  const error = typeof record.error === 'string' ? record.error.trim() : ''
-
-  if (error && !record.output.includes(error)) {
-    parts.push(error)
-  } else if (record.error != null && record.error !== false && typeof record.error !== 'string') {
-    parts.push(`error: ${JSON.stringify(record.error, null, 2) ?? String(record.error)}`)
-  }
-
-  const exit = record.exit_code
-  const exitCode = typeof exit === 'number' && Number.isFinite(exit) ? exit : undefined
-
-  if (exitCode !== undefined && exitCode !== 0) {
-    parts.push(`[exit ${exitCode}]`)
-  } else if (exitCode === undefined && record.exit_code != null) {
-    parts.push(`exit code: ${String(record.exit_code)}`)
-  }
+/** Extra envelope fields (`status`, `duration_ms`, ...) as readable `label: value` lines. */
+function terminalExtraLines(record: Record<string, unknown>): string[] {
+  const lines: string[] = []
 
   for (const [key, extra] of Object.entries(record)) {
     if (key === 'output' || key === 'error' || key === 'exit_code' || extra == null || extra === '') {
@@ -105,16 +75,93 @@ const terminalEnvelope = (value: unknown): ToolResultDetails | undefined => {
       text = String(extra)
     }
 
-    parts.push(`${label}: ${text}`)
+    lines.push(`${label}: ${text}`)
   }
 
+  return lines
+}
+
+/** The envelope's error text, trimmed; '' when absent or non-string. */
+const terminalErrorText = (record: Record<string, unknown>): string =>
+  typeof record.error === 'string' ? record.error.trim() : ''
+
+/** `error` as one body part: its text when the output does not already carry it, else its JSON form. */
+function terminalErrorPart(record: Record<string, unknown>, output: string): string | undefined {
+  const error = terminalErrorText(record)
+
+  if (error && !output.includes(error)) {
+    return error
+  }
+
+  if (record.error != null && record.error !== false && typeof record.error !== 'string') {
+    return `error: ${JSON.stringify(record.error, null, 2) ?? String(record.error)}`
+  }
+
+  return undefined
+}
+
+/** The exit-status part, when the envelope carries a nonzero or non-numeric exit code. */
+function terminalExitPart(record: Record<string, unknown>, exitCode: number | undefined): string | undefined {
+  if (exitCode !== undefined && exitCode !== 0) {
+    return `[exit ${exitCode}]`
+  }
+
+  if (exitCode === undefined && record.exit_code != null) {
+    return `exit code: ${String(record.exit_code)}`
+  }
+
+  return undefined
+}
+
+/** Whether the envelope reports a failed command. */
+function terminalFailed(record: Record<string, unknown>, exitCode: number | undefined, error: string): boolean {
   const status = typeof record.status === 'string' ? record.status.toLowerCase() : ''
   const hasError = typeof record.error === 'string' ? error.length > 0 : Boolean(record.error)
   const explainedExit = typeof record.exit_code_meaning === 'string' && record.exit_code_meaning.trim().length > 0
-  const failed =
+
+  return (
     hasError ||
     (exitCode !== undefined && exitCode !== 0 && !explainedExit) ||
     ['error', 'failed', 'blocked'].includes(status)
+  )
+}
+
+const terminalEnvelope = (value: unknown): ToolResultDetails | undefined => {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return undefined
+  }
+
+  const record = value as Record<string, unknown>
+
+  if (typeof record.output !== 'string' || (!('exit_code' in record) && !('error' in record))) {
+    return undefined
+  }
+
+  const output = record.output
+  const parts: string[] = []
+
+  if (output) {
+    parts.push(output)
+  }
+
+  const error = terminalErrorText(record)
+  const errorPart = terminalErrorPart(record, output)
+
+  if (errorPart !== undefined) {
+    parts.push(errorPart)
+  }
+
+  const exit = record.exit_code
+  const exitCode = typeof exit === 'number' && Number.isFinite(exit) ? exit : undefined
+  const exitPart = terminalExitPart(record, exitCode)
+
+  if (exitPart !== undefined) {
+    parts.push(exitPart)
+  }
+
+  parts.push(...terminalExtraLines(record))
+
+  const failed = terminalFailed(record, exitCode, error)
 
   return {
     ...(exitCode !== undefined && { exitCode }),
@@ -134,9 +181,12 @@ const isTextBlock = (block: unknown): block is Record<string, unknown> =>
   (block as Record<string, unknown>).type === 'text' &&
   typeof (block as Record<string, unknown>).text === 'string'
 
-const typedTextResult = (value: unknown): ToolResultDetails | undefined => {
-  const record =
-    value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined
+/** The block lists a result body may carry: the value itself, `content`, `output`, or a direct
+ *  text block. The first list holding a text block is the one rendered. */
+function contentCandidates(
+  value: unknown,
+  record: Record<string, unknown> | undefined
+): { blocks: unknown[]; source?: string }[] {
   const candidates: { blocks: unknown[]; source?: string }[] = []
 
   if (Array.isArray(value)) {
@@ -155,6 +205,52 @@ const typedTextResult = (value: unknown): ToolResultDetails | undefined => {
     }
   }
 
+  return candidates
+}
+
+/** `Text metadata:` lines for the annotations carried beside each text block. */
+function annotatedBlockParts(textBlocks: Record<string, unknown>[]): string[] {
+  const parts: string[] = []
+
+  for (const block of textBlocks) {
+    const annotations = Object.fromEntries(Object.entries(block).filter(([key]) => key !== 'type' && key !== 'text'))
+
+    if (Object.keys(annotations).length) {
+      parts.push(`Text metadata:\n${JSON.stringify(annotations, null, 2)}`)
+    }
+  }
+
+  return parts
+}
+
+/** `label:` + body lines for the record's own metadata fields (the rendered block list's source
+ *  and the error flags are excluded). */
+function recordMetadataParts(record: Record<string, unknown>, source: string | undefined): string[] {
+  const parts: string[] = []
+
+  for (const [key, metadata] of Object.entries(record)) {
+    if (
+      key === source ||
+      key === 'isError' ||
+      key === 'is_error' ||
+      (source === 'direct' && (key === 'type' || key === 'text' || key === 'annotations')) ||
+      metadata == null
+    ) {
+      continue
+    }
+
+    const label = RESULT_METADATA_LABELS[key] ?? `${key.replace(/([A-Z])/g, ' $1').replaceAll('_', ' ')}: `
+    const body = typeof metadata === 'string' ? metadata : (JSON.stringify(metadata, null, 2) ?? String(metadata))
+    parts.push(`${label}${label.endsWith(': ') ? '' : ':'}\n${body}`)
+  }
+
+  return parts
+}
+
+const typedTextResult = (value: unknown): ToolResultDetails | undefined => {
+  const record =
+    value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined
+  const candidates = contentCandidates(value, record)
   const candidate = candidates.find(({ blocks }) => blocks.some(isTextBlock))
 
   if (!candidate) {
@@ -171,30 +267,10 @@ const typedTextResult = (value: unknown): ToolResultDetails | undefined => {
     parts.push(`Additional content:\n${JSON.stringify(additionalBlocks, null, 2) ?? String(additionalBlocks)}`)
   }
 
-  for (const block of textBlocks) {
-    const annotations = Object.fromEntries(Object.entries(block).filter(([key]) => key !== 'type' && key !== 'text'))
-
-    if (Object.keys(annotations).length) {
-      parts.push(`Text metadata:\n${JSON.stringify(annotations, null, 2)}`)
-    }
-  }
+  parts.push(...annotatedBlockParts(textBlocks))
 
   if (record) {
-    for (const [key, metadata] of Object.entries(record)) {
-      if (
-        key === source ||
-        key === 'isError' ||
-        key === 'is_error' ||
-        (source === 'direct' && (key === 'type' || key === 'text' || key === 'annotations')) ||
-        metadata == null
-      ) {
-        continue
-      }
-
-      const label = RESULT_METADATA_LABELS[key] ?? `${key.replace(/([A-Z])/g, ' $1').replaceAll('_', ' ')}: `
-      const body = typeof metadata === 'string' ? metadata : (JSON.stringify(metadata, null, 2) ?? String(metadata))
-      parts.push(`${label}${label.endsWith(': ') ? '' : ':'}\n${body}`)
-    }
+    parts.push(...recordMetadataParts(record, source))
   }
 
   const error = record?.isError === true || record?.is_error === true || Boolean(record?.error)
