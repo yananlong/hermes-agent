@@ -1,5 +1,6 @@
 // Dashboard theme + plugin-hub wire types (sibling of ``api.ts``, which re-exports them).
 import type { DashboardTheme } from "@/themes/types";
+import type { MemoryProviderInfo } from "./api-memory";
 
 // ── Dashboard theme types ───────────────────────────────────────────
 
