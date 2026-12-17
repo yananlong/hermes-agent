@@ -110,6 +110,20 @@ def test_reader_returns_empty_for_a_row_it_cannot_reach():
     assert linked_foreign_kind(_BrokenHandle(), "row") == "foreign"
 
 
+def test_reader_reads_a_record_doubles_auto_attribute_as_no_configuration():
+    """A record that answers ``getattr`` for anything has no stored cell, so nothing to validate.
+
+    An unrelated surface's ``MagicMock`` session store answers every attribute with a fresh mock;
+    reading that as a configuration refused whole ordinary turns with
+    ``linked_foreign_config_unreadable``. Only text, a mapping or null is a cell this reader reads.
+    """
+    from unittest.mock import MagicMock
+
+    record = MagicMock()
+    assert row_model_config(_HandleStore({"row": record}), "row") == {}
+    assert linked_foreign_kind(_HandleStore({"row": record}), "row") is None
+
+
 @pytest.mark.parametrize("raw", ["{not json", '["a list"]', "3", "null-ish"])
 def test_reader_refuses_a_configuration_it_cannot_validate(raw):
     with pytest.raises(LinkedConfigUnreadable):
