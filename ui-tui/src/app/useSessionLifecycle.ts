@@ -17,8 +17,8 @@ import { type RefObject, useCallback, useEffect, useMemo, useRef } from 'react'
 
 import { STARTUP_WORKSPACE_CWD } from '../config/env.js'
 import { buildSetupRequiredSections, setupRequiredTitle } from '../content/setup.js'
-import { introMsg, toTranscriptMessages } from '../domain/messages.js'
 import { toLinkedHistoryMessages } from '../domain/linkedHistoryMessages.js'
+import { introMsg, toTranscriptMessages } from '../domain/messages.js'
 import { ZERO } from '../domain/usage.js'
 import { type GatewayClient } from '../gatewayClient.js'
 import { t } from '../i18n/runtime.js'
@@ -31,7 +31,7 @@ import type { Msg, PanelSection } from '../types.js'
 import { noteBackgroundHandoff } from './backgroundSessionNotices.js'
 import { applyConnectionRequest, clearConnectionOperation } from './connectionOperationStore.js'
 import type { ComposerActions, GatewayRpc, StateSetter } from './interfaces.js'
-import { linkedHistoryPage, LinkedHistoryWindow, type HistoryRequest } from './linkedHistory.js'
+import { type HistoryRequest, linkedHistoryPage, LinkedHistoryWindow } from './linkedHistory.js'
 import { patchOverlayState } from './overlayStore.js'
 import { markCorrectionShown } from './pendingBubbles.js'
 import { scheduleResumeScrollToBottom } from './sessionResumeView.js'
@@ -630,7 +630,9 @@ export function useSessionLifecycle(opts: UseSessionLifecycleOptions) {
     (active: NonNullable<typeof linkedHistory.current>, generation: number, scroll: ScrollBoxHandle | null, oldHeight: number) => {
       const current = () => linkedHistoryGeneration.current === generation &&
         linkedHistory.current === active && getUiState().sid === active.sessionId
-      if (!current()) return
+      if (!current()) {
+        return
+      }
 
       const messages = toLinkedHistoryMessages(active.window.rows)
       setHistoryItems(previous =>
@@ -641,7 +643,9 @@ export function useSessionLifecycle(opts: UseSessionLifecycleOptions) {
       // After Ink measures the spliced rows, move the viewport by exactly the height the prepend
       // added: the currently visible content stays put instead of jumping.
       const anchor = setTimeout(() => {
-        if (!current() || scrollRef.current !== scroll || !scroll || scroll.isSticky()) return
+        if (!current() || scrollRef.current !== scroll || !scroll || scroll.isSticky()) {
+          return
+        }
         scroll.adjustScrollTop(Math.max(0, scroll.getScrollHeight() - oldHeight))
       }, 50)
       anchorTimers.current.add(anchor)
@@ -655,9 +659,13 @@ export function useSessionLifecycle(opts: UseSessionLifecycleOptions) {
     if (!active || active.loading || getUiState().sid !== active.sessionId) {
       return
     }
-    if (direction === 'older' && !active.window.cursor) return
+    if (direction === 'older' && !active.window.cursor) {
+      return
+    }
     if (direction === 'newer' && !active.window.hasNewer) {
-      if (active.window.newerLost) sys(t('session.linked.reopen'))
+      if (active.window.newerLost) {
+        sys(t('session.linked.reopen'))
+      }
       return
     }
 
@@ -670,8 +678,11 @@ export function useSessionLifecycle(opts: UseSessionLifecycleOptions) {
     const oldHeight = scroll?.getScrollHeight() ?? 0
 
     try {
-      if (direction === 'older') await active.window.loadOlder()
-      else await active.window.loadNewer()
+      if (direction === 'older') {
+        await active.window.loadOlder()
+      } else {
+        await active.window.loadNewer()
+      }
       spliceLinkedPage(active, generation, scroll, oldHeight)
     } catch (error) {
       if (linkedHistory.current === active && linkedHistoryGeneration.current === generation) {

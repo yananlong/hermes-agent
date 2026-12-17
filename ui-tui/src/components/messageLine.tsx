@@ -184,7 +184,7 @@ export const MessageLine = memo(function MessageLine({
       )
     }
 
-    return <ToolRow compact={compact} cols={cols} emptyLabel={T.emptyToolResult} msg={msg} theme={t} />
+    return <ToolRow cols={cols} compact={compact} emptyLabel={T.emptyToolResult} msg={msg} theme={t} />
   }
 
   // A tool's image, hung under its trail line at the body indent.
