@@ -6,6 +6,13 @@ import { compactPreview, formatToolCall } from '../lib/text.js'
 import type { Theme } from '../theme.js'
 import type { LinkedToolActivity } from '../types.js'
 
+/** The leading state glyph for a tool activity row. */
+const statusGlyph = (inProgress: boolean, tool: LinkedToolActivity): string =>
+  inProgress ? '◌' : tool.error ? '✗' : tool.succeeded ? '✓' : !tool.complete ? '?' : '·'
+
+const toolStatusColor = (inProgress: boolean, tool: LinkedToolActivity, theme: Theme): string =>
+  tool.error ? theme.color.error : tool.succeeded ? theme.color.ok : inProgress ? theme.color.accent : theme.color.muted
+
 /** Compact tool activity shared by linked history and delegated chats. */
 export function ToolActivityRow({
   expandDetails,
@@ -28,9 +35,8 @@ export function ToolActivityRow({
 
   useEffect(() => setExpanded(expandDetails), [expandDetails])
 
-  const status = inProgress ? '◌' : tool.error ? '✗' : tool.succeeded ? '✓' : !tool.complete ? '?' : '·'
-  const statusColor =
-    tool.error ? theme.color.error : tool.succeeded ? theme.color.ok : inProgress ? theme.color.accent : theme.color.muted
+  const status = statusGlyph(inProgress, tool)
+  const statusColor = toolStatusColor(inProgress, tool, theme)
   const call = formatToolCall(tool.name, tool.context)
   const preview = compactPreview(tool.result ?? '', 180)
   const detailText = (value: string) => {
