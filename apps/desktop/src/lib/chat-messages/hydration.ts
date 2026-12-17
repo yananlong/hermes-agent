@@ -1047,6 +1047,10 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
 
     let pendingAbsorbedRows = 0
 
+    // The native rows the pending tool batch stood for: a folded reply keeps
+    // their ids so a later page still anchors on the same row.
+    let pendingAbsorbedNativeRowIds: string[] = []
+
     let foldedId: string | undefined
 
     // A machine notice stored as an assistant row (the failed-turn boundary) is
@@ -1056,6 +1060,7 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
         if (!appendPartsToActiveAssistant(pendingToolParts, message.timestamp ?? pendingToolTimestamp)) {
           parts.unshift(...pendingToolParts)
           pendingAbsorbedRows = pendingToolRows
+          pendingAbsorbedNativeRowIds = [...pendingNativeRowIds]
           foldedId = pendingToolId
         }
 
@@ -1095,17 +1100,21 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
     const reactions = messageReactions(message.display_metadata)
 
     const contentRefused = contentRefusedField(message)
-    const nativeRowIds = message.codex_native_row_id ? [nativeRowKey(message.codex_native_row_id)] : []
-    const messageId = nativeRowIds.length
-      ? nativeRowMessageId(nativeRowIds[0])
-      : `${message.timestamp || Date.now()}-${index}-${displayRole}`
+    const nativeRowIds = [
+      ...new Set([
+        ...pendingAbsorbedNativeRowIds,
+        ...(message.codex_native_row_id ? [nativeRowKey(message.codex_native_row_id)] : [])
+      ])
+    ]
+    // A native id wins (normalized: a gateway-prefixed id must not double its
+    // prefix); a folded batch keeps its first row's id.
+    const messageId = nativeRowIds.length ? nativeRowMessageId(nativeRowIds[0]) : undefined
 
     result.push({
       id:
+        messageId ??
         foldedId ??
-        (message.codex_native_row_id
-          ? `codex:${message.codex_native_row_id}`
-          : (storedRendererId(message, displayRole) ?? `${message.timestamp || Date.now()}-${index}-${displayRole}`)),
+        (storedRendererId(message, displayRole) ?? `${message.timestamp || Date.now()}-${index}-${displayRole}`),
       role: displayRole,
       parts,
       ...(nativeRowIds.length ? { nativeRowIds } : {}),
