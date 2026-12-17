@@ -35,6 +35,7 @@ import { notify } from '@/store/notifications'
 import { isReplyPaused, useReplyPaused } from '@/store/paused-replies'
 import { $sessionsLoading } from '@/store/session'
 
+import { composerMarkdownText } from '../composer-lists'
 import { cloneAttachments, type QueueEditState } from '../composer-utils'
 import { replaceQueuedPrompt } from '../discard-lost-prompt'
 import { useComposerScope } from '../scope'
@@ -257,9 +258,8 @@ export function useComposerQueue({
       return index >= 0 // at the oldest: swallow; missing entry: let it fall through
     }
 
-    const frozen = draftRef.current.trim()
-      ? freezeQueuedDraftText(draftRef.current, t.composer)
-      : { text: draftRef.current }
+    const draft = composerMarkdownText(draftRef.current)
+    const frozen = draft.trim() ? freezeQueuedDraftText(draft, t.composer) : { text: draft }
 
     if (!frozen) {
       return true
@@ -294,7 +294,8 @@ export function useComposerQueue({
     }
 
     if (action === 'save') {
-      const text = draftRef.current
+      // A saved edit stores the Markdown the model will read, not `• `.
+      const text = composerMarkdownText(draftRef.current)
       const next = cloneAttachments(attachments)
 
       if (!text.trim() && next.length === 0) {
@@ -426,7 +427,11 @@ export function useComposerQueue({
   // drains under its id) keeps it, so the owner never runs the interrupted original a second time.
   // `prompt` queues other words than the draft's with its attachments (a typed `/queue <prompt>`).
   const queueCurrentDraft = useCallback((submissionId?: string, prompt?: string) => {
-    const draft = draftRef.current
+    // A list queued from the composer stores the Markdown the model will read;
+    // the raw draft keeps the composer's `• ` and is what the send-accepted
+    // check compares against.
+    const rawDraft = draftRef.current
+    const draft = composerMarkdownText(rawDraft)
     const text = prompt ?? draft
 
     if (!activeQueueSessionKey || (!text.trim() && attachments.length === 0)) {
@@ -479,7 +484,7 @@ export function useComposerQueue({
             return false
           }
 
-          if (currentQueueKeyRef.current === activeQueueSessionKey && draftRef.current === draft) {
+          if (currentQueueKeyRef.current === activeQueueSessionKey && draftRef.current === rawDraft) {
             clearDraft()
             scope.attachments.removeOccurrences(attachments)
           }
