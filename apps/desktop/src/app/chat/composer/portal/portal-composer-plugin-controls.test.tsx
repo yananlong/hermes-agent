@@ -7,12 +7,9 @@
  * the same grown card a wrapped draft gets — the field keeps a row of its own, the tool lane the
  * other — and every contributed control stays a direct, one-click click target.
  */
-// `process.getBuiltinModule` instead of `node:` imports: this file runs in the jsdom project,
-// whose modules go through Vite's browser pipeline, where a `node:` import is externalized and
-// then cannot be resolved.
-const { readFileSync } = process.getBuiltinModule('node:fs')
-const { dirname, join } = process.getBuiltinModule('node:path')
-const { fileURLToPath } = process.getBuiltinModule('node:url')
+import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 import { AssistantRuntimeProvider, useExternalStoreRuntime } from '@assistant-ui/react'
 import type { ThreadMessageLike } from '@assistant-ui/react'
