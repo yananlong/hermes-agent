@@ -1,4 +1,7 @@
-import { setTimeout as nodeSetTimeout } from 'node:timers'
+// `process.getBuiltinModule` rather than a bare `node:timers` import: the jsdom
+// project's setup runs through Vite's browser pipeline, which externalizes a
+// `node:` import and then fails to resolve it ("No such built-in module: node:").
+const nodeSetTimeout = process.getBuiltinModule('node:timers').setTimeout
 
 import { configure } from '@testing-library/react'
 import { afterAll, afterEach, vi } from 'vitest'

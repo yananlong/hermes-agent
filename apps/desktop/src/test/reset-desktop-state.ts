@@ -1,4 +1,7 @@
-import { clearTimeout as nodeClearTimeout, setTimeout as nodeSetTimeout } from 'node:timers'
+// `process.getBuiltinModule` keeps Node's real timers reachable from the jsdom
+// project, whose setup runs through Vite's browser pipeline: a bare `node:`
+// import there is externalized and then cannot be resolved.
+const { clearTimeout: nodeClearTimeout, setTimeout: nodeSetTimeout } = process.getBuiltinModule('node:timers')
 
 import { cleanup } from '@testing-library/react'
 import { vi } from 'vitest'
