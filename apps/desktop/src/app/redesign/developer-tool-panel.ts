@@ -54,7 +54,13 @@ import { $overviewOpen, closeOverviewPane, openOverviewPane, OVERVIEW_PANE_ID } 
 import { $paneStates, onPaneWidthReset, setPaneWidthOverride } from '@/store/panes'
 import { $visiblePreviewTabs, browserTabFor } from '@/store/preview'
 import { PREVIEW_TILE_PREFIX } from '@/store/preview-explicit'
-import { $focusedStoredSessionId, $lastApprovalContentPane } from '@/store/session-focus'
+import { $selectedStoredSessionId } from '@/store/session'
+import {
+  $focusedStoredSessionId,
+  $lastApprovalContentPane,
+  $visibleChatPaneIds,
+  $visibleChatSessionIds
+} from '@/store/session-focus'
 import { $portalShell } from '@/store/shell-variant'
 import { isRegisteredToolPanelPane, registerToolPanelPreparer, toolOpenState } from '@/store/tool-panel-panes'
 const TOOLS = ['files', 'review', 'terminal']
@@ -536,15 +542,32 @@ function rememberHidden(chat: null | string, panel: HiddenPanel): void {
 const toolOpen = (id: string): boolean =>
   toolOpenState(id) ?? (!$hiddenTreePanes.get().has(id) && !$dismissedPanes.get().has(id))
 
-/** Whether the toggle hid this pane in the focused chat and nothing has shown the side there since.
- *  Coming back to that chat re-selects its preview tabs, and that passive re-select must leave the
- *  side hidden: Hide means closed for the chat while its tabs stay open. Show, or an explicit open
- *  of the page, brings it back. Redesign only: classic has no such toggle, and its explicit opens
- *  reveal through the same re-select, so a record left from the redesign must not hold them. */
-export function hiddenByPanelToggle(paneId: string): boolean {
-  const hidden = hiddenByToggle.get($focusedStoredSessionId.get())
+/** The chats that share this window's one side panel: the focused chat and, while a split puts more
+ *  than one chat on screen, the ones beside it — the set whose tabs the drawer lists
+ *  (`$visibleChatSessionIds`). A draft on screen has no stored id yet; its record is keyed `null`. */
+function panelChats(): (null | string)[] {
+  const chats: (null | string)[] = [$focusedStoredSessionId.get(), ...$visibleChatSessionIds.get()]
 
-  return $portalShell.get() && Boolean(hidden?.tools.includes(paneId))
+  if ($selectedStoredSessionId.get() == null && $visibleChatPaneIds.get().includes('workspace')) {
+    chats.push(null)
+  }
+
+  return [...new Set(chats)]
+}
+
+/** Whether the toggle hid this pane in a chat the side panel is showing, and nothing has shown the
+ *  side since. Coming back to that chat re-selects its preview tabs, and that passive re-select must
+ *  leave the side hidden: Hide means closed for the chat while its tabs stay open. Show, or an
+ *  explicit open of the page, brings it back. Redesign only: classic has no such toggle, and its
+ *  explicit opens reveal through the same re-select, so a record left from the redesign must not
+ *  hold them.
+ *
+ *  A SPLIT shares one panel: the tabs the drawer keeps listing beside the focused chat are its
+ *  neighbours', and their record is the panel's too. Asking only the focused chat let the neighbour's
+ *  passive re-select re-open a panel the user had just closed (the pane stayed hidden for the chat
+ *  that hid it, and came back the moment focus moved beside it). */
+export function hiddenByPanelToggle(paneId: string): boolean {
+  return $portalShell.get() && panelChats().some(chat => Boolean(hiddenByToggle.get(chat)?.tools.includes(paneId)))
 }
 
 /** A chat's stored id changed (a new chat's first send, or a compression rotation): what the toggle
@@ -562,21 +585,23 @@ export function moveHiddenPanel(from: null | string, to: string): void {
 
 $developerToolShown.listen(shown => {
   if (shown) {
-    hiddenByToggle.delete($focusedStoredSessionId.get())
+    // The side is shown for the window, so no chat on screen is still hiding it.
+    panelChats().forEach(chat => hiddenByToggle.delete(chat))
   }
 })
 
-// Show: what the toggle hid in this chat comes back with the same tab in front; with nothing recorded,
-// Overview (or an open Browser tab in Engineer mode).
+// Show: what the toggle hid in this chat — or, in a split sharing the panel, in a chat beside it —
+// comes back with the same tab in front; with nothing recorded, Overview (or an open Browser tab in
+// Engineer mode).
 function showSidePanel(): void {
   // A tool the toggle hid may have left the tree since (its Browser tab closed).
   const current = $layoutTree.get()
   const inTree = new Set(current ? allPaneIds(current) : [])
-  const chat = $focusedStoredSessionId.get()
-  const hidden = hiddenByToggle.get(chat)
+  const chats = panelChats()
+  const hidden = chats.map(chat => hiddenByToggle.get(chat)).find(record => record !== undefined)
   const restored = (hidden?.tools ?? []).filter(id => inTree.has(id))
   const front = hidden && restored.includes(hidden.front) ? hidden.front : null
-  hiddenByToggle.delete(chat)
+  chats.forEach(chat => hiddenByToggle.delete(chat))
 
   // Per Figma M0 / J1 / M3: always ensure pinned Overview is present in the consolidated side panel.
   // With nothing to bring back, Simple mode opens directly onto Overview; Engineer mode defaults to

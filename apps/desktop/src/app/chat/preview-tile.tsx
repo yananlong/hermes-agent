@@ -24,6 +24,7 @@ import { togglePaneReveal } from '@/components/pane-shell'
 import { findGroup } from '@/components/pane-shell/tree/model'
 import {
   $activeTreeGroup,
+  $dismissedPanes,
   $layoutTree,
   $narrowViewport,
   closeTabPane,
@@ -277,18 +278,29 @@ export function watchPreviewTiles(): void {
   // un-minimize, un-hide, activate in its zone. Both stores, because re-opening
   // the already-active tab changes only `$previewTabs` (fresh tab object), while
   // switching tabs changes only the active id.
-  const reveal = () => {
+  //
+  // `passive` is the re-select a session switch or a split neighbour's focus
+  // move causes: it must not undo a Close. The panel's own toggle hides the
+  // page (see `hiddenByPanelToggle`), and "Show Browser" dismisses its pane
+  // while keeping the tab — only an explicit open (the panel's `+` menu, the
+  // drawer's tab press through `$previewReveal`) brings either back.
+  const reveal = ({ passive = false } = {}) => {
     const tabId = $rightRailActiveTabId.get()
+
+    if (!tabId || !targetFor(tabId) || isPreviewSelectionHeld()) {
+      return
+    }
+
     const paneId = `${PREVIEW_TILE_PREFIX}:${tabId}`
 
-    // A tab the panel toggle hid in this chat stays hidden: an explicit open reveals through
-    // `$previewReveal` below.
-    if (tabId && targetFor(tabId) && !isPreviewSelectionHeld() && !hiddenByPanelToggle(paneId)) {
-      revealTreePane(paneId)
+    if (hiddenByPanelToggle(paneId) || (passive && $dismissedPanes.get().has(paneId))) {
+      return
     }
+
+    revealTreePane(paneId)
   }
 
-  $rightRailActiveTabId.listen(reveal)
+  $rightRailActiveTabId.listen(() => reveal())
   // One listener for the visible list: re-home the selection FIRST (a session
   // switch or an unpin can leave the active tab outside the visible set, and
   // a stale reveal of a just-hidden tab is a no-op — its pane left the tree),
@@ -303,7 +315,7 @@ export function watchPreviewTiles(): void {
     rehome()
 
     if (!isSilentPreviewTabUpdate()) {
-      reveal()
+      reveal({ passive: true })
     }
   })
   $previewReveal.listen(request => {
