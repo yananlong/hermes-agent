@@ -149,6 +149,10 @@ def test_model_driving_children_carry_the_served_profiles_provider_key(mux_homes
     _a, b = mux_homes
     with (b / ".env").open("a", encoding="utf-8") as f:
         f.write("TELEGRAM_BOT_TOKEN=b-bot\n")
+        # A routed profile must name its own Codex home (agent/transports/codex_app_server.py
+        # refuses the launch profile's); this also proves B's value, not A's, reaches the child.
+        f.write(f"CODEX_HOME={b / 'codex'}\n")
+    monkeypatch.setenv("CODEX_HOME", str(_a / "codex"))  # the launch profile's own home
     captured = {}
 
     def _capture(key):
@@ -166,6 +170,7 @@ def test_model_driving_children_carry_the_served_profiles_provider_key(mux_homes
         env = captured[key]
         assert (env.get("FIRECRAWL_API_KEY"), env.get("B_MARKER")) == ("b-fc", "b"), key
         assert env.get("A_MARKER") is None and env.get("TELEGRAM_BOT_TOKEN") is None, key
+    assert captured["codex"]["CODEX_HOME"] == str(b / "codex"), "the launch profile's Codex home leaked"
 
 
 def test_a_dashboard_chat_for_another_profile_starts_with_none_of_the_launch_profiles_residue(mux_homes, monkeypatch):
