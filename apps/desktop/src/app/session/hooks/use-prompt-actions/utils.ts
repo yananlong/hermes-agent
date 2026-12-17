@@ -362,6 +362,11 @@ export function ownershipErrorSurface(error: unknown): { errorSurface?: ErrorSur
     return { errorSurface: { layer: 'gateway', code: 'session_read_only', retryable: false } }
   }
 
+  // A linked foreign thread: the gateway refused the append, and the native app owns the turn.
+  if (jsonRpcErrorReason(error) === 'linked_session_read_only') {
+    return { errorSurface: { layer: 'gateway', code: 'linked_session_read_only', retryable: false } }
+  }
+
   return isSessionOwnerBusyError(error)
     ? { errorSurface: { layer: 'gateway', code: 'SESSION_OWNER_BUSY', retryable: true } }
     : {}

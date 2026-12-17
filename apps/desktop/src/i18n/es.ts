@@ -342,6 +342,28 @@ export const esOverrides = {
     }
   },
   sessionImport: {
+    hostCapabilityChecking: 'Comprobando qué puede ejecutar este host…',
+    hostCapabilityUnknown:
+      'Este gateway es anterior a la comprobación de capacidades del host, así que las sesiones vinculadas siguen siendo de solo lectura aquí.',
+    hostCapabilityError: 'No se pudo comprobar qué puede ejecutar este host.',
+    hostCapabilityAvailable: (label: string) => `${label} está disponible aquí`,
+    hostCapabilityStore: (label: string, host: string) =>
+      `No hay un almacén de sesiones de ${label} legible en ${host}.`,
+    hostCapabilityCli: (label: string, host: string) => `${label} no está instalado en ${host}.`,
+    hostCapabilityBuild: (label: string) => `Este gateway aún no puede continuar hilos de ${label}.`,
+    hostCapabilityReadOnly: (label: string) =>
+      `El envío es de solo lectura en esta compilación: aún no puede añadir turnos a hilos de ${label}.`,
+    hostCapabilityWritable: (label: string) =>
+      `Los mensajes nuevos se añaden a este hilo de ${label} en el host y son visibles para ${label} allí.`,
+    codexThreads: 'Abrir un hilo de Codex',
+    codexThreadsHelp: 'Continúa la misma conversación de Codex en Hermes.',
+    codexHandoff: 'Cierra el hilo en otros clientes antes de continuar aquí.',
+    codexCallbacksWarning:
+      'Esta sesión vinculada no puede restaurar las herramientas definidas por el cliente Codex original, incluidos los callbacks de delegación de Hermes. Las llamadas a esas herramientas se rechazarán o fallarán de forma segura.',
+    codexLink: 'Abrir hilo vinculado',
+    codexLinking: 'Abriendo hilo…',
+    codexLinkError: 'No se pudo abrir este hilo de Codex.',
+    codexNoThreads: 'No se encontraron hilos de Codex',
     title: 'Continuar desde otra app',
     subtitle: 'Trae una conversación a Hermes y retómala donde la dejaste.',
     action: 'Importar sesión',
@@ -3299,7 +3321,8 @@ export const esOverrides = {
       refused: (platform: string) => `${platform} rechazó la vinculación. Pide un código nuevo e inténtalo otra vez.`,
       qrAlt: (platform: string) => `Código QR del bot compartido de ${platform}`,
       managed: 'Gestionado por Team Gateway',
-      managedNote: (platform: string) => `Team Gateway gestiona la mensajería en esta instancia, así que el gateway desactiva la conexión directa de ${platform} en cada inicio. Para usarla junto al relay, define GATEWAY_RELAY_ALLOW_DIRECT_PLATFORMS=true en el entorno del gateway (una conexión directa impide que la instancia escale a cero y puede entregar mensajes dos veces).`,
+      managedNote: (platform: string) =>
+        `Team Gateway gestiona la mensajería en esta instancia, así que el gateway desactiva la conexión directa de ${platform} en cada inicio. Para usarla junto al relay, define GATEWAY_RELAY_ALLOW_DIRECT_PLATFORMS=true en el entorno del gateway (una conexión directa impide que la instancia escale a cero y puede entregar mensajes dos veces).`,
       managedIntro: 'Las cuentas de este agente se vinculan desde Nous Portal.',
       openPortal: 'Vincular cuentas en Nous Portal',
       noNewAccount: (platform: string) =>
@@ -5716,6 +5739,34 @@ export const esOverrides = {
       outputAlt: 'Salida de herramienta',
       rawResponse: 'Respuesta sin procesar',
       copyActivity: 'Copiar actividad',
+      codexSubagentActivity: {
+        openTrace: 'Abrir la traza del subagente',
+        traceTitle: 'Traza del subagente de Codex',
+        traceDescription:
+          'Mensajes de solo lectura, resúmenes de razonamiento y actividad de herramientas de este subagente.',
+        traceUnavailable: 'Traza del subagente no disponible',
+        loading: 'Cargando traza…',
+        loadFailed: 'No se pudo cargar esta traza.',
+        retry: 'Reintentar',
+        close: 'Volver a la conversación',
+        backToParent: 'Volver a la traza principal',
+        empty: 'No se devolvieron entradas de la traza.',
+        waiting: 'Esperando la traza del subagente…',
+        updating: 'Actualizando la traza en vivo…',
+        assistantRole: 'Codex',
+        userRole: 'Solicitud',
+        systemRole: 'Sistema',
+        reasoningSummary: 'Resumen del razonamiento',
+        arguments: 'Argumentos',
+        result: 'Resultado',
+        unknownKind: 'Actividad',
+        kinds: {
+          started: 'Iniciado',
+          interacted: 'En actividad',
+          interrupted: 'Interrumpido',
+          completed: 'Completado'
+        }
+      },
       recoveredOne: 'Recuperado después de 1 paso fallido',
       recoveredMany: count => `Recuperado después de ${count} pasos fallidos`,
       failedOne: '1 paso falló',

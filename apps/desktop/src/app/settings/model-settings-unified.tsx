@@ -3,6 +3,7 @@ import type { QueryClient } from '@tanstack/react-query'
 import type { ReactNode } from 'react'
 import { useNavigate } from 'react-router'
 
+import { CodexCatalogWarning } from '@/components/codex-catalog-warning'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
@@ -339,17 +340,17 @@ function MainModelSetupNote({
   selectedProviderRow?: ModelOptionProvider
   setupIsApiKey: boolean
 }) {
-  if (!needsSetup || setupIsApiKey || !selectedProviderRow) {
-    return null
+  if (needsSetup && !setupIsApiKey && selectedProviderRow) {
+    return (
+      <p className="mt-2 text-xs text-muted-foreground">
+        {selectedProviderRow.auth_type === 'api_key'
+          ? `${selectedProviderRow.name} needs an API key — set it up to choose a model.`
+          : `${selectedProviderRow.name} signs in through your browser — Hermes runs the flow for you.`}
+      </p>
+    )
   }
 
-  return (
-    <p className="mt-2 text-xs text-muted-foreground">
-      {selectedProviderRow.auth_type === 'api_key'
-        ? `${selectedProviderRow.name} needs an API key — set it up to choose a model.`
-        : `${selectedProviderRow.name} signs in through your browser — Hermes runs the flow for you.`}
-    </p>
-  )
+  return <CodexCatalogWarning className="mt-2" provider={selectedProviderRow} />
 }
 
 export interface MainModelSectionProps {

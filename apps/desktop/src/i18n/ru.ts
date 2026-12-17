@@ -2209,7 +2209,8 @@ export const ruOverrides = {
       refused: (platform: string) => `${platform} отклонил привязку. Получите новый код и попробуйте снова.`,
       qrAlt: (platform: string) => `QR-код общего бота ${platform}`,
       managed: 'Под управлением Team Gateway',
-      managedNote: (platform: string) => `На этом экземпляре сообщения идут через Team Gateway, поэтому шлюз отключает прямое подключение ${platform} при каждом запуске. Чтобы использовать его вместе с ретранслятором, задайте GATEWAY_RELAY_ALLOW_DIRECT_PLATFORMS=true в окружении шлюза (прямое подключение не даёт экземпляру масштабироваться до нуля и может доставлять сообщения дважды).`,
+      managedNote: (platform: string) =>
+        `На этом экземпляре сообщения идут через Team Gateway, поэтому шлюз отключает прямое подключение ${platform} при каждом запуске. Чтобы использовать его вместе с ретранслятором, задайте GATEWAY_RELAY_ALLOW_DIRECT_PLATFORMS=true в окружении шлюза (прямое подключение не даёт экземпляру масштабироваться до нуля и может доставлять сообщения дважды).`,
       managedIntro: 'Аккаунты этого агента привязываются в Nous Portal.',
       openPortal: 'Привязать аккаунты в Nous Portal',
       noNewAccount: (platform: string) =>
@@ -4199,6 +4200,33 @@ export const ruOverrides = {
       outputAlt: 'Вывод инструмента',
       rawResponse: 'Сырой ответ',
       copyActivity: 'Копировать активность',
+      codexSubagentActivity: {
+        openTrace: 'Открыть трассировку субагента',
+        traceTitle: 'Трассировка субагента Codex',
+        traceDescription: 'Сообщения, сводки рассуждений и работа инструментов этого субагента в режиме чтения.',
+        traceUnavailable: 'Трассировка субагента недоступна',
+        loading: 'Загрузка трассировки…',
+        loadFailed: 'Не удалось загрузить трассировку.',
+        retry: 'Повторить',
+        close: 'Вернуться к разговору',
+        backToParent: 'Вернуться к родительской трассировке',
+        empty: 'Записи трассировки не получены.',
+        waiting: 'Ожидание трассировки субагента…',
+        updating: 'Обновление текущей трассировки…',
+        assistantRole: 'Codex',
+        userRole: 'Запрос',
+        systemRole: 'Система',
+        reasoningSummary: 'Сводка рассуждений',
+        arguments: 'Аргументы',
+        result: 'Результат',
+        unknownKind: 'Активность',
+        kinds: {
+          started: 'Запущен',
+          interacted: 'Работает',
+          interrupted: 'Прерван',
+          completed: 'Завершён'
+        }
+      },
       recoveredOne: 'Восстановлено после 1 неудачного шага',
       recoveredMany: count =>
         `Восстановлено после ${count} ${RU_NOUN(count, 'неудачного шага', 'неудачных шагов', 'неудачных шагов')}`,

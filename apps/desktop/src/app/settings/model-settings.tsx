@@ -121,7 +121,7 @@ type SpeedTier = 'fast' | 'normal' | 'ultrafast'
 // provider), so unconfigured providers come back with `authenticated:false`
 // and an empty `models` list — those need a setup step before a model exists.
 function isProviderReady(p?: ModelOptionProvider): boolean {
-  return !!p && (p.authenticated !== false || (p.models?.length ?? 0) > 0)
+  return !!p && (p.source === 'codex-app-server' || p.authenticated !== false || (p.models?.length ?? 0) > 0)
 }
 
 // The generic custom endpoint keeps its URL and key in the model config, not in a provider

@@ -1998,7 +1998,8 @@ export const jaOverrides = {
         `${platform} がリンクを拒否しました。新しいコードを取得してもう一度お試しください。`,
       qrAlt: (platform: string) => `共有 ${platform} ボットの QR コード`,
       managed: 'Team Gateway が管理',
-      managedNote: (platform: string) => `このインスタンスではメッセージを Team Gateway が扱うため、ゲートウェイは起動のたびに ${platform} の直接接続をオフにします。リレーと併用するには、ゲートウェイの環境に GATEWAY_RELAY_ALLOW_DIRECT_PLATFORMS=true を設定してください（直接接続があるとインスタンスがゼロまでスケールダウンできず、メッセージが二重に届くことがあります）。`,
+      managedNote: (platform: string) =>
+        `このインスタンスではメッセージを Team Gateway が扱うため、ゲートウェイは起動のたびに ${platform} の直接接続をオフにします。リレーと併用するには、ゲートウェイの環境に GATEWAY_RELAY_ALLOW_DIRECT_PLATFORMS=true を設定してください（直接接続があるとインスタンスがゼロまでスケールダウンできず、メッセージが二重に届くことがあります）。`,
       managedIntro: 'このエージェントのアカウントは Nous Portal からリンクします。',
       openPortal: 'Nous Portal でアカウントをリンク',
       noNewAccount: (platform: string) =>
@@ -4058,6 +4059,34 @@ export const jaOverrides = {
       outputAlt: 'ツール出力',
       rawResponse: '生の応答',
       copyActivity: 'アクティビティをコピー',
+      codexSubagentActivity: {
+        openTrace: 'サブエージェントのトレースを開く',
+        traceTitle: 'Codex サブエージェントのトレース',
+        traceDescription:
+          'このサブエージェントのメッセージ、推論の要約、ツールのアクティビティを読み取り専用で表示します。',
+        traceUnavailable: 'サブエージェントのトレースを利用できません',
+        loading: 'トレースを読み込み中…',
+        loadFailed: 'トレースを読み込めませんでした。',
+        retry: '再試行',
+        close: '会話に戻る',
+        backToParent: '親のトレースに戻る',
+        empty: 'トレース項目がありません。',
+        waiting: 'サブエージェントのトレースを待機中…',
+        updating: 'ライブトレースを更新中…',
+        assistantRole: 'Codex',
+        userRole: '依頼',
+        systemRole: 'システム',
+        reasoningSummary: '推論の要約',
+        arguments: '引数',
+        result: '結果',
+        unknownKind: 'アクティビティ',
+        kinds: {
+          started: '開始',
+          interacted: '動作中',
+          interrupted: '中断',
+          completed: '完了'
+        }
+      },
       recoveredOne: '1 つの失敗したステップの後に回復しました',
       recoveredMany: count => `${count} つの失敗したステップの後に回復しました`,
       failedOne: '1 つのステップが失敗しました',

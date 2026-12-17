@@ -23,6 +23,7 @@ import {
   useState
 } from 'react'
 
+import { CodexCatalogWarning } from '@/components/codex-catalog-warning'
 import { PlanLimitLine, UsageBasisLine, UsageMultiplierChip } from '@/components/model-picker'
 import { ProviderStatusChip } from '@/components/provider-status-chip'
 import { PersistentUsageHeading } from '@/components/provider-usage-heading'
@@ -55,7 +56,7 @@ import {
   persistentReasoningOffered,
   requestModelOptions
 } from '@/lib/model-options'
-import { displayModelName, modelDisplayParts } from '@/lib/model-status-label'
+import { displayModelName, modelBaseId, modelDisplayParts } from '@/lib/model-status-label'
 import { accountResetMs, formatReset, modelResetMs } from '@/lib/provider-limit'
 import { reasoningEffortLabel } from '@/lib/reasoning-effort'
 import { foldIncludes, normalize } from '@/lib/text'
@@ -107,6 +108,19 @@ import {
   usePickerProviders,
   useSelectModelFamily
 } from './model-picker/use-model-picker-filters'
+
+function CatalogWarningSection({ hidden, providers }: { hidden: boolean; providers?: ModelOptionProvider[] }) {
+  const codexProvider = providers?.find(
+    provider => provider.source === 'codex-app-server' && provider.authenticated === false
+  )
+
+  return (
+    <>
+      {!hidden && <DropdownMenuSeparator className="mx-0" />}
+      <CodexCatalogWarning className="px-2 pb-1" hidden={hidden} provider={codexProvider} />
+    </>
+  )
+}
 
 // Lets the host dropdown (model-pill, a kanban field trigger, …) hand the panel
 // a way to dismiss itself so clicking a model row commits + closes, while the
@@ -761,7 +775,7 @@ export function ModelCatalogMenu({
         state={filterState}
       />
 
-      {!hideCatalog && <DropdownMenuSeparator className="mx-0" />}
+      <CatalogWarningSection hidden={hideCatalog} providers={providers} />
 
       {hideCatalog ? null : loading ? (
         <DropdownMenuGroup className="py-1">
@@ -1400,6 +1414,7 @@ function groupModels(
 
   for (const provider of providers) {
     let allFamilies = collapseModelFamilies(provider)
+    const currentModel = codexPickerCurrentModel(provider, current)
 
     // Keep the OpenRouter/custom fallback (#57534), but don't synthesize
     // Codex choices the backend omitted. The composer still shows the current model.
@@ -1407,10 +1422,10 @@ function groupModels(
       includeCurrent &&
       (provider.slug !== 'openai-codex' || provider.is_user_defined) &&
       catalogProviderMatches(provider, current.provider) &&
-      current.model &&
-      !allFamilies.some(family => familyModelIds(family).includes(current.model))
+      currentModel &&
+      !allFamilies.some(family => familyModelIds(family).includes(currentModel))
     ) {
-      allFamilies = recommendedFirst(provider, [{ fastId: null, id: current.model }, ...allFamilies])
+      allFamilies = recommendedFirst(provider, [{ fastId: null, id: currentModel }, ...allFamilies])
     }
 
     if (allFamilies.length === 0) {
@@ -1441,8 +1456,8 @@ function groupModels(
     // stable curated order, so selecting a model can't shuffle the list. While
     // SEARCHING the pin is skipped: a query means "show me matches".
     const activeId =
-      !q && catalogProviderMatches(provider, current.provider) && current.model
-        ? allFamilies.find(family => familyModelIds(family).includes(current.model))?.id
+      !q && catalogProviderMatches(provider, current.provider) && currentModel
+        ? allFamilies.find(family => familyModelIds(family).includes(currentModel))?.id
         : undefined
 
     // Favorites already paint in the Favorites section, so drop them here:
@@ -1462,6 +1477,19 @@ function groupModels(
   groups.sort((a, b) => compareCatalogProviders(a.provider, b.provider))
 
   return groups
+}
+
+/** The Codex app-server picker exposes only account-visible base slugs. A pre-existing Hermes
+ * `-900k` selection is a context alias that maps to its visible base model; it must not be pinned
+ * back into this picker as an extra row. Other providers keep the general missing-current behavior. */
+function codexPickerCurrentModel(provider: ModelOptionProvider, current: { model: string; provider: string }): string {
+  if (provider.source !== 'codex-app-server' || !catalogProviderMatches(provider, current.provider)) {
+    return current.model
+  }
+
+  const base = modelBaseId(current.model).replace(/-900k$/i, '')
+
+  return (provider.models ?? []).find(model => model.toLowerCase() === base.toLowerCase()) ?? ''
 }
 
 // The Nous row: the only one the menu re-reads on open or while its pricing warms (window-plan labels).

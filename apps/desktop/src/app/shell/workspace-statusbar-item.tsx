@@ -1,6 +1,7 @@
 import { useStore } from '@nanostores/react'
 import { useCallback, useMemo } from 'react'
 
+import type { ProfileScope } from '@/api/client'
 import { useChangeWorkspaceItem } from '@/app/shell/hooks/use-change-workspace'
 import type { StatusbarItem, StatusbarMenuItem } from '@/app/shell/statusbar-controls'
 import { Codicon } from '@/components/ui/codicon'
@@ -31,9 +32,14 @@ interface WorkspaceStatusbarItemOptions {
   currentCwd: string
   focusedOnOtherGateway: boolean
   focusedRuntimeId: null | string
+  focusedStoredSessionId?: null | string
+  focusedStoredSessionLinkedCodex?: boolean
+  focusedWorkspaceOtherGateway?: boolean
   focusedWorkspaceRemote: boolean
   offerLocalReveal: boolean
   primaryFocused: boolean
+  primaryRuntimeId?: null | string
+  workspaceOwner?: ProfileScope
 }
 
 function markSectionStart(items: readonly StatusbarMenuItem[]): StatusbarMenuItem[] {
@@ -62,9 +68,14 @@ export function useWorkspaceStatusbarItem({
   currentCwd,
   focusedOnOtherGateway,
   focusedRuntimeId,
+  focusedStoredSessionId,
+  focusedStoredSessionLinkedCodex,
+  focusedWorkspaceOtherGateway,
   focusedWorkspaceRemote,
   offerLocalReveal,
-  primaryFocused
+  primaryFocused,
+  primaryRuntimeId,
+  workspaceOwner
 }: WorkspaceStatusbarItemOptions): StatusbarItem {
   const { t } = useI18n()
   const copy = t.shell.statusbar
@@ -82,7 +93,12 @@ export function useWorkspaceStatusbarItem({
   const changeWorkspaceItem = useChangeWorkspaceItem(changeSessionCwd, currentCwd, busy, {
     focusedOnOtherGateway,
     focusedRuntimeId,
-    primaryFocused
+    focusedStoredSessionId,
+    focusedStoredSessionLinkedCodex,
+    focusedWorkspaceOtherGateway,
+    primaryFocused,
+    primaryRuntimeId,
+    workspaceOwner
   })
 
   const pickableProjects = useMemo(

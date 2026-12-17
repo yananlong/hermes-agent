@@ -341,6 +341,29 @@ export const frOverrides = {
     }
   },
   sessionImport: {
+    hostCapabilityChecking: 'Vérification de ce que cet hôte peut exécuter…',
+    hostCapabilityUnknown:
+      'Cette passerelle précède le contrôle des capacités de l’hôte ; les sessions liées restent donc en lecture seule ici.',
+    hostCapabilityError: 'Impossible de vérifier ce que cet hôte peut exécuter.',
+    hostCapabilityAvailable: (label: string) => `${label} est disponible ici`,
+    hostCapabilityStore: (label: string, host: string) =>
+      `Aucun stockage de sessions ${label} lisible sur ${host}.`,
+    hostCapabilityCli: (label: string, host: string) => `${label} n’est pas installé sur ${host}.`,
+    hostCapabilityBuild: (label: string) =>
+      `Cette passerelle ne peut pas encore poursuivre les fils ${label}.`,
+    hostCapabilityReadOnly: (label: string) =>
+      `L’envoi est en lecture seule dans cette version : elle ne peut pas encore ajouter de tours aux fils ${label}.`,
+    hostCapabilityWritable: (label: string) =>
+      `Les nouveaux messages sont ajoutés à ce fil ${label} sur l’hôte et y sont visibles par ${label}.`,
+    codexThreads: 'Ouvrir un fil Codex',
+    codexThreadsHelp: 'Continuez la même conversation Codex dans Hermes.',
+    codexHandoff: 'Fermez le fil dans les autres clients avant de continuer ici.',
+    codexCallbacksWarning:
+      'Cette session liée ne peut pas restaurer les outils définis par le client Codex d’origine, notamment les rappels de délégation d’Hermes. Les appels à ces outils seront refusés ou échoueront en toute sécurité.',
+    codexLink: 'Ouvrir le fil lié',
+    codexLinking: 'Ouverture du fil…',
+    codexLinkError: 'Impossible d’ouvrir ce fil Codex.',
+    codexNoThreads: 'Aucun fil Codex trouvé',
     title: 'Reprendre depuis une autre application',
     subtitle: 'Importez une conversation dans Hermes et reprenez là où vous en étiez.',
     action: 'Importer une session',
@@ -2634,7 +2657,7 @@ export const frOverrides = {
         signinsFailed: "Impossible d'importer les connexions dans le navigateur intégré",
         prompt: {
           title: 'Restez connecté à vos sites',
-          body: 'Autorisez Hermes à naviguer avec un instantané de votre profil de navigateur par défaut afin que les sites s\'ouvrent avec vos sessions déjà connectées, pour l\'agent et dans le navigateur intégré.',
+          body: "Autorisez Hermes à naviguer avec un instantané de votre profil de navigateur par défaut afin que les sites s'ouvrent avec vos sessions déjà connectées, pour l'agent et dans le navigateur intégré.",
           bulletSnapshot: 'Les cookies et identifiants de connexion sont copiés dans un instantané géré.',
           bulletLiveProfile: "Votre profil de navigateur actif n'est jamais ouvert directement.",
           bulletLocal: 'Rien ne quitte cet ordinateur.',
@@ -3315,7 +3338,8 @@ export const frOverrides = {
       refused: (platform: string) => `${platform} a refusé l’association. Demandez un nouveau code et réessayez.`,
       qrAlt: (platform: string) => `Code QR du bot ${platform} partagé`,
       managed: 'Géré par Team Gateway',
-      managedNote: (platform: string) => `Team Gateway assure la messagerie sur cette instance : le gateway désactive donc la connexion directe ${platform} à chaque démarrage. Pour l’utiliser en plus du relais, définissez GATEWAY_RELAY_ALLOW_DIRECT_PLATFORMS=true dans l’environnement du gateway (une connexion directe empêche l’instance de descendre à zéro et peut livrer les messages deux fois).`,
+      managedNote: (platform: string) =>
+        `Team Gateway assure la messagerie sur cette instance : le gateway désactive donc la connexion directe ${platform} à chaque démarrage. Pour l’utiliser en plus du relais, définissez GATEWAY_RELAY_ALLOW_DIRECT_PLATFORMS=true dans l’environnement du gateway (une connexion directe empêche l’instance de descendre à zéro et peut livrer les messages deux fois).`,
       managedIntro: 'Les comptes de cet agent se lient depuis Nous Portal.',
       openPortal: 'Lier des comptes dans Nous Portal',
       noNewAccount: (platform: string) =>
@@ -5740,6 +5764,33 @@ export const frOverrides = {
       outputAlt: "Sortie de l'outil",
       rawResponse: 'Réponse brute',
       copyActivity: "Copier l'activité",
+      codexSubagentActivity: {
+        openTrace: 'Ouvrir la trace du sous-agent',
+        traceTitle: 'Trace du sous-agent Codex',
+        traceDescription: 'Messages en lecture seule, résumés du raisonnement et activité des outils de ce sous-agent.',
+        traceUnavailable: 'Trace du sous-agent indisponible',
+        loading: 'Chargement de la trace…',
+        loadFailed: 'Impossible de charger cette trace.',
+        retry: 'Réessayer',
+        close: 'Retour à la conversation',
+        backToParent: 'Retour à la trace parente',
+        empty: 'Aucune entrée de trace reçue.',
+        waiting: 'En attente de la trace du sous-agent…',
+        updating: 'Mise à jour de la trace en direct…',
+        assistantRole: 'Codex',
+        userRole: 'Demande',
+        systemRole: 'Système',
+        reasoningSummary: 'Résumé du raisonnement',
+        arguments: 'Arguments',
+        result: 'Résultat',
+        unknownKind: 'Activité',
+        kinds: {
+          started: 'Démarré',
+          interacted: 'En activité',
+          interrupted: 'Interrompu',
+          completed: 'Terminé'
+        }
+      },
       recoveredOne: 'Récupéré après 1 étape échouée',
       recoveredMany: count => `Récupéré après ${count} étapes échouées`,
       failedOne: '1 étape a échoué',

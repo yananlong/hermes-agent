@@ -112,6 +112,11 @@ def _voice_chat_sql(model_config: str) -> str:
     return f"({_sql_json_extract(model_config, '$._voice_chat')} IS 1)"
 
 
+def _foreign_link():
+    from persistence.sqlite.conversation._store import foreign_link
+    return foreign_link
+
+
 # The message floor counts the whole compression lineage: a root that rotated before its first
 # message flushed is empty, but the thread it lists as (its tip) is not. Same continuation edge
 # as the list CTE; the recursive walk only runs for compression-ended rows under the floor. A voice-only
@@ -133,6 +138,17 @@ _LINEAGE_MESSAGE_FLOOR_SQL = f"""(s.message_count >= ? OR (? <= 1 AND {_voice_ch
     SELECT 1 FROM _lin JOIN sessions _lin_s ON _lin_s.id = _lin.id WHERE _lin_s.message_count >= ?)))"""
 
 
+def _message_floor_filter(min_message_count: int) -> tuple[str, list[int]]:
+    """The list's message floor. A row that holds no message of its own still lists when its
+    transcript lives elsewhere: a voice-only chat, a linked foreign pointer (Codex/Claude/Mistral,
+    at the one-message floor — the transcript is in the native tool), and a compression-ended root
+    whose lineage tip carries the messages."""
+    if min_message_count <= 0:
+        return "", []
+    if min_message_count == 1:
+        linked = _foreign_link().linked_foreign_flag_sql("s.model_config")
+        return f"({_LINEAGE_MESSAGE_FLOOR_SQL} OR {linked})", [min_message_count] * 3
+    return _LINEAGE_MESSAGE_FLOOR_SQL, [min_message_count] * 3
 def _session_filter_where(
     *, exclude_children: bool = False, source: str | None = None, sources: list[str] | None = None,
     session_key: str | None = None, exclude_sources: list[str] | None = None, cwd_prefix: str | None = None,
@@ -166,7 +182,7 @@ def _session_filter_where(
         (f"s.source NOT IN ({_session_ids_placeholders(exclude_sources or ())})", exclude_sources or []),
         (_cwd_prefix_clause(cwd_prefix) if cwd_prefix else ("", [])),
         (_workspace_key_clause(workspace_key) if workspace_key else ("", [])),
-        (_LINEAGE_MESSAGE_FLOOR_SQL, [min_message_count] * 3 if min_message_count > 0 else []),
+        (_message_floor_filter(min_message_count)),
     ):
         if values:
             where.append(clause)

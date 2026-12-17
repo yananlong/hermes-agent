@@ -338,6 +338,29 @@ export const deOverrides = {
     }
   },
   sessionImport: {
+    hostCapabilityChecking: 'Es wird geprüft, was dieser Host ausführen kann…',
+    hostCapabilityUnknown:
+      'Dieses Gateway kennt die Host-Fähigkeitsprüfung noch nicht, deshalb bleiben verknüpfte Sitzungen hier schreibgeschützt.',
+    hostCapabilityError: 'Es konnte nicht geprüft werden, was dieser Host ausführen kann.',
+    hostCapabilityAvailable: (label: string) => `${label} ist hier verfügbar`,
+    hostCapabilityStore: (label: string, host: string) =>
+      `Kein lesbarer ${label}-Sitzungsspeicher auf ${host}.`,
+    hostCapabilityCli: (label: string, host: string) => `${label} ist auf ${host} nicht installiert.`,
+    hostCapabilityBuild: (label: string) =>
+      `Dieses Gateway kann ${label}-Threads noch nicht fortsetzen.`,
+    hostCapabilityReadOnly: (label: string) =>
+      `Senden ist in diesem Build schreibgeschützt — es kann noch keine Turns an ${label}-Threads anhängen.`,
+    hostCapabilityWritable: (label: string) =>
+      `Neue Nachrichten werden auf dem Host an diesen ${label}-Thread angehängt und sind dort in ${label} sichtbar.`,
+    codexThreads: 'Codex-Thread öffnen',
+    codexThreadsHelp: 'Setze dieselbe Codex-Konversation in Hermes fort.',
+    codexHandoff: 'Schließe den Thread in anderen Clients, bevor du hier fortfährst.',
+    codexCallbacksWarning:
+      'Diese verknüpfte Sitzung kann keine vom ursprünglichen Codex-Client bereitgestellten, clientdefinierten Tools wiederherstellen, einschließlich Hermes-Delegations-Callbacks. Aufrufe dieser Tools werden abgelehnt oder schlagen sicher fehl.',
+    codexLink: 'Verknüpften Thread öffnen',
+    codexLinking: 'Thread wird geöffnet…',
+    codexLinkError: 'Dieser Codex-Thread konnte nicht geöffnet werden.',
+    codexNoThreads: 'Keine Codex-Threads gefunden',
     title: 'Von einer anderen App fortfahren',
     subtitle: 'Holen Sie eine Konversation in Hermes und machen Sie dort weiter, wo Sie aufgehört haben.',
     action: 'Session importieren',
@@ -3309,7 +3332,8 @@ export const deOverrides = {
         `${platform} hat die Verknüpfung abgelehnt. Hol dir einen neuen Code und versuch es erneut.`,
       qrAlt: (platform: string) => `QR-Code für den gemeinsamen ${platform}-Bot`,
       managed: 'Von Team Gateway verwaltet',
-      managedNote: (platform: string) => `Team Gateway übernimmt auf dieser Instanz das Messaging, daher schaltet das Gateway die direkte ${platform}-Verbindung bei jedem Start ab. Um sie parallel zum Relay zu betreiben, setze GATEWAY_RELAY_ALLOW_DIRECT_PLATFORMS=true in der Umgebung des Gateways (eine direkte Verbindung verhindert das Herunterskalieren auf null und kann Nachrichten doppelt zustellen).`,
+      managedNote: (platform: string) =>
+        `Team Gateway übernimmt auf dieser Instanz das Messaging, daher schaltet das Gateway die direkte ${platform}-Verbindung bei jedem Start ab. Um sie parallel zum Relay zu betreiben, setze GATEWAY_RELAY_ALLOW_DIRECT_PLATFORMS=true in der Umgebung des Gateways (eine direkte Verbindung verhindert das Herunterskalieren auf null und kann Nachrichten doppelt zustellen).`,
       managedIntro: 'Die Konten dieses Agenten werden im Nous Portal verknüpft.',
       openPortal: 'Konten im Nous Portal verknüpfen',
       noNewAccount: (platform: string) =>
@@ -5733,6 +5757,34 @@ export const deOverrides = {
       outputAlt: 'Tool-Ausgabe',
       rawResponse: 'Rohantwort',
       copyActivity: 'Aktivität kopieren',
+      codexSubagentActivity: {
+        openTrace: 'Subagenten-Trace öffnen',
+        traceTitle: 'Codex-Subagenten-Trace',
+        traceDescription:
+          'Schreibgeschützte Nachrichten, Begründungszusammenfassungen und Tool-Aktivitäten dieses Subagenten.',
+        traceUnavailable: 'Subagenten-Trace nicht verfügbar',
+        loading: 'Trace wird geladen…',
+        loadFailed: 'Trace konnte nicht geladen werden.',
+        retry: 'Erneut versuchen',
+        close: 'Zurück zum Gespräch',
+        backToParent: 'Zurück zum übergeordneten Trace',
+        empty: 'Keine Trace-Einträge zurückgegeben.',
+        waiting: 'Warte auf den Subagenten-Trace…',
+        updating: 'Live-Trace wird aktualisiert…',
+        assistantRole: 'Codex',
+        userRole: 'Prompt',
+        systemRole: 'System',
+        reasoningSummary: 'Begründungszusammenfassung',
+        arguments: 'Argumente',
+        result: 'Ergebnis',
+        unknownKind: 'Aktivität',
+        kinds: {
+          started: 'Gestartet',
+          interacted: 'Aktiv',
+          interrupted: 'Unterbrochen',
+          completed: 'Abgeschlossen'
+        }
+      },
       recoveredOne: 'Nach 1 fehlgeschlagenem Schritt wiederhergestellt',
       recoveredMany: count => `Nach ${count} fehlgeschlagenen Schritten wiederhergestellt`,
       failedOne: '1 Schritt fehlgeschlagen',

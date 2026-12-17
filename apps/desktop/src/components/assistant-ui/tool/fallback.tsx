@@ -72,10 +72,12 @@ import {
   buildToolView,
   clampForDisplay,
   cleanVisibleText,
+  codexNativeToolPayload,
   CONNECTION_CARD_KEY,
   countDiffLineStats,
   inlineDiffFromResult,
   isCardTool,
+  isCodexNativeToolCall,
   isFileEditTool,
   isPreviewableTarget,
   looksRedundant,
@@ -138,8 +140,34 @@ const TOOL_SECTION_PRE_CLASS = cn(TOOL_SECTION_SURFACE_CLASS, 'font-mono text-[l
 // Raw args/result dump — reference material, so a notch smaller than a body.
 const TOOL_PAYLOAD_PRE_CLASS = cn(TOOL_SECTION_SURFACE_CLASS, 'font-mono text-[length:calc(0.65rem*var(--conversation-meta-scale,1))] leading-relaxed')
 
+function useToolEntryPresentation(
+  part: ToolPart,
+  isPending: boolean,
+  view: { inlineDiff?: string; status: ToolStatus }
+) {
+  const toolViewMode = useStore($toolViewMode)
+  const hideCodeDiffs = useStore($hideCodeDiffs)
+  const codexNative = isCodexNativeToolCall(part)
+  const nativePatch = codexNative && part.toolName === 'apply_patch'
+  const isFileEdit = isFileEditTool(part.toolName) || nativePatch
+
+  return {
+    codexNative,
+    hideCodeDiffs,
+    isFileEdit,
+    omitCompletedFileEdit: isFileEdit && !nativePatch && !isPending && view.status !== 'error' && !view.inlineDiff,
+    showPayload: (toolViewMode === 'technical' || codexNative) && !(hideCodeDiffs && isFileEdit),
+    toolViewMode
+  }
+}
+
+function ToolEntryDiff({ isFileEdit, view }: { isFileEdit: boolean; view: ToolView }) {
+  return <FileDiffPanel className="-mt-1.5" diff={view.inlineDiff} path={isFileEdit ? view.subtitle : undefined} />
+}
+
 /**
- * Technical-mode raw payload, behind a chevron disclosure.
+ * Raw arguments/results, behind a chevron disclosure. Codex-native calls also
+ * expose a filtered payload in product mode so their full action is readable.
  *
  * Collapsed by default — in technical mode every tool row carries one, and
  * expanding them all buries the transcript. Uses `DisclosureCaret` rather than
@@ -148,10 +176,11 @@ const TOOL_PAYLOAD_PRE_CLASS = cn(TOOL_SECTION_SURFACE_CLASS, 'font-mono text-[l
  */
 function ToolPayloadDisclosure({
   args,
-  maxChars,
-  result
+  codexNative = false,
+  maxChars
 }: {
   args: unknown
+  codexNative?: boolean
   maxChars?: number
   result: unknown
 }) {
@@ -174,7 +203,7 @@ function ToolPayloadDisclosure({
       </button>
       {open && (
         <pre className={cn(TOOL_PAYLOAD_PRE_CLASS, 'mt-1 whitespace-pre-wrap wrap-anywhere')}>
-          {technicalTrace(args, result, maxChars)}
+          {codexNative ? clampForDisplay(codexNativeToolPayload(args, result), maxChars) : technicalTrace(args, result, maxChars)}
         </pre>
       )}
     </div>
@@ -478,7 +507,6 @@ function ToolEntry({ part }: ToolEntryProps) {
   const embedded = useContext(ToolEmbedContext)
   const runDisclosureId = useContext(ToolRunDisclosureContext)
   const toolViewMode = useRowToolViewMode()
-  const hideCodeDiffs = useStore($hideCodeDiffs)
   const instantMotion = useDrawerMotionInstant()
   const toggleRef = useRef<HTMLButtonElement>(null)
 
@@ -562,8 +590,6 @@ function ToolEntry({ part }: ToolEntryProps) {
       ? toolDiffDisclosureId(messageId, stablePart)
       : toolEntryDisclosureId(messageId, stablePart)
   const dismissed = useStore($toolRowDismissed(disclosureId))
-  const defaultOpen = Boolean(inlineDiff) && !hideCodeDiffs
-  const disclosureOpen = useDisclosureOpen(disclosureId, defaultOpen)
   const canDismiss = !isPending && !embedded
   // Only animate entries that mount while their message is actively
   // streaming — historical sessions mount with `messageRunning === false`,
@@ -583,12 +609,15 @@ function ToolEntry({ part }: ToolEntryProps) {
     return buildToolView(p, inlineDiff)
   }, [effectiveResult, inlineDiff, isPending, stablePart])
 
+  const presentation = useToolEntryPresentation(stablePart, isPending, view)
+  const defaultOpen = Boolean(inlineDiff) && !presentation.hideCodeDiffs
+  const disclosureOpen = useDisclosureOpen(disclosureId, defaultOpen)
+
   // Keep counts and saved disclosure intent, but never mount code while hidden.
   // Failed edits still expose their explanation.
-  const summaryOnly = hideCodeDiffs && isFileEdit && view.status !== 'error'
+  const summaryOnly = presentation.hideCodeDiffs && presentation.isFileEdit && view.status !== 'error'
   const open = disclosureOpen && !summaryOnly
-  const showInlineDiff = Boolean(view.inlineDiff) && !hideCodeDiffs
-  const showPayload = toolViewMode === 'technical' && !(hideCodeDiffs && isFileEdit)
+  const showInlineDiff = Boolean(view.inlineDiff) && !presentation.hideCodeDiffs
 
   // Surface a previewable artifact (HTML file / localhost URL) as a compact link
   // in the composer status stack rather than a bulky inline card. Uses the same
@@ -643,7 +672,7 @@ function ToolEntry({ part }: ToolEntryProps) {
   const detailMatchesTitle = useMemo(() => looksRedundant(view.title, view.detail), [view.title, view.detail])
 
   const showDetail =
-    (!view.inlineDiff || (hideCodeDiffs && view.status === 'error')) &&
+    (!view.inlineDiff || (presentation.hideCodeDiffs && view.status === 'error')) &&
     (Boolean(view.stdout || view.stderr) ||
       (view.status === 'error' && Boolean(detailSections.summary || detailSections.body)) ||
       (view.status === 'notice' && Boolean(view.detail)) ||
@@ -661,7 +690,7 @@ function ToolEntry({ part }: ToolEntryProps) {
     isTruncatedPreview,
     showDetail,
     showInlineDiff,
-    showPayload,
+    showPayload: presentation.showPayload,
     summaryOnly,
     view
   })
@@ -669,7 +698,9 @@ function ToolEntry({ part }: ToolEntryProps) {
   // copyAction reads the uncapped view.detail; clampForDisplay below only bounds
   // what's painted, so the row's Copy button still yields the full output.
   // When the row still holds a server-truncated preview, Copy fetches the full
-  // row on demand so the user never copies a clipped snippet.
+  // row on demand so the user never copies a clipped snippet. Native calls copy
+  // their complete bounded args + result; in both cases clampForDisplay limits
+  // only painted text.
   const copyAction = useMemo(() => toolCopyPayload(stablePart, view), [stablePart, view])
   const copyText = useMemo(
     () => preview.resolveCopyText(stablePart, copyAction.text),
@@ -677,8 +708,8 @@ function ToolEntry({ part }: ToolEntryProps) {
   )
 
   const diffStats = useMemo(
-    () => (isFileEdit && view.inlineDiff ? countDiffLineStats(view.inlineDiff) : null),
-    [isFileEdit, view.inlineDiff]
+    () => (presentation.isFileEdit && view.inlineDiff ? countDiffLineStats(view.inlineDiff) : null),
+    [presentation.isFileEdit, view.inlineDiff]
   )
 
   const showDiffStats = !isPending && Boolean(diffStats && (diffStats.added > 0 || diffStats.removed > 0))
@@ -725,7 +756,16 @@ function ToolEntry({ part }: ToolEntryProps) {
     </Button>
   ) : undefined
 
-  if (dismissed || hidesUndrawnEdit) {
+  if (dismissed) {
+    return null
+  }
+
+  // A completed file edit with no diff to review is a bare, unexpandable row.
+  // This is almost always a `write_file` create after a reload: only `patch`
+  // persists its diff in the tool result, so creates rehydrate diff-less and
+  // read like dead duplicates of the real diff row. Hide them — but keep
+  // in-flight writes (activity) and failures (errors) visible.
+  if (presentation.omitCompletedFileEdit || hidesUndrawnEdit) {
     return null
   }
 
@@ -736,7 +776,7 @@ function ToolEntry({ part }: ToolEntryProps) {
         open && TOOL_EXPANDED_SHELL_CLASS
       )}
       data-conversation-scaffold=""
-      data-file-edit={isFileEdit && open ? '' : undefined}
+      data-file-edit={presentation.isFileEdit && open ? '' : undefined}
       data-slot="tool-block"
       data-tool-open={open ? '' : undefined}
       data-tool-row=""
@@ -766,11 +806,11 @@ function ToolEntry({ part }: ToolEntryProps) {
         >
           <span
             className="flex min-w-0 items-center gap-1.5"
-            title={isFileEdit && view.subtitle ? view.subtitle : undefined}
+            title={presentation.isFileEdit && view.subtitle ? view.subtitle : undefined}
           >
             <ToolGlyph
               copy={copy}
-              filePath={isFileEdit ? view.subtitle : undefined}
+              filePath={presentation.isFileEdit ? view.subtitle : undefined}
               icon={view.icon}
               legendary={memoryLegendary}
               status={leadingStatus(isPending, view.status)}
@@ -790,7 +830,7 @@ function ToolEntry({ part }: ToolEntryProps) {
                 {diffStats.removed > 0 && <span className="text-rose-600 dark:text-rose-400">−{diffStats.removed}</span>}
               </span>
             )}
-            {!isFileEdit && !isPending && view.durationLabel && <span className={cn(SCAFFOLD_META_CLASS, memoryMetaClass)} data-slot="tool-duration">{view.durationLabel}</span>}
+            {!presentation.isFileEdit && !isPending && view.durationLabel && <span className={cn(SCAFFOLD_META_CLASS, memoryMetaClass)} data-slot="tool-duration">{view.durationLabel}</span>}
             <UserDeviceBadge args={stablePart.args} innerToolName={innerToolName} toolName={toolName} />
           </span>
         </DisclosureRow>
@@ -813,7 +853,7 @@ function ToolEntry({ part }: ToolEntryProps) {
           searchResultsLabel={searchResultsLabel}
           showDetail={showDetail}
           showInlineDiff={showInlineDiff}
-          showPayload={showPayload}
+          showPayload={presentation.showPayload}
           toolViewMode={toolViewMode}
           view={view}
         />
@@ -1013,7 +1053,14 @@ function ToolEntryBody({
           view={view}
         />
       )}
-      {showPayload && <ToolPayloadDisclosure args={part.args} maxChars={maxRenderChars} result={part.result} />}
+      {showPayload && (
+        <ToolPayloadDisclosure
+          args={part.args}
+          codexNative={isCodexNativeToolCall(part)}
+          maxChars={maxRenderChars}
+          result={part.result}
+        />
+      )}
       {isTruncatedPreview && (
         <ToolOutputPreviewBar
           bytes={previewBytes}

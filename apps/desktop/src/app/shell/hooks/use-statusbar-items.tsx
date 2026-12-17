@@ -9,6 +9,7 @@ import { ConnectionSwitcher } from '@/app/chat/sidebar/connection-switcher'
 import { ProfileSwitcher } from '@/app/chat/sidebar/profile-dropdown-switcher'
 import type { CommandCenterSection } from '@/app/command-center'
 import { toggleTerminalPane } from '@/app/right-sidebar/terminal/reveal-focus'
+import type { CwdChangeTarget } from '@/app/session/hooks/use-cwd-actions'
 import { useApprovalModeStatusbarItem } from '@/app/shell/approval-mode-menu'
 import { useFocusedApprovalOwner } from '@/app/shell/approval-owner'
 import { ContextMeterDetail, ContextUsagePanel } from '@/app/shell/context-usage-panel'
@@ -55,7 +56,7 @@ import { $backendUpdateWait } from '@/store/backend-update-wait'
 import { $cloudOwnsUpdates } from '@/store/cloud-updates'
 import { $freeTierSignInOpen, $freeTierStatus, FREE_TIER_MODEL } from '@/store/free-tier'
 import { openFreeTierSignIn } from '@/store/free-tier-sign-in'
-import { $gateway } from '@/store/gateway'
+import { $gateway, activeGatewayConnectionId } from '@/store/gateway'
 import { $activeGatewayProfile } from '@/store/profile'
 import { $profileRailVisible } from '@/store/profile-rail-prefs'
 import {
@@ -71,10 +72,17 @@ import {
   $sessionStartedAt,
   $tileSessionFocusStartedAt,
   $turnStartedAt,
-  idsShareLineage
+  idsShareLineage,
 } from '@/store/session'
 import { $focusedStoredSessionId } from '@/store/session-focus'
-import { $focusedRuntimeId, $focusedSessionState, $sessionTiles, isSessionRemote } from '@/store/session-states'
+import { isSessionOwnerRoute, profileScopeForSessionOwner } from '@/store/session-request-router'
+import {
+  $focusedRuntimeId,
+  $focusedSessionState,
+  $sessionTiles,
+  isSessionRemote,
+  knownOwnerForSession
+} from '@/store/session-states'
 import { usePortalShell } from '@/store/shell-variant'
 import { $statusbarHiddenIds } from '@/store/statusbar-prefs'
 import { $subagentsBySession, activeSubagentCount, failedSubagentCount } from '@/store/subagents'
@@ -104,7 +112,7 @@ const subscribeQueryCache = (onStoreChange: () => void) => queryClient.getQueryC
 
 interface StatusbarItemsOptions {
   agentsOpen: boolean
-  changeSessionCwd: (cwd: string, sessionId?: string) => Promise<void>
+  changeSessionCwd: (cwd: string, sessionId?: string, target?: CwdChangeTarget) => Promise<void>
   chatOpen: boolean
   commandCenterOpen: boolean
   extraLeftItems: readonly StatusbarItem[]
@@ -313,6 +321,10 @@ export function useStatusbarItems({
   // clicking into a tile makes the statusbar describe THAT session.
   const focusedStoredSessionId = useStore($focusedStoredSessionId)
   const focusedRuntimeId = useStore($focusedRuntimeId)
+
+  const focusedStoredSessionLinkedCodex = useStoreSelector($sessions, sessions =>
+    Boolean(focusedStoredSessionId && sessions.some(row => row.id === focusedStoredSessionId && row.codex_linked === true))
+  )
   // Whether the FOCUSED session's workspace lives on another machine: a
   // Connections-tagged tile on a remote gateway inside a local-primary window
   // (and vice versa) is decided by the tile's owner route, falling back to the
@@ -355,6 +367,18 @@ export function useStatusbarItems({
   // A tile's stored row: cold/fallback start and cwd, and which backend it runs on.
   const { focusedRowConnectionId, focusedRowCwd, focusedRowStartedAt } = useFocusedSessionRow(focusedStoredSessionId)
 
+  const focusedOwner = focusedStoredSessionId ? knownOwnerForSession(focusedStoredSessionId) : undefined
+  const workspaceOwner = profileScopeForSessionOwner(focusedOwner) ?? activeGatewayProfile ?? undefined
+
+  const focusedOwnerConnectionId = focusedRowConnectionId ||
+    (isSessionOwnerRoute(focusedOwner) ? focusedOwner.connectionId : '')
+
+  const activeWorkspaceConnectionId = activeGatewayConnectionId() || 'local'
+
+  const focusedWorkspaceOtherGateway = Boolean(
+    focusedOwnerConnectionId && (focusedOwnerConnectionId || 'local') !== activeWorkspaceConnectionId
+  )
+
   const offerLocalReveal = shouldOfferLocalReveal(focusedRowConnectionId, connection?.mode === 'remote')
   const focusedOnOtherGateway = rowOnOtherGateway(focusedRowConnectionId, connection?.connectionId)
 
@@ -395,9 +419,14 @@ export function useStatusbarItems({
     changeSessionCwd,
     currentCwd,
     focusedOnOtherGateway,
+    focusedStoredSessionId,
+    focusedStoredSessionLinkedCodex,
+    focusedWorkspaceOtherGateway,
     focusedRuntimeId,
     focusedWorkspaceRemote,
     offerLocalReveal,
+    workspaceOwner,
+    primaryRuntimeId: primaryActiveSessionId,
     primaryFocused
   })
 

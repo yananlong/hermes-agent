@@ -6,6 +6,7 @@ import { resolveOwnerNow } from '@/api/client'
 import {
   $terminalFontFamily,
   $terminalFontSize,
+  DEFAULT_TERMINAL_FONT_SIZE,
   setTerminalFontFamilyFromConfig,
   setTerminalFontSizeFromConfig
 } from '@/app/right-sidebar/terminal/terminal-font'
@@ -91,6 +92,24 @@ describe('useHermesConfig refreshHermesConfig', () => {
       await result.current.refreshHermesConfig()
     })
     expect($showToolActivity.get()).toBe(true)
+  })
+
+  it('publishes terminal.font_size during config loading without opening Appearance settings', async () => {
+    mockConfig({ terminal: { font_size: 18 } })
+    const { result } = renderHook(() => useHermesConfig({ activeSessionIdRef: { current: null } }))
+
+    await act(async () => {
+      await result.current.refreshHermesConfig()
+    })
+
+    expect($terminalFontSize.get()).toBe(18)
+
+    mockConfig({ terminal: {} })
+    await act(async () => {
+      await result.current.refreshHermesConfig()
+    })
+
+    expect($terminalFontSize.get()).toBe(DEFAULT_TERMINAL_FONT_SIZE)
   })
 
   // Regression: the composer keeps a manual model pick sticky, which skips the
@@ -184,7 +203,7 @@ describe('useHermesConfig refreshHermesConfig', () => {
     staleConfig.resolve({
       display: { show_reasoning: false },
       agent: { reasoning_effort: 'high', service_tier: 'priority' },
-      terminal: { font_family: 'MesloLGS NF' }
+      terminal: { font_family: 'MesloLGS NF', font_size: 18 }
     } as Awaited<ReturnType<typeof getHermesConfig>>)
 
     await act(async () => {
@@ -195,6 +214,7 @@ describe('useHermesConfig refreshHermesConfig', () => {
     expect($currentReasoningEffort.get()).toBe('')
     expect($currentFastMode.get()).toBe(false)
     expect($terminalFontFamily.get()).toBe('')
+    expect($terminalFontSize.get()).toBe(DEFAULT_TERMINAL_FONT_SIZE)
     expect($showReasoning.get()).toBe(true)
   })
 
