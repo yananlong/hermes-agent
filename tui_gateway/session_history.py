@@ -5,9 +5,13 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 from .method_ctx import bind_module
+from .session_history_rows import (
+    project_display_row as _project_display_row,
+    project_tool_row as _project_tool_row,
+)
 from agent.prompt_builder import STEER_DISPLAY_KIND
 
 # Discord routing note (gateway/run_inbound.py::discord_triggering_note) persisted as user
@@ -15,12 +19,6 @@ from agent.prompt_builder import STEER_DISPLAY_KIND
 _DISCORD_TRIGGERING_NOTE_RE = re.compile(
     r"(^|\n)\[Triggering message id: `[^`\n]*` — use as `message_id` for reply/react/pin via the discord tools\.\]\n*"
 )
-
-
-def _bridged_tool_labels(name: str, args: dict) -> list[dict]:
-    from agent.display import tool_labels_for_call
-
-    return [label.as_payload() for label in tool_labels_for_call(name, args)]
 
 
 def _active_image_routing_identity(agent: Any) -> tuple[str, str]:
@@ -295,11 +293,6 @@ def _is_display_hidden_marker(role: str | None, text: str) -> bool:
     return role == "user" and text.lstrip().startswith("[System:")
 
 
-def _skill_scaffold_projection(content_text: str) -> str:
-    """The invocation a slash-skill-expanded turn came from, else "" — UIs render ``/work fix the leak``."""
-    return describe_skill_invocation(content_text, separator=" ") or ""
-
-
 def _expand_skill_invocation_for_replay(text: str, task_id: str) -> str:
     """Inverse of :func:`_skill_scaffold_projection`: rewind/regenerate hands back the projected invocation,
     and re-running it verbatim would drop the skill. Unchanged when not resolvable."""
@@ -315,48 +308,6 @@ def _expand_skill_invocation_for_replay(text: str, task_id: str) -> str:
         return text
 
 
-# Opening of the crash-recovery note synthesized by _auto_continue_note; matched (not just built) for
-# rows persisted before display typing existed and for the messaging gateway's twin note.
-_AUTO_CONTINUE_NOTE_PREFIX = "[System note: Your previous turn was interrupted mid-run"
-
-
-def _legacy_display_kind(role: str, text: str) -> str | None:
-    """Display type of a synthetic row persisted untyped: new rows are typed at turn start (``persist_user_display_kind``);
-    this prefix sniff migrates rows already on disk (a turn killed mid-run never reached the stamp)."""
-    # Imported functions are not rebound onto server.py (method_ctx.bind_module): import here.
-    from agent.turn_failure_copy import untyped_failed_turn_display_kind
-
-    if failed_turn := untyped_failed_turn_display_kind(role, text):
-        return failed_turn
-    return "auto_continue" if role == "user" and text.lstrip().startswith(_AUTO_CONTINUE_NOTE_PREFIX) else None
-
-
-def _is_correction_row(message: Mapping[str, Any]) -> bool:
-    """Whether a stored user row is an accepted mid-turn correction, not an ordinary prompt.
-
-    Identity, not wording: a steer row is typed ``display_kind="steer"``, and a redirect row
-    carries the interrupted-response scaffold only in its model-facing ``api_content``
-    sidecar. A resuming client may suppress its journal copy only against these rows —
-    comparing text alone mistakes an opening prompt that repeats the correction's words
-    for the correction's own durable row."""
-    if message.get("role") != "user":
-        return False
-    if message.get("display_kind") == STEER_DISPLAY_KIND:
-        return True
-    api_content = message.get("api_content")
-    if not isinstance(api_content, str):
-        return False
-    from agent.conversation_loop import _INTERRUPT_SCAFFOLD_MARKER
-    return _INTERRUPT_SCAFFOLD_MARKER in api_content
-
-
-_HISTORY_ASSISTANT_DETAIL_KEYS = (
-    "reasoning",
-    "reasoning_content",
-    "reasoning_details",
-    "codex_reasoning_items",
-    "codex_message_items",
-)
 _HISTORY_ROLES = frozenset({"user", "assistant", "tool", "system"})
 
 
@@ -372,49 +323,12 @@ def _remember_tool_call_args(tool_calls: list, tool_call_args: dict) -> None:
             tool_call_args[tc_id] = (fn["name"], args)
 
 
-def _codex_native_history_row(message: dict) -> bool:
-    """Recognize both live projections and native markers restored from the message DB."""
-    if message.get("codex_native") is True:
-        return True
-    metadata = message.get("display_metadata")
-    return isinstance(metadata, dict) and metadata.get("codex_native") is True
-
-
-def _codex_native_row_identity(message: dict) -> str | None:
-    """Return a bounded native identity only for a row marked as Codex history."""
-    if not _codex_native_history_row(message):
-        return None
-    row_id = message.get("codex_native_row_id")
-    return (row_id if isinstance(row_id, str) and row_id.startswith("codex:")
-            and 6 < len(row_id) <= 128 else None)
-
-
-def _copy_codex_native_row_identity(message: dict, projected: dict) -> None:
-    row_id = _codex_native_row_identity(message)
-    if row_id is not None:
-        projected["codex_native_row_id"] = row_id
-
-
-def _display_row_identity(m: dict, msg: dict) -> None:
-    """Copy the display-only identity fields a paging/reaction client keys its rows by.
-
-    Neither field is a Hermes row: ``row_id`` addresses a persisted message (reactions, rewind) and
-    ``codex_native_row_id`` addresses a row inside a native Codex thread. Both are display-only and
-    never fed back into model context. A paging client needs the native one because a native page
-    has no ``row_id`` at all.
-    """
-    if m.get("_row_id") is not None:
-        msg["row_id"] = m["_row_id"]
-    _copy_codex_native_row_identity(m, msg)
-
-
 def _history_to_messages(history: list[dict], *, profile_home=None, image_urls: bool = True,
                          include_tool_results: bool = False) -> list[dict]:
     """``image_urls=False`` is the ``inline_images=false`` projection (#116511): image parts render ``[image]``
     so a remote client's history read stays kilobytes instead of re-transmitting every stored attachment."""
     from agent.history_commentary import project_history_commentary
     from session_rules.turns import withheld_prompt_text
-    from tui_gateway.display_bounds import bounded_display_metadata, bounded_display_text
 
     messages = []
     tool_call_args = {}
@@ -449,71 +363,11 @@ def _history_to_messages(history: list[dict], *, profile_home=None, image_urls: 
             from session_rules.turns import steer_display_text
             content_text = steer_display_text(m) or content_text
         if role == "tool":
-            tc_name, tc_args = tool_call_args.get(m.get("tool_call_id") or "", (None, None))
-            name = tc_name or m.get("tool_name") or "tool"
-            args = tc_args or {}
-            codex_native = _codex_native_history_row(m)
-            # `context` is an 80-char preview; ship args so a full-call renderer isn't truncated.
-            labels = _bridged_tool_labels(name, args)
-            projected = {"role": "tool", "name": name, "context": _tool_ctx(name, args),
-                         # Edit and settled clarify cards need the original result; other tool outputs
-                         # remain omitted from this compact display projection. Codex's linked
-                         # history is a native transcript read, so preserve its result content
-                         # for the tool-call part renderer without widening ordinary history.
-                         **({"content": m.get("content")} if (
-                             include_tool_results
-                             or name in {"write_file", "patch", "skill_manage", "clarify"}
-                             or (codex_native and "content" in m
-                                 and m.get("content") is not None)
-                         ) else {}),
-                         **{key: m[key] for key in ("tool_call_id", "timestamp", "display_metadata")
-                            if m.get(key) is not None},
-                         **({"args": args} if args else {}), **({"labels": labels} if labels else {})}
-            # Tool rows take this early-return path before the ordinary row identity projection.
-            _copy_codex_native_row_identity(m, projected)
+            messages.append(_project_tool_row(m, tool_call_args, include_tool_results=include_tool_results,
+                                              tool_ctx=_tool_ctx))
+            continue
+        if (projected := _project_display_row(m, role, content_text)) is not None:
             messages.append(projected)
-            continue
-        # Verified native images already projected as refs; bound every remaining inline payload
-        # (including captions, withheld prompts and /steer text) before emitting the display row.
-        content_text = bounded_display_text(content_text)
-        # Assistant detail sidecars can carry the only visible reply or reasoning after resume/reload.
-        has_assistant_detail = role == "assistant" and (
-            any(m.get(key) for key in _HISTORY_ASSISTANT_DETAIL_KEYS)
-            or (_codex_native_history_row(m) and bool(m.get("tool_calls")))
-        )
-        if not content_text.strip() and not has_assistant_detail:
-            continue
-        msg = {"role": role, "text": content_text}
-        # Authoring time (Unix seconds) for display.timestamps; display-only.
-        # Display-only: never fed back into model context. See #41531.
-        ts = m.get("timestamp")
-        if isinstance(ts, (int, float)) and ts > 0:
-            msg["timestamp"] = float(ts)
-        # Durable row identity (_rows_to_conversation); reactions etc. address persisted messages by it.
-        # A native (linked Codex) row's identity inside its own thread rides the same helper.
-        _display_row_identity(m, msg)
-        # A user turn shows its skill invocation, never the expanded body (rewind re-sends by ordinal).
-        invocation = _skill_scaffold_projection(content_text) if role == "user" else ""
-        if invocation:
-            msg.update(text=invocation, display_kind="skill_invocation")
-        if role == "assistant":
-            msg.update((key, m[key]) for key in _HISTORY_ASSISTANT_DETAIL_KEYS if m.get(key) is not None)
-            # Native Codex tool-call rows are history display data, not active Hermes requests.
-            # Keep their ordinary OpenAI shape for the transcript renderer only.
-            if _codex_native_history_row(m) and m.get("tool_calls"):
-                msg["tool_calls"] = m["tool_calls"]
-        # Display-only timeline metadata (model switches, delegation events).
-        display_kind = m.get("display_kind") or _legacy_display_kind(role, content_text)
-        if display_kind:
-            msg["display_kind"] = display_kind
-        if m.get("display_metadata"):
-            msg["display_metadata"] = bounded_display_metadata(m["display_metadata"])
-        # Display-only identity for an accepted mid-turn correction's durable row. A
-        # resuming client uses it (never the wording) to avoid painting the journal's
-        # still-open copy of the same correction a second time.
-        if role == "user" and _is_correction_row(m):
-            msg["correction"] = True
-        messages.append(msg)
     return project_history_commentary(messages, home=profile_home)
 
 
@@ -688,3 +542,6 @@ def _turn_failure_detail(error: Any, reason: Any = None, prompt: Any = None) -> 
 def register(server) -> None:
     """Publish this module's helpers + handlers onto ``server``, rebound to its globals."""
     bind_module(globals(), server, skip=("_",))
+    from .session_history_rows import register as register_tool_rows
+
+    register_tool_rows(server)
