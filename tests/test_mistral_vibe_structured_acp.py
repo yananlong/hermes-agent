@@ -413,12 +413,176 @@ def test_wire_preserves_tool_ids_results_schemas_choice_and_usage():
     assert response.choices[0].finish_reason == "tool_calls"
 
 
+_PNG_1PX = (
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+)
+
+
+def _data_url(mime: str = "image/png", payload: str = _PNG_1PX) -> str:
+    return f"data:{mime};base64,{payload}"
+
+
+def test_wire_maps_user_images_and_keeps_text_order():
+    """A data-URL image becomes a Vibe image block in place; surrounding text keeps order."""
+    _plugin_package()
+    from hermes_vibe_acp.wire import normalized_messages
+
+    messages = [{
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "before "},
+            {"type": "image_url", "image_url": {"url": _data_url()}},
+            {"type": "text", "text": " after"},
+        ],
+    }]
+    assert normalized_messages(messages) == [{
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "before "},
+            {"type": "image", "data": _PNG_1PX, "mime_type": "image/png"},
+            {"type": "text", "text": " after"},
+        ],
+    }]
+
+
+def test_wire_accepts_a_bare_image_url_string_and_drops_the_detail_hint():
+    """Both Chat Completions image_url shapes are accepted; detail has no Vibe equivalent."""
+    _plugin_package()
+    from hermes_vibe_acp.wire import normalized_messages
+
+    messages = [{
+        "role": "user",
+        "content": [
+            {"type": "image_url", "image_url": _data_url("image/jpeg")},
+            {"type": "image_url", "image_url": {"url": _data_url("image/webp"), "detail": "low"}},
+        ],
+    }]
+    content = normalized_messages(messages)[0]["content"]
+    assert content == [
+        {"type": "image", "data": _PNG_1PX, "mime_type": "image/jpeg"},
+        {"type": "image", "data": _PNG_1PX, "mime_type": "image/webp"},
+    ]
+
+
+def test_wire_maps_an_image_in_a_tool_result():
+    """Vibe's tool message content is a content-block list, so a tool result may carry pixels."""
+    _plugin_package()
+    from hermes_vibe_acp.wire import normalized_messages
+
+    history = [
+        {"role": "assistant", "content": None, "tool_calls": [{
+            "id": "call-shot", "type": "function", "function": {"name": "screenshot", "arguments": "{}"},
+        }]},
+        {"role": "tool", "tool_call_id": "call-shot", "content": [
+            {"type": "text", "text": "screen:"},
+            {"type": "image_url", "image_url": {"url": _data_url()}},
+        ]},
+    ]
+    result = normalized_messages(history)[1]
+    assert result == {
+        "role": "tool", "tool_call_id": "call-shot", "name": "screenshot", "outcome": "success",
+        "content": [
+            {"type": "text", "text": "screen:"},
+            {"type": "image", "data": _PNG_1PX, "mime_type": "image/png"},
+        ],
+    }
+
+
+@pytest.mark.parametrize("messages, match", [
+    ([{"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}]}],
+     "remote URL not supported"),
+    ([{"role": "user", "content": [
+        {"type": "image_url", "image_url": "http://example.com/a.png"}]}],
+     "remote URL not supported"),
+    ([{"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": "file:///tmp/a.png"}}]}],
+     "must be base64 data URLs"),
+    ([{"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": "data:image/png"}}]}],
+     "no comma"),
+    ([{"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,"}}]}],
+     "payload is empty"),
+    ([{"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,not base64!"}}]}],
+     "not valid base64"),
+    ([{"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": "data:application/pdf;base64,AAAA"}}]}],
+     "image/<type>"),
+    ([{"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": "data:image/png,AAAA"}}]}],
+     "base64-encoded"),
+    ([{"role": "system", "content": [
+        {"type": "image_url", "image_url": {"url": _data_url()}}]}],
+     "cannot carry an image in a system message"),
+    ([{"role": "user", "content": [
+        {"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}}]}],
+     "cannot represent"),
+    ([{"role": "user", "content": [
+        {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAA"}}]}],
+     "cannot represent"),
+    ([{"role": "assistant", "content": [
+        {"type": "image_url", "image_url": {"url": _data_url()}}]}],
+     "cannot carry an image"),
+])
+def test_wire_refuses_images_it_cannot_carry(messages, match):
+    _plugin_package()
+    from hermes_vibe_acp.wire import UnsupportedPayload, normalized_messages
+
+    with pytest.raises(UnsupportedPayload, match=match):
+        normalized_messages(messages)
+
+
+def test_wire_passes_more_than_eight_images_through_to_the_vendor():
+    """The provider does not truncate or refuse: the vendor keeps the 8 most recent images.
+
+    Refusing here would fail every later turn of a conversation that ever held nine images,
+    because the provider sends the full history on every call. The vendor's adapter already
+    replaces older images with an explicit text notice, so the ceiling stays the vendor's.
+    """
+    _plugin_package()
+    from hermes_vibe_acp.wire import normalized_messages
+
+    content = [{"type": "text", "text": "nine frames"}] + [
+        {"type": "image_url", "image_url": {"url": _data_url()}} for _ in range(9)
+    ]
+    parts = normalized_messages([{"role": "user", "content": content}])[0]["content"]
+    assert [part["type"] for part in parts] == ["text"] + ["image"] * 9
+
+
+def test_text_only_history_normalises_exactly_as_before_image_support():
+    """The pre-image wire bytes: one joined text part per message, no extra parts."""
+    _plugin_package()
+    from hermes_vibe_acp.wire import normalized_messages
+
+    history = [
+        {"role": "system", "content": "system prompt"},
+        {"role": "developer", "content": [{"type": "text", "text": "dev "}, "rule"]},
+        {"role": "user", "content": [{"type": "text", "text": "one "}, {"type": "text", "text": "two"}]},
+        {"role": "assistant", "content": [{"type": "text", "text": "answer"}], "tool_calls": [{
+            "id": "call-1", "type": "function", "function": {"name": "terminal", "arguments": "{}"},
+        }]},
+        {"role": "tool", "tool_call_id": "call-1", "content": [{"type": "text", "text": "out "}, "put"]},
+    ]
+    assert normalized_messages(history) == [
+        {"role": "system", "content": [{"type": "text", "text": "system prompt"}]},
+        {"role": "system", "content": [{"type": "text", "text": "dev rule"}]},
+        {"role": "user", "content": [{"type": "text", "text": "one two"}]},
+        {"role": "assistant", "content": [
+            {"type": "text", "text": "answer"},
+            {"type": "tool_call", "id": "call-1", "name": "terminal",
+             "arguments": {"type": "json", "raw": "{}", "value": {}}},
+        ]},
+        {"role": "tool", "tool_call_id": "call-1", "name": "terminal", "outcome": "success",
+         "content": [{"type": "text", "text": "out put"}]},
+    ]
+
+
 @pytest.mark.skipif(not VIBE_AVAILABLE, reason="Vibe 3.2.1 protocol package is not installed")
 def test_wire_rejects_unsupported_message_content_and_schema_fields():
     _plugin_package()
     wire = importlib.import_module("hermes_vibe_acp.wire")
-    with pytest.raises(wire.UnsupportedPayload, match="cannot represent|text-only"):
-        wire.messages_to_vibe([{"role": "user", "content": [{"type": "image_url", "image_url": "x"}]}])
     with pytest.raises(wire.UnsupportedPayload, match="refusal"):
         wire.messages_to_vibe([{"role": "assistant", "content": None, "refusal": "declined"}])
     with pytest.raises(wire.UnsupportedPayload, match="strict"):
@@ -473,6 +637,29 @@ def test_fake_acp_round_trip_uses_exact_session_model_and_effort(tmp_path: Path,
     assert payload["messages"][2]["tool_call_id"] == "prior-call"
     assert payload["tools"] == [_schema()]
     assert payload["toolChoice"] == {"type": "function", "function": {"name": "delegate_task"}}
+
+
+def test_fake_acp_round_trip_carries_a_user_image_part_to_the_child(tmp_path: Path, monkeypatch):
+    """The parent validates the image and sends the raw part; the child builds the Vibe block."""
+    _plugin_package()
+    from hermes_vibe_acp.client import VibeACPClient
+
+    script, log_path = _fake_acp_server(tmp_path)
+    _isolate_child_home(monkeypatch, tmp_path)
+    client = VibeACPClient(acp_command=sys.executable, acp_args=[str(script), str(log_path)])
+    image = {"type": "image_url", "image_url": {"url": _data_url("image/webp"), "detail": "high"}}
+    try:
+        response = client.chat.completions.create(
+            model="mistral-large-4-0",
+            messages=[{"role": "user", "content": [{"type": "text", "text": "look:"}, image]}],
+            timeout=20,
+        )
+    finally:
+        client.close()
+
+    assert response.choices[0].message.tool_calls[0].id == "call-vibe-123"
+    payload = next(row["params"] for row in _read_log(log_path) if row["method"] == "_hermes/v1/complete")
+    assert payload["messages"][0]["content"][1] == image
 
 
 @pytest.mark.parametrize("include_usage", [True, False])
@@ -562,9 +749,17 @@ def test_chat_options_and_content_that_cannot_be_represented_fail_before_spawn(t
             stream=True,
             stream_options={"include_usage": True, "unknown": True},
         )
-    with pytest.raises(ValueError, match="cannot represent|text-only"):
+    with pytest.raises(ValueError, match="remote URL not supported"):
         client.chat.completions.create(
-            messages=[{"role": "user", "content": [{"type": "image_url", "image_url": "x"}]}],
+            messages=[{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "https://example.com/shot.png"}},
+            ]}],
+        )
+    with pytest.raises(ValueError, match="not valid base64"):
+        client.chat.completions.create(
+            messages=[{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,not base64!"}},
+            ]}],
         )
     assert not log_path.exists()
 
@@ -675,6 +870,63 @@ def test_wire_keeps_one_result_per_distinct_call():
     ]
     results = [(row["tool_call_id"], row["name"]) for row in normalized_messages(history) if row["role"] == "tool"]
     assert results == [("call-one", "terminal"), ("call-two", "read_file")]
+
+
+@pytest.mark.skipif(not VIBE_AVAILABLE, reason="Vibe 3.2.1 protocol package is not installed")
+def test_messages_to_vibe_builds_native_image_blocks_in_user_and_tool_messages():
+    """The native objects Vibe validates: image blocks survive in user and tool content."""
+    _plugin_package()
+    wire = importlib.import_module("hermes_vibe_acp.wire")
+    types = _vibe_types()
+
+    image_url = _data_url("image/jpeg")
+    converted = wire.messages_to_vibe([
+        {"role": "user", "content": [
+            {"type": "text", "text": "before"},
+            {"type": "image_url", "image_url": {"url": image_url, "detail": "low"}},
+            {"type": "text", "text": "after"},
+        ]},
+        {"role": "assistant", "content": None, "tool_calls": [{
+            "id": "call-shot", "type": "function", "function": {"name": "screenshot", "arguments": "{}"},
+        }]},
+        {"role": "tool", "tool_call_id": "call-shot", "content": [
+            {"type": "text", "text": "screen:"},
+            {"type": "image_url", "image_url": image_url},
+        ]},
+    ])
+
+    user, tool = converted[0], converted[2]
+    assert isinstance(user, types.RustUserMessage)
+    assert [part.type for part in user.content] == ["text", "image", "text"]
+    assert isinstance(user.content[1], types.RustImageContentBlock)
+    assert (user.content[1].data, user.content[1].mime_type) == (_PNG_1PX, "image/jpeg")
+    assert user.content[1].model_dump(mode="json", by_alias=True)["mimeType"] == "image/jpeg"
+    assert isinstance(tool, types.RustToolMessage)
+    assert [part.type for part in tool.content] == ["text", "image"]
+    assert isinstance(tool.content[1], types.RustImageContentBlock)
+
+
+@pytest.mark.skipif(not VIBE_AVAILABLE, reason="Vibe 3.2.1 protocol package is not installed")
+def test_vendor_adapter_keeps_the_eight_most_recent_images_and_replaces_older_ones():
+    """The ceiling is the vendor's: it keeps 8 and turns older images into its text notice.
+
+    This is why the provider passes every image through instead of refusing a request with
+    more than eight: the vendor's own, already implemented policy is the one the model sees.
+    """
+    from mistralai_vibe_local_harness.vibe.adapters import mistral as vendor_adapter
+
+    payloads = [
+        {"role": "user", "content": [
+            {"type": "text", "text": f"frame {index}"},
+            {"type": "image_url", "image_url": {"url": _data_url()}},
+        ]}
+        for index in range(9)
+    ]
+    kept = vendor_adapter._keep_recent_images(payloads)
+    image_rows = [part for row in kept for part in row["content"] if part["type"] == "image_url"]
+    assert len(image_rows) == 8
+    assert kept[0]["content"][1] == {"type": "text", "text": vendor_adapter._DROPPED_IMAGE_TEXT}
+    assert all(row["content"][1]["type"] == "image_url" for row in kept[1:])
 
 
 def test_real_vibe_child_does_not_require_native_package_in_hermes_parent(tmp_path: Path, monkeypatch):
@@ -1248,6 +1500,18 @@ def test_registered_profile_declares_the_mistral_backend_of_every_alias_it_serve
     assert profile is not None, "the provider did not register"
     assert profile.name == "mistral-vibe-acp"
     assert profile.requires_mistral_tool_ids is True
+    # The registered profile describes exactly what the wire carries: images in user
+    # messages and in tool-result messages.
+    assert profile.supports_vision is True
+    assert profile.supports_vision_tool_messages is True
+    # Core routes a user image natively from these per-model entries, not from the flags.
+    # Only models measured to read pixels are declared; zai-glm-5-3 rejects images.
+    assert profile.model_capabilities == {
+        "deepseek-v4-1-flash-1017": {"supports_vision": True},
+        "mistral-large-4-0": {"supports_vision": True},
+    }
+    assert "zai-glm-5-3" not in profile.model_capabilities
+    assert "zai-glm-5-4" not in profile.model_capabilities
 
 
 def test_wire_tool_ids_are_mistral_shaped_for_aliases_that_are_not_mistral_named():

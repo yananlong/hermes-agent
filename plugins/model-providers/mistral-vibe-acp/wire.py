@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 from collections.abc import Mapping
 from types import SimpleNamespace as NS
@@ -37,6 +39,11 @@ def _text(content: Any, label: str) -> str:
                 chunks.append(part)
                 continue
             item = _mapping(part, f"{label} content part")
+            if item.get("type") == "image_url":
+                raise UnsupportedPayload(
+                    f"Vibe ACP cannot carry an image in a {label} message; "
+                    "only user and tool messages accept images"
+                )
             _reject_fields(item, {"type", "text"}, f"{label} content part")
             if item.get("type") != "text" or not isinstance(item.get("text"), str):
                 raise UnsupportedPayload(
@@ -58,6 +65,110 @@ def _reject_fields(row: Mapping[str, Any], allowed: set[str], label: str) -> Non
         raise UnsupportedPayload(
             f"Vibe ACP cannot represent {label} field(s): {', '.join(unsupported)}"
         )
+
+
+def _image_part(item: Mapping[str, Any], label: str) -> dict[str, Any]:
+    """One Hermes ``image_url`` part as a Vibe image block, refusing what it cannot carry.
+
+    Vibe's block carries bare base64 and a mime type; the adapter builds the
+    ``data:<mime>;base64,<data>`` URL itself. A remote URL is therefore not a value this
+    wire can represent, and fetching it here would be an unrequested data egress.
+    """
+    _reject_fields(item, {"type", "image_url"}, f"{label} image part")
+    raw = item.get("image_url")
+    detail = None
+    if isinstance(raw, Mapping):
+        _reject_fields(raw, {"url", "detail"}, f"{label} image part")
+        url, detail = raw.get("url"), raw.get("detail")
+    else:
+        url = raw
+    if detail is not None and not isinstance(detail, str):
+        raise UnsupportedPayload(f"Vibe ACP image {label} part detail must be a string")
+    if not isinstance(url, str) or not url:
+        raise UnsupportedPayload(f"Vibe ACP image {label} part requires a non-empty image URL")
+    if url.startswith(("http://", "https://")):
+        raise UnsupportedPayload(
+            f"Vibe ACP cannot carry a remote image URL in {label} content: "
+            "remote URL not supported; pass the image as a data URL or a local file"
+        )
+    if not url.startswith("data:"):
+        raise UnsupportedPayload(
+            f"Vibe ACP image {label} parts must be base64 data URLs "
+            "(data:<mime>;base64,<payload>); other URL schemes are not supported"
+        )
+    header, separator, payload = url.partition(",")
+    if not separator:
+        raise UnsupportedPayload(
+            f"Vibe ACP image {label} data URL is malformed: it has no comma before its payload"
+        )
+    media_type, *parameters = header[len("data:"):].split(";")
+    if (
+        not media_type.lower().startswith("image/")
+        or len(media_type) <= len("image/")
+        or any(character.isspace() for character in media_type)
+    ):
+        raise UnsupportedPayload(
+            f"Vibe ACP image {label} data URL must carry an image/<type> mime type; "
+            f"got {media_type!r}"
+        )
+    if [parameter.strip().lower() for parameter in parameters] != ["base64"]:
+        raise UnsupportedPayload(
+            f"Vibe ACP image {label} data URLs must be base64-encoded "
+            "(data:<mime>;base64,<payload>)"
+        )
+    try:
+        decoded = base64.b64decode(payload, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise UnsupportedPayload(
+            f"Vibe ACP image {label} data URL payload is not valid base64"
+        ) from exc
+    if not decoded:
+        raise UnsupportedPayload(f"Vibe ACP image {label} data URL payload is empty")
+    return {"type": "image", "data": payload, "mime_type": media_type}
+
+
+def _content_parts(content: Any, label: str, *, allow_images: bool) -> list[dict[str, Any]]:
+    """Validated parts in order; a text-only content keeps the old single-part shape."""
+    if content is None:
+        return [{"type": "text", "text": ""}]
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}]
+    if isinstance(content, Mapping):
+        content = [content]
+    if not isinstance(content, list):
+        raise UnsupportedPayload(f"Unsupported {label} content: {type(content).__name__}")
+    parts: list[dict[str, Any]] = []
+    for part in content:
+        if isinstance(part, str):
+            parts.append({"type": "text", "text": part})
+            continue
+        item = _mapping(part, f"{label} content part")
+        kind = item.get("type")
+        if kind == "image_url":
+            if not allow_images:
+                raise UnsupportedPayload(
+                    f"Vibe ACP cannot carry an image in a {label} message; "
+                    "only user and tool messages accept images"
+                )
+            parts.append(_image_part(item, label))
+            continue
+        _reject_fields(item, {"type", "text"}, f"{label} content part")
+        if kind != "text" or not isinstance(item.get("text"), str):
+            raise UnsupportedPayload(
+                f"Vibe ACP supports text and image {label} content; got {kind!r}"
+            )
+        parts.append({"type": "text", "text": item["text"]})
+    if not parts:
+        parts.append({"type": "text", "text": ""})
+    return parts
+
+
+def _message_content(content: Any, label: str, *, allow_images: bool) -> list[dict[str, Any]]:
+    """Message content list: image parts keep their order, text-only stays byte-identical."""
+    parts = _content_parts(content, label, allow_images=allow_images)
+    if any(part["type"] == "image" for part in parts):
+        return parts
+    return [{"type": "text", "text": "".join(part["text"] for part in parts)}]
 
 
 def _json_object(raw: Any, label: str) -> tuple[str, dict[str, Any]]:
@@ -86,10 +197,10 @@ def normalized_messages(rows: list[Any]) -> list[dict[str, Any]]:
         content = row.get("content")
         if role in ("system", "developer"):  # health: allow HX011 -- one validated shape per role; a table would not simplify the per-role field checks
             _reject_fields(row, {"role", "content"}, f"{role} message")
-            out.append({"role": "system", "content": [{"type": "text", "text": _text(content, str(role))}]})
+            out.append({"role": "system", "content": _message_content(content, str(role), allow_images=False)})
         elif role == "user":
             _reject_fields(row, {"role", "content"}, "user message")
-            out.append({"role": "user", "content": [{"type": "text", "text": _text(content, "user")}]})
+            out.append({"role": "user", "content": _message_content(content, "user", allow_images=True)})
         elif role == "assistant":
             _reject_fields(
                 row,
@@ -171,7 +282,7 @@ def _tool_result(
     return {
         "role": "tool", "tool_call_id": call_id, "name": call_names[call_id],
         "outcome": "failure" if row.get("is_error") is True else "success",
-        "content": [{"type": "text", "text": _text(content, "tool result")}],
+        "content": _message_content(content, "tool result", allow_images=True),
     }
 
 
