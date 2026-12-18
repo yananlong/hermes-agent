@@ -79,10 +79,14 @@ def test_snapshot_projects_only_this_sessions_runtime_records(runtime):
         goals=["owned task"], context="private handoff", toolsets=None, role="leaf", model="test",
         session_key="parent", origin_ui_session_id="ui-owner", runner=run)
     did = dispatch["delegation_id"]
-    child = SimpleNamespace(_subagent_id="child", _delegate_depth=1, _delegation_id=did, model="test")
+    # A real child carries the durable owner id of the conversation that spawned it (its
+    # ``_parent_session_id`` stamp); the roster's rebuilt-record tier reads exactly that.
+    child = SimpleNamespace(_subagent_id="child", _delegate_depth=1, _delegation_id=did, model="test",
+                            _parent_session_id="ui-owner")
     _register_child(child, None, "owned task", owner_session_id="ui-owner",
                          owner_transport=transport, owner_session_record=owner)
-    foreign = SimpleNamespace(_subagent_id="foreign", _delegate_depth=1, model="test")
+    foreign = SimpleNamespace(_subagent_id="foreign", _delegate_depth=1, model="test",
+                              _parent_session_id="other")
     _register_child(foreign, None, "foreign secret", owner_session_id="other",
                          owner_transport=transport, owner_session_record={})
     progress = _build_child_progress_callback(0, "owned task",
@@ -100,8 +104,11 @@ def test_snapshot_projects_only_this_sessions_runtime_records(runtime):
         assert "owner_transport" not in wire and "session_key" not in wire
         assert "error" in call("subagent.list", via=SimpleNamespace(write=lambda frame: True))
         assert "error" in call("subagent.list", session_id="missing")
+        # A rebuilt record (a reconnect / resume / evicted agent) keeps the same conversation and
+        # transport but carries no agent: the running child stays listed through its stamped durable
+        # owner, while the other conversation's child is still absent.
         server._sessions["ui-owner"] = {**owner}
-        assert call("subagent.list")["result"]["subagents"] == []
+        assert [r["subagent_id"] for r in call("subagent.list")["result"]["subagents"]] == ["child"]
     finally:
         _unregister_subagent("child")
         _unregister_subagent("foreign")

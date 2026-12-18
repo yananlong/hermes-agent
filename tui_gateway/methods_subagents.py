@@ -26,28 +26,46 @@ def _owned_subagent_records(session_id, transport, owner):
                 and r.get("owner_session_record") is owner]
 
 
+def _stored_session_ids(session_id, owner) -> set[str]:
+    """The stored conversation ids one session record speaks for: the id it was opened under and
+    the durable conversation it resumes. A record that still carries its agent resolves compression
+    rotation through ``_owns_subagent_record``; this tier is the one that answers without one, and
+    it reads no store."""
+    ids = {str(session_id or ""), str(owner.get("resume_session_id") or "")}
+    ids.discard("")
+    return ids
+
+
 def _visible_subagent_records(session_id, transport, owner):
     """Read-only roster for ``subagent.list``: the exact-owner records PLUS children whose durable
     conversation lineage (``owner_agent_session_id`` resolved to its compression tip) is this
-    session's agent — the same spine ``delegate_task(action="list")`` walks in-process.
+    session's agent or its stored conversation — the same spine ``delegate_task(action="list")``
+    walks in-process.
 
     Spawn freezes ``owner_session_id`` to the UI session id of that moment; a Desktop reconnect /
     resume remints the id and rebuilds the session record, and compression rotates the durable key,
-    so the exact match alone hid every still-running child from the panel for good (#114909).
-    Control RPCs (steer / interrupt / tail) keep the exact generation authority."""
+    so the exact match alone hid every still-running child from the panel for good (#114909). A
+    rebuilt record also arrives without the spawning agent (a reconnect, a renderer reload, an idle
+    eviction), so the roster falls back to the child's stamped durable owner: listing a child needs
+    no steering authority, and a background child outlives the turn — and the record — it was
+    spawned from. Control RPCs (steer / interrupt / tail) keep the exact generation authority."""
     from agent.subagents.registry import (
-        _active_subagents, _active_subagents_lock, _owns_subagent_record, _subagent_transport_matches,
+        _active_subagents, _active_subagents_lock, _owns_subagent_record, _owns_subagent_record_by_session,
+        _subagent_transport_matches,
     )
 
     with _active_subagents_lock:
         records = [dict(r) for r in _active_subagents.values()]
     agent = owner.get("agent")
-    # Lineage resolution may read the session DB — evaluated outside the registry lock.
+    # The list follows the conversation: this tier needs no live agent (an idle eviction, a resume
+    # or a renderer reload leaves the record with none) and reads no store.
+    stored_ids = _stored_session_ids(session_id, owner)
     return [r for r in records
             if (r.get("owner_session_id") == session_id
                 and _subagent_transport_matches(r, transport)
                 and r.get("owner_session_record") is owner)
-            or _owns_subagent_record(r, agent)]
+            or _owns_subagent_record(r, agent)
+            or _owns_subagent_record_by_session(r, stored_ids)]
 
 
 @method("subagent.list")

@@ -125,6 +125,11 @@ export function useSubagentSnapshot(sessionId: string | null, poll = true, store
 
       if (rosterAt !== null && rosterAt > lastProbedAt) {
         lastProbedAt = rosterAt
+        // A roster read that names this chat's running children proves the backend is answering
+        // again (a re-attached socket, a rebuilt session record): let the hydration retry. Without
+        // this the three-failure cap latches the chat's rows out for the rest of the visit, and the
+        // only path that can rebuild a running child's row after a reload never runs again.
+        stateRef.current.failures = 0
         void refresh()
       }
     }
