@@ -768,22 +768,26 @@ export function appendReasoningPart(parts: ChatMessagePart[], delta: string, tim
   return appendStreamPart(parts, 'reasoning', delta, timestamp).parts
 }
 
-/** Replace every reasoning part of the message with one block (`reasoning.available`): the
- *  message keeps one thought, in the leading position of the step being drawn — above that
- *  step's text, never appended below it. */
+/** Replace the reasoning of the step being drawn with one block (`reasoning.available`): the
+ *  block stands in the leading position of that step — above its text, never appended below it.
+ *  An earlier step keeps the thought it already shows: a later step's block must not delete it
+ *  (the reload draws both), and a repeat of the same words in a later step is still that step's
+ *  own block. */
 export function replaceReasoningPart(parts: ChatMessagePart[], text: string, timestamp?: number): ChatMessagePart[] {
-  const existing = parts.filter((part): part is ReasoningPart => part.type === 'reasoning')
+  const start = stepStart(parts)
+  const step = parts.slice(start)
+  const existing = step.filter((part): part is ReasoningPart => part.type === 'reasoning')
   const only = existing[0]
 
-  // The block already stands in that position with that text: a repeated event must not
-  // publish a fresh transcript, or the live view repaints a bubble nothing changed in.
-  if (existing.length === 1 && only.text === text && parts.indexOf(only) === stepStart(parts)) {
+  // The block already leads this step with that text: a repeated event must not publish a
+  // fresh transcript, or the live view repaints a bubble nothing changed in.
+  if (existing.length === 1 && only.text === text && step[0] === only) {
     return parts
   }
 
-  const kept: ChatMessagePart[] = parts.filter(part => part.type !== 'reasoning')
+  const kept: ChatMessagePart[] = parts.filter((part, index) => index < start || part.type !== 'reasoning')
 
-  kept.splice(stepStart(kept), 0, reasoningPart(text, timestamp))
+  kept.splice(start, 0, reasoningPart(text, timestamp))
 
   return kept
 }

@@ -334,9 +334,9 @@ export function useMessageStream({
                   ? opts.pending(message)
                   : true
 
-              // A no-op event (e.g. a reasoning replace that lands after answer
-              // text) must not publish a fresh transcript: the live view path
-              // compares rows by reference, so a new wrapper would repaint.
+              // An event that leaves every part where it stands (a repeated reasoning block,
+              // say) must not publish a fresh transcript: the live view path compares rows by
+              // reference, so a new wrapper would repaint.
               const turnUnchanged =
                 patchesSealedBubble ||
                 (state.streamId === streamId && state.sawAssistantPayload && !state.awaitingResponse)

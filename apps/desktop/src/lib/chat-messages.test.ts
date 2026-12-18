@@ -780,7 +780,7 @@ describe('renderMediaTags', () => {
   })
 })
 
-describe('interleaved reasoning/text boundaries', () => {
+describe('reasoning/text coalescing within a model step', () => {
   it('draws a step that fed text, reasoning and text as its thought above one text', () => {
     let parts: ChatMessagePart[] = appendAssistantTextPart([], 'Let me ', 1)
     parts = appendReasoningPart(parts, 'checking the file...', 2)
