@@ -1,5 +1,6 @@
 """Session history read handler shared by the gateway's profile-aware dispatch."""
 
+import contextlib
 import logging
 
 from .method_ctx import HandlerRegistry, bind_module
@@ -271,15 +272,15 @@ def _session_history_result(rid, session: dict) -> dict:
                                 platform=owner_row.source if owner_row else "")
                     except Exception:
                         logger.warning("Unable to load linked %s history", label, exc_info=True)
-                        return _err(rid, 5000, f"Unable to load linked {label} history")
-                    return _ok(rid, {"count": len(history), "messages": _history_to_messages(
+                        return _err(rid, 5000, f"Unable to load linked {label} history")  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
+                    return _ok(rid, {"count": len(history), "messages": _history_to_messages(  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
                         history, profile_home=session.get("profile_home")),
                         **({"fork_after_row_id": fork_after_row_id} if fork_after_row_id is not None else {})})
                 with contextlib.suppress(Exception):
                     from persistence.conversation.messages import ConversationRequest
                     options = ConversationRequest(include_lineage=True, include_row_ids=True)
                     history = [row.as_openai_message() for row in db.messages.read_conversation(row_session, options)]
-    return _ok(rid, {"count": len(history), "messages": _history_to_messages(
+    return _ok(rid, {"count": len(history), "messages": _history_to_messages(  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
         history, profile_home=session.get("profile_home")),
         **({"fork_after_row_id": fork_after_row_id} if fork_after_row_id is not None else {})})
 

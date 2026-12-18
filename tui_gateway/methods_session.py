@@ -600,7 +600,7 @@ class _Resume:
         projection comes from the native reader (``read_linked_resume_history``), never the local
         mirror, and its ancestor prefix is read here as for any other row."""
         from .methods_session_history import read_ancestor_display_prefix, read_linked_resume_history
-        linked = read_linked_resume_history(self, _session_profile_runtime_scope)
+        linked = read_linked_resume_history(self, _session_profile_runtime_scope)  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
         if linked is not None:
             model, display = linked
             return model, display, read_ancestor_display_prefix(self)
