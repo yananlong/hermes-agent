@@ -25,14 +25,18 @@ register_provider(
         # Mistral adapter passes them to the API as image_url parts.
         supports_vision=True,
         supports_vision_tool_messages=True,
-        # Per-model pixel capability, declared only where measured on the vendor: PROBE
-        # proved deepseek-v4-1-flash-1017 (effort max) and mistral-large-4-0 read images;
-        # zai-glm-5-3 rejects image content (`images_not_supported`, 3051) and zai-glm-5-4
-        # could not be measured, so neither is declared here. Core's user-image routing
-        # reads these entries, not the provider-wide flags.
+        # Per-model pixel capability, declared only where measured on the vendor: measured
+        # to read pixels -- deepseek-v4-1-flash-1017 (effort max), mistral-large-4-0,
+        # zai-glm-5-4 (effort max, on the API-credential route), mistral-5-0-flash and
+        # mistral-5-0-nano; zai-glm-5-3 rejects image content (`images_not_supported`, 3051).
+        # The remaining offered models are unmeasured and stay undeclared. Core's
+        # user-image routing reads these entries, not the provider-wide flags.
         model_capabilities={
             "deepseek-v4-1-flash-1017": {"supports_vision": True},
             "mistral-large-4-0": {"supports_vision": True},
+            "zai-glm-5-4": {"supports_vision": True},
+            "mistral-5-0-flash": {"supports_vision": True},
+            "mistral-5-0-nano": {"supports_vision": True},
         },
         process_command=DEFAULT_COMMAND,
         process_command_env_vars=("VIBE_ACP_LOCAL_COMMAND",),

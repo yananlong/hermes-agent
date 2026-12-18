@@ -1509,9 +1509,11 @@ def test_registered_profile_declares_the_mistral_backend_of_every_alias_it_serve
     assert profile.model_capabilities == {
         "deepseek-v4-1-flash-1017": {"supports_vision": True},
         "mistral-large-4-0": {"supports_vision": True},
+        "zai-glm-5-4": {"supports_vision": True},
+        "mistral-5-0-flash": {"supports_vision": True},
+        "mistral-5-0-nano": {"supports_vision": True},
     }
     assert "zai-glm-5-3" not in profile.model_capabilities
-    assert "zai-glm-5-4" not in profile.model_capabilities
 
 
 def test_wire_tool_ids_are_mistral_shaped_for_aliases_that_are_not_mistral_named():
