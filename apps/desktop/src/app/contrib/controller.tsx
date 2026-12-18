@@ -4,6 +4,7 @@ import { useStore } from '@nanostores/react'
 import { atom, computed } from 'nanostores'
 import type { CSSProperties, ReactElement, PointerEvent as ReactPointerEvent } from 'react'
 
+import { CHAT_PANE_MIN_WIDTH } from '@/app/chat/pane-mirror'
 import { SessionDraftTitle } from '@/app/chat/session-draft-title'
 import { SessionStatusDot } from '@/app/chat/session-status-dot'
 import { PALETTE_AREA, type PaletteContribution, paletteToggle } from '@/app/command-palette/contrib'
@@ -241,7 +242,7 @@ registry.registerMany([
     title: NEW_SESSION_TITLE,
     data: {
       placement: 'main',
-      minWidth: '22vw',
+      minWidth: CHAT_PANE_MIN_WIDTH,
       tabDrag: workspaceTabDrag,
       tabActions: workspaceTabActions,
       tabWrap: wrapWorkspaceTab,
@@ -592,7 +593,7 @@ const syncWorkspaceTitle = () => {
           ? () => <Slot area={WORKSPACE_PAGE_HEADER_AREA} />
           : undefined,
       placement: 'main',
-      minWidth: '22vw',
+      minWidth: CHAT_PANE_MIN_WIDTH,
       tabDrag: workspaceTabDrag,
       tabActions: workspaceTabActions,
       tabWrap: wrapWorkspaceTab,

@@ -21,6 +21,9 @@ import type { MenuKit } from '@/components/ui/actions-menu'
 import { registry } from '@/contrib/registry'
 import type { TileDock } from '@/store/session-states'
 
+/** Primary and mirrored chat panes share one content floor at every viewport size. */
+export const CHAT_PANE_MIN_WIDTH = '16rem'
+
 interface DockHint {
   before: null | string | undefined
   pane: string

@@ -2,6 +2,7 @@ import { cleanup, render } from '@testing-library/react'
 import { MemoryRouter } from 'react-router'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { CHAT_PANE_MIN_WIDTH } from '@/app/chat/pane-mirror'
 import { registry } from '@/contrib/registry'
 import { stubResizeObserver } from '@/test/jsdom'
 
@@ -12,7 +13,7 @@ import { TreeSplit } from './tree-split'
 
 // A page split above or below the chat nests the chat in a column SECTION. The
 // section had no floor of its own, so the pages beside it squeezed the chat
-// (declared 22vw) to nothing. The section must carry its children's floors.
+// to nothing. The section must carry its children's floors.
 
 beforeAll(() => {
   stubResizeObserver()
@@ -26,7 +27,7 @@ beforeEach(() => {
   $hiddenTreePanes.set(new Set())
 
   for (const [id, data] of [
-    ['workspace', { placement: 'main', minWidth: '22vw', uncloseable: true }],
+    ['workspace', { placement: 'main', minWidth: CHAT_PANE_MIN_WIDTH, uncloseable: true }],
     ['route-tile:/capabilities', { minWidth: '22rem' }],
     ['route-tile:/connections', { minWidth: '22rem' }],
     ['route-tile:/library', { minWidth: '22rem' }]
@@ -75,7 +76,7 @@ describe('a section nested across the row', () => {
       )
     )
 
-    expect(sectionWrapper('col')?.style.minWidth).toBe('max(22rem, 22vw)')
+    expect(sectionWrapper('col')?.style.minWidth).toBe('calc(22rem)')
   })
 
   it('floors a row nested in that column at the sum of its panes', () => {
@@ -96,7 +97,7 @@ describe('a section nested across the row', () => {
       )
     )
 
-    expect(sectionWrapper('col')?.style.minWidth).toBe('max(calc(22vw + 22rem), 22rem)')
+    expect(sectionWrapper('col')?.style.minWidth).toBe('calc(38rem)')
   })
 
   it('counts a minimized zone as its strip, not its panes', () => {
@@ -120,6 +121,6 @@ describe('a section nested across the row', () => {
       )
     )
 
-    expect(sectionWrapper('col')?.style.minWidth).toBe('max(calc(1.75rem + 1.75rem), 22vw)')
+    expect(sectionWrapper('col')?.style.minWidth).toBe('calc(16rem)')
   })
 })

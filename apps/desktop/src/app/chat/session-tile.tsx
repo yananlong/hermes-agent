@@ -82,7 +82,7 @@ import type { SessionDragPayload } from './composer/inline-refs'
 import { type ComposerScope, ComposerScopeProvider } from './composer/scope'
 import { transcribeVoiceClip } from './composer/transcribe-voice-clip'
 import { useComposerActions } from './hooks/use-composer-actions'
-import { paneMirror } from './pane-mirror'
+import { CHAT_PANE_MIN_WIDTH, paneMirror } from './pane-mirror'
 import { SessionDraftTitle } from './session-draft-title'
 import { startSessionDrag } from './session-drag'
 import { SessionStatusDot } from './session-status-dot'
@@ -1124,7 +1124,7 @@ export const watchSessionTiles = paneMirror<SessionTile>({
   dir: t => t.dir,
   anchor: t => t.anchor,
   before: t => t.before,
-  minWidth: '20rem',
+  minWidth: CHAT_PANE_MIN_WIDTH,
   title: tileCaption,
   // Classic keeps the status dot; Portal chat tabs carry no icon/dot (Figma 00 · Global).
   tabLead: storedSessionId => <SessionTileTabLead storedSessionId={storedSessionId} />,
