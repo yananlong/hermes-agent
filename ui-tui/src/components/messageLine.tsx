@@ -22,6 +22,7 @@ import { PasteSections } from './pasteSections.js'
 import { StreamingMd } from './streamingMarkdown.js'
 import { ToolTrail } from './thinking.js'
 import { TodoPanel } from './todoPanel.js'
+import { ToolActivityRow } from './toolActivityRow.js'
 
 // Collapse threshold for long system messages (system prompt etc.)
 const SYSTEM_COLLAPSE_CHARS = 400
@@ -46,25 +47,29 @@ export const fmtMsgTimestamp = (createdAt: number | undefined): null | string =>
   return `[${hh}:${mm}]`
 }
 
-/** A linked Codex thread's tool row: already projected by the backend's display policy, so it is
- *  rendered verbatim rather than re-derived through the local tool-call formatter. */
-function LinkedHistoryToolRow({ theme, text }: { theme: Theme; text: string }) {
-  return (
-    <Box alignSelf="flex-start" borderColor={theme.color.muted} borderStyle="round" marginLeft={3} paddingX={1}>
-      <Text color={theme.color.muted}>{sanitizeAnsiForRender(text)}</Text>
-    </Box>
-  )
-}
-
 /** A completed tool result: a rounded dim box, one truncated line. */
-function ToolRow({ compact, cols, msg, theme, emptyLabel }: {
+function ToolRow({
+  compact,
+  cols,
+  msg,
+  theme,
+  emptyLabel
+}: {
   compact?: boolean
   cols: number
   msg: Msg
   theme: Theme
   emptyLabel: string
 }) {
-  if (msg.linkedHistory) return <LinkedHistoryToolRow theme={theme} text={msg.text} />
+  if (msg.linkedHistory) {
+    return (
+      <Box alignSelf="flex-start" borderColor={theme.color.muted} borderStyle="round" marginLeft={3} paddingX={1}>
+        <Text color={theme.color.muted} wrap="truncate-end">
+          {sanitizeAnsiForRender(msg.text)}
+        </Text>
+      </Box>
+    )
+  }
   const maxChars = Math.max(24, cols - 14)
   const stripped = hasAnsi(msg.text) ? stripAnsi(msg.text) : msg.text
   const safeAnsi = hasAnsi(msg.text) ? sanitizeAnsiForRender(msg.text) : msg.text
@@ -168,7 +173,18 @@ export const MessageLine = memo(function MessageLine({
   }
 
   if (msg.role === 'tool') {
-    return <ToolRow compact={compact} cols={cols} emptyLabel={T.emptyToolResult} msg={msg} theme={t} />
+    if (msg.linkedTool) {
+      return toolsMode === 'hidden' ? null : (
+        <ToolActivityRow
+          expandDetails={toolsMode === 'expanded' && (detailsModeCommandOverride || sections?.tools === 'expanded')}
+          showPreview={toolsMode === 'expanded'}
+          theme={t}
+          tool={msg.linkedTool}
+        />
+      )
+    }
+
+    return <ToolRow cols={cols} compact={compact} emptyLabel={T.emptyToolResult} msg={msg} theme={t} />
   }
 
   // A tool's image, hung under its trail line at the body indent.

@@ -9,17 +9,16 @@ import json
 import re
 import string
 from typing import Any
-from urllib.parse import urlparse
 
 from agent.reasoning_effort import (
-    KIMI_K3_EFFORTS, KIMI_K3_OVERRIDES, chat_endpoint_efforts, clamp_effort,
-    clamp_reasoning_config, kimi_supported_efforts, requested_effort, tokenhub_effort,
+    KIMI_K3_EFFORTS, KIMI_K3_OVERRIDES, clamp_chat_reasoning, clamp_effort,
+    kimi_supported_efforts, requested_effort, tokenhub_effort,
 )
 from agent.message_metadata import DATA_USE, MESSAGE_UID, data_use_requirement
 from agent.message_sanitization import normalize_finish_reason as _normalize_finish_reason
 from session_rules.turns import coalesce_tool_call_id
 from agent.moonshot_schema import is_moonshot_model, sanitize_moonshot_tools
-from agent.prompt_builder import DEVELOPER_ROLE_MODELS
+from agent.request_compat import resolve_request_compat
 from agent.transports.base import ProviderTransport
 from agent.transports.types import NormalizedResponse, ToolCall, Usage
 
@@ -165,7 +164,7 @@ def _reasoning_config_for_model(model: str, reasoning_config: dict | None, base_
     narrower sets clamp again downstream. A model on the managed local server is clamped onto the levels
     its chat template accepts: the template raises on any other level and llama-server answers HTTP 500.
     """
-    return clamp_reasoning_config(reasoning_config, chat_endpoint_efforts(model, base_url))
+    return clamp_chat_reasoning(reasoning_config, model, base_url)
 
 
 from agent.gemini_model_family import (
@@ -185,17 +184,6 @@ def _raise_gemini_thinking_max_tokens(model: str, reasoning_config: dict | None,
     if not thinking_config:
         return requested
     return effective_gemini_max_output_tokens(requested, thinking_config)
-
-
-def _is_openai_api_base_url(base_url: Any) -> bool:
-    """True only for the exact api.openai.com host (implies ``prompt_cache_key`` support).
-
-    Not a substring match: Azure / strict compat endpoints stay opt-in via ``supports_prompt_cache_key``.
-    """
-    try:
-        return (urlparse(str(base_url or "").strip()).hostname or "").lower() == "api.openai.com"
-    except Exception:
-        return False
 
 
 _GEMINI_SIGNATURE_HOSTS = ("generativelanguage.googleapis.com", "aiplatform.googleapis.com")
@@ -297,25 +285,26 @@ def _pareto_score(raw: Any) -> float | None:
     return score if score is not None and 0.0 <= score <= 1.0 else None
 
 
-def _swap_developer_role(sanitized: list, model_lower: str) -> list:
-    """GPT-5/Codex models take a ``developer`` role instead of ``system``."""
+def _swap_developer_role(sanitized: list, system_role: str) -> list:
     if (
         sanitized and isinstance(sanitized[0], dict) and sanitized[0].get("role") == "system"
-        and any(p in model_lower for p in DEVELOPER_ROLE_MODELS)
+        and system_role == "developer"
     ):
         return [{**sanitized[0], "role": "developer"}, *sanitized[1:]]
     return sanitized
 
 
-def _apply_max_tokens(api_kwargs: dict, model: str, reasoning_config: Any, params: dict, profile_max: Any = None) -> None:
+def _apply_max_tokens(api_kwargs: dict, model: str, reasoning_config: Any, params: dict, compat, profile_max: Any = None) -> None:
     """Preserve internal task/recovery budgets and provider protocol exceptions."""
     max_tokens_fn = params.get("max_tokens_param_fn")
-    for candidate in (params.get("ephemeral_max_output_tokens"), params.get("max_tokens")):
-        if candidate is not None and max_tokens_fn:
-            api_kwargs.update(max_tokens_fn(_raise_gemini_thinking_max_tokens(model, reasoning_config, candidate)))
+    for candidate in (params.get("ephemeral_max_output_tokens"), params.get("max_tokens"), profile_max or None):
+        if candidate is not None and (compat.max_tokens_param or callable(max_tokens_fn)):
+            value = _raise_gemini_thinking_max_tokens(model, reasoning_config, candidate)
+            if compat.max_tokens_param:
+                api_kwargs[compat.max_tokens_param] = value
+            elif callable(max_tokens_fn):
+                api_kwargs.update(max_tokens_fn(value))
             return
-    if profile_max and max_tokens_fn:
-        api_kwargs.update(max_tokens_fn(_raise_gemini_thinking_max_tokens(model, reasoning_config, profile_max)))
 
 
 
@@ -342,12 +331,14 @@ def _base_kwargs(model: str, sanitized: list, tools: Any, params: dict, profile:
     return api_kwargs
 
 
-def _finish_kwargs(api_kwargs: dict[str, Any], sanitized: list, params: dict, *, supports_prompt_cache_key: bool) -> dict[str, Any]:
+def _finish_kwargs(api_kwargs: dict[str, Any], sanitized: list, params: dict, compat) -> dict[str, Any]:
     """Tail shared by both build paths: content-addressed prompt_cache_key, then return."""
     _add_prompt_cache_key(
-        api_kwargs, messages=sanitized, tools=api_kwargs.get("tools"), supports_prompt_cache_key=supports_prompt_cache_key,
+        api_kwargs, messages=sanitized, tools=api_kwargs.get("tools"), supports_prompt_cache_key=compat.prompt_cache_key,
         session_id=params.get("session_id"), cache_scope_id=params.get("cache_scope_id"),
     )
+    for name in compat.unsupported_params:
+        api_kwargs.pop(name, None)
     return api_kwargs
 
 
@@ -364,20 +355,24 @@ _MISTRAL_MODEL_MARKERS = (
 )
 
 
-def _route_requires_mistral_tool_ids(provider: str | None, model: str | None, base_url: str | None) -> bool:
+def _route_requires_mistral_tool_ids(
+    provider: str | None, model: str | None, base_url: str | None, *, profile: Any = None,
+) -> bool:
     from utils import base_url_host_matches
 
+    # A process route declares its backend: the alias says nothing about who serves it.
+    if getattr(profile, "requires_mistral_tool_ids", False):
+        return True
     if (provider or "").strip().lower() == "mistral" or base_url_host_matches(str(base_url or ""), "mistral.ai"):
         return True
     model_lower = (model or "").lower()
     return any(marker in model_lower for marker in _MISTRAL_MODEL_MARKERS)
 
 
-def _mistral_tool_id(key: str) -> str:
-    """``key`` when already 9 alphanumeric characters, else a stable base62 digest of it."""
-    if _MISTRAL_TOOL_ID_RE.fullmatch(key):
-        return key
-    number = int.from_bytes(hashlib.sha256(key.encode("utf-8", "surrogatepass")).digest()[:8], "big")
+def _mistral_digest(key: str, salt: int = 0) -> str:
+    """Stable base62 digest of ``key``; ``salt`` derives a different nine-character id."""
+    material = key if salt == 0 else f"{key}\x1f{salt}"
+    number = int.from_bytes(hashlib.sha256(material.encode("utf-8", "surrogatepass")).digest()[:8], "big")
     chars = []
     for _ in range(9):
         number, rem = divmod(number, 62)
@@ -385,9 +380,74 @@ def _mistral_tool_id(key: str) -> str:
     return "".join(chars)
 
 
+def _mistral_tool_id(key: str) -> str:
+    """``key`` when already 9 alphanumeric characters, else a stable base62 digest of it."""
+    if _MISTRAL_TOOL_ID_RE.fullmatch(key):
+        return key
+    return _mistral_digest(key)
+
+
+def _mistral_tool_id_map(messages: list[dict[str, Any]]) -> dict[str, str]:
+    """One wire id per distinct pairing key in this request, assigned in history order.
+
+    A digest (or a provider's own id) can land on a legal nine-character id another call in
+    the same history already carries: ``call_foo`` hashes to ``Ke3wpZxZr``, and a batch may
+    also hold the literal ``Ke3wpZxZr``. Mapping both to one id lets a provider key two
+    calls by it, so the first call's name is overwritten and its result is executed as the
+    second call. Earlier calls win their id — history is append-only, so a call that
+    already exists must keep the id its stored results carry — and a later collision takes
+    the first free salted digest. The map is a pure function of the pairing keys in the
+    request, so a retry and the next turn of the same history send the same ids.
+
+    A result whose call is no longer in the history still gets a key here: it is assigned after
+    every call, by the same rule, so a result that already spells a live call's wire id takes
+    the first free salted digest instead of borrowing that call's name (the provider resolves
+    a result's tool by id alone — it would run the stray result as the live call), and a valid
+    id nobody claimed keeps its identity. Every assigned id joins ``claimed``, so results
+    cannot fall on one another either. A result that still matches no call on the wire is
+    unmatched by construction: its id is unique to that result, which is the provider's cue to
+    refuse it rather than attach it to a live call.
+    """
+    wire: dict[str, str] = {}
+    claimed: set[str] = set()
+    for msg in messages:
+        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+            continue
+        tool_calls = msg.get("tool_calls")
+        if not isinstance(tool_calls, list):
+            continue
+        for tc in tool_calls:
+            if not isinstance(tc, dict):
+                continue
+            key = coalesce_tool_call_id(tc)
+            if not key or key in wire:
+                continue
+            candidate = _mistral_tool_id(key)
+            salt = 0
+            while candidate in claimed:
+                salt += 1
+                candidate = _mistral_digest(key, salt)
+            wire[key] = candidate
+            claimed.add(candidate)
+    for msg in messages:
+        if not isinstance(msg, dict) or msg.get("role") != "tool":
+            continue
+        key = coalesce_tool_call_id({"id": msg.get("tool_call_id")})
+        if not key or key in wire:
+            continue
+        candidate = _mistral_tool_id(key)
+        salt = 0
+        while candidate in claimed:
+            salt += 1
+            candidate = _mistral_digest(key, salt)
+        wire[key] = candidate
+        claimed.add(candidate)
+    return wire
+
+
 def _sanitize_message(
     msg: Any, strip_extra_content: bool, strip_reasoning: frozenset = frozenset(),
-    native_reasoning_details_type: str | None = None, *, mistral_tool_ids: bool = False,
+    native_reasoning_details_type: str | None = None, *, mistral_tool_ids: dict[str, str] | None = None,
 ) -> dict | None:
     """Sanitized copy of ``msg``, or None when nothing needs stripping.
 
@@ -400,9 +460,14 @@ def _sanitize_message(
     On a route that reads ``reasoning_details``, private ``<provider>.native_assistant`` carriers still go only to the
     profile that declared that exact type: another provider's signed replay is meaningless (or
     rejected) elsewhere, and stored history keeps it for a return to the original provider.
-    ``mistral_tool_ids`` maps the call ``id`` and the result ``tool_call_id`` through
-    ``_mistral_tool_id`` from the pairing key the result writers use (``coalesce_tool_call_id``:
-    ``call_id`` first, call half of a composite ``call|item`` id), so each pair stays matched.
+    ``mistral_tool_ids`` is this request's ``_mistral_tool_id_map``: the call ``id`` goes
+    through it by the pairing key (``coalesce_tool_call_id``: ``call_id`` first, call half of
+    a composite ``call|item`` id), and a result whose ``tool_call_id`` is the same pairing key
+    follows its call. Since stored history keeps the response id on both rows, that lookup is
+    what pairs a result with a call whose wire id was salted to dodge a collision; a result
+    with no call in this request follows the standalone entry the map gave it (a legal id
+    stays itself unless a live call already holds it). The map is the only source of a wire
+    id, so every id a request emits has been through its ``claimed`` bookkeeping.
     """
     if not isinstance(msg, dict):
         return None
@@ -425,9 +490,10 @@ def _sanitize_message(
         strip_keys.append("name")
     out_msg = {k: v for k, v in msg.items() if k not in strip_keys}
     remapped = False
-    if mistral_tool_ids and msg.get("role") == "tool":
+    if mistral_tool_ids is not None and msg.get("role") == "tool":
         result_key = coalesce_tool_call_id({"id": msg.get("tool_call_id")})
-        if result_key and (mapped := _mistral_tool_id(result_key)) != msg["tool_call_id"]:
+        mapped = mistral_tool_ids.get(result_key) if result_key else None
+        if mapped is not None and mapped != msg["tool_call_id"]:
             out_msg["tool_call_id"] = mapped
             remapped = True
     if kept_details:
@@ -446,8 +512,10 @@ def _sanitize_message(
                 strip_extra_content or not _has_replayable_thought_signature(tc["extra_content"])
             ):
                 keys.append("extra_content")
-            key = coalesce_tool_call_id(tc) if mistral_tool_ids else ""
-            mapped = _mistral_tool_id(key) if key else None
+            mapped = None
+            if mistral_tool_ids is not None:
+                key = coalesce_tool_call_id(tc)
+                mapped = mistral_tool_ids.get(key) if key else None
             if keys or (mapped is not None and mapped != tc.get("id")):
                 if copied_tool_calls is None:
                     copied_tool_calls = list(tool_calls)
@@ -484,9 +552,11 @@ class ChatCompletionsTransport(ProviderTransport):
             # A profile declaring a native carrier type consumes replayed details by contract.
             carriers = carriers | {"reasoning_details"}
         strip_reasoning = frozenset({"reasoning_content", "reasoning", "reasoning_details"}) - carriers
-        mistral_ids = _route_requires_mistral_tool_ids(provider, kwargs.get("model"), kwargs.get("base_url"))
+        mistral_ids = _route_requires_mistral_tool_ids(
+            provider, kwargs.get("model"), kwargs.get("base_url"), profile=profile)
+        id_map = _mistral_tool_id_map(messages) if mistral_ids else None
         sanitized_pairs = [(m, _sanitize_message(m, strip_extra_content, strip_reasoning, native_type,
-                                                 mistral_tool_ids=mistral_ids))
+                                                 mistral_tool_ids=id_map))
                            for m in messages]
         if all(s is None for _, s in sanitized_pairs):
             return messages
@@ -505,6 +575,10 @@ class ChatCompletionsTransport(ProviderTransport):
         path below (is_kimi, is_openrouter, ...) is only reached for unregistered providers.
         """
         _profile = params.get("provider_profile")
+        compat = params.get("request_compat") or resolve_request_compat(
+            model=model, provider=params.get("provider_name") or "", base_url=params.get("base_url") or "",
+            profile=_profile, supports_prompt_cache_key=params.get("supports_prompt_cache_key", False),
+            role_model=params.get("model_lower") if _profile is None else None)
         # Read before convert_messages strips the key; only a profile that asks for it consumes it.
         params["data_use"] = data_use_requirement(messages)
         sanitized = self.convert_messages(
@@ -512,15 +586,15 @@ class ChatCompletionsTransport(ProviderTransport):
             provider=params.get("provider_name"),
         )
         if _profile:
-            return self._build_kwargs_from_profile(_profile, model, sanitized, tools, params)
+            return self._build_kwargs_from_profile(_profile, model, sanitized, tools, params, compat)
 
-        sanitized = _swap_developer_role(sanitized, params.get("model_lower", (model or "").lower()))
+        sanitized = _swap_developer_role(sanitized, compat.system_role)
         api_kwargs = _base_kwargs(model, sanitized, tools, params)
 
         is_kimi = params.get("is_kimi", False)
         supports_reasoning = params.get("supports_reasoning", False)
         reasoning_config = _reasoning_config_for_model(model, params.get("reasoning_config"), params.get("base_url"))
-        _apply_max_tokens(api_kwargs, model, reasoning_config, params)
+        _apply_max_tokens(api_kwargs, model, reasoning_config, params, compat)
 
         # Kimi / TokenHub by host (agents with no registered profile): top-level reasoning_effort (unless thinking disabled).
         thinking_off = isinstance(reasoning_config, dict) and reasoning_config.get("enabled") is False
@@ -577,19 +651,16 @@ class ChatCompletionsTransport(ProviderTransport):
             api_kwargs["extra_body"] = extra_body
         if params.get("request_overrides"):
             api_kwargs.update(params["request_overrides"])
-        return _finish_kwargs(
-            api_kwargs, sanitized, params,
-            supports_prompt_cache_key=bool(params.get("supports_prompt_cache_key")) or _is_openai_api_base_url(base_url),
-        )
+        return _finish_kwargs(api_kwargs, sanitized, params, compat)
 
-    def _build_kwargs_from_profile(self, profile, model, sanitized, tools, params):
+    def _build_kwargs_from_profile(self, profile, model, sanitized, tools, params, compat):
         """Build API kwargs from a ProviderProfile — every quirk comes from the profile object."""
-        sanitized = _swap_developer_role(profile.prepare_messages(sanitized), (model or "").lower())
+        sanitized = _swap_developer_role(profile.prepare_messages(sanitized), compat.system_role)
         api_kwargs = _base_kwargs(model, sanitized, tools, params, profile=profile)
 
         reasoning_config = _reasoning_config_for_model(model, params.get("reasoning_config"), params.get("base_url"))
         # Profiles fronting several backends override get_max_tokens() per model.
-        _apply_max_tokens(api_kwargs, model, reasoning_config, params, profile_max=profile.get_max_tokens(model))
+        _apply_max_tokens(api_kwargs, model, reasoning_config, params, compat, profile_max=profile.get_max_tokens(model))
 
         # LM Studio's probed allowed_options ride only when present, so plugin hooks written
         # against the older keyword set (no ``**context``) keep working.
@@ -626,9 +697,7 @@ class ChatCompletionsTransport(ProviderTransport):
                 extra_body = {k: v for k, v in extra_body.items() if k in ("thinking_config", "thinkingConfig", "max_output_tokens")}
             if extra_body:
                 api_kwargs["extra_body"] = extra_body
-        return _finish_kwargs(
-            api_kwargs, sanitized, params, supports_prompt_cache_key=bool(getattr(profile, "supports_prompt_cache_key", False)),
-        )
+        return _finish_kwargs(api_kwargs, sanitized, params, compat)
 
     def normalize_response(self, response: Any, **kwargs) -> NormalizedResponse:
         """Normalize an OpenAI ChatCompletion.

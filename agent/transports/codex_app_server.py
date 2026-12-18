@@ -20,7 +20,7 @@ from typing import Any, Optional
 
 from agent.deadline import kill_process_tree
 from agent.transports.hermes_tools_mcp_server import HERMES_TOOLS_MCP_SERVER_NAME
-from terminal_backends.local import hermes_subprocess_env
+from terminal_backends.local import hermes_subprocess_env, served_model_cli_env
 
 MIN_CODEX_VERSION = (0, 125, 0)
 
@@ -107,39 +107,28 @@ class CodexAppServerClient:
         self._max_response_line_bytes = max_response_line_bytes
         configured_codex_home: Optional[str] = None
         routed_profile = False
-        if base_env is None:
-            # A single multiplexed host serves many profiles. Start from the launch env only after
-            # removing the one non-credential Codex setting that could otherwise survive the secret
-            # scrub, then overlay the active profile's own values. HOME intentionally stays the real
-            # OS home: Codex shell children still need git/gh/aws configuration there.
+        if base_env is not None:
+            # Explicit base_env is a caller-curated boundary (the linked-history client supplies one).
+            spawn_env = hermes_subprocess_env(inherit_credentials=inherit_credentials, base_env=base_env)
+        else:
+            # codex app-server runs a model-chosen agentic loop, so it needs the served profile's LLM provider
+            # credentials (never the launch profile's during a routed turn), but no Tier-1 Hermes secret:
+            # gateway bot tokens, GitHub auth, Modal/Daytona infra tokens, the dashboard session token,
+            # AUXILIARY_* side-LLM keys, GATEWAY_RELAY_* auth (#29157 sibling spawn-site gap).
+            spawn_env = served_model_cli_env() if inherit_credentials else hermes_subprocess_env(inherit_credentials=False)
+            # CODEX_HOME is configuration, not a credential, so the routed-profile credential overlay
+            # does not carry it; resolve just that setting from the target profile.
             from hermes_constants import get_hermes_home
-            from terminal_backends.local import _is_routed_home, served_profile_child_env
+            from terminal_backends.local import _is_routed_home
 
             profile_home = get_hermes_home()
             routed_profile = _is_routed_home(profile_home)
-            profile_base = os.environ.copy()
             if routed_profile:
-                profile_base.pop("CODEX_HOME", None)
-            profile_base = hermes_subprocess_env(
-                inherit_credentials=inherit_credentials, base_env=profile_base,
-            )
-            spawn_env = served_profile_child_env(
-                base=profile_base,
-                target_home=profile_home,
-                inherit_credentials=inherit_credentials,
-            )
-            if routed_profile:
-                # CODEX_HOME is configuration, not a credential, so read-only history clients do
-                # not receive it from served_profile_child_env's credential overlay. Resolve just
-                # this setting from the target profile without adding any other secrets.
                 from agent.secret_scope import build_profile_secret_scope
 
                 configured_codex_home = build_profile_secret_scope(Path(profile_home)).get("CODEX_HOME")
             else:
                 configured_codex_home = spawn_env.get("CODEX_HOME")
-        else:
-            # Explicit base_env is a caller-curated boundary (the linked-history client supplies one).
-            spawn_env = hermes_subprocess_env(inherit_credentials=inherit_credentials, base_env=base_env)
         if env:
             spawn_env.update(env)
         if base_env is None and routed_profile and not (codex_home or configured_codex_home):
@@ -238,6 +227,11 @@ class CodexAppServerClient:
         self.notify("initialized")
         self._initialized = True
         return result
+
+    @property
+    def initialized(self) -> bool:
+        """True once ``initialize``/``initialized`` completed; a second call is a caller bug."""
+        return self._initialized
 
     def close(self, timeout: float = 3.0) -> None:
         """Close stdin and wait for the subprocess TREE to exit, escalating to kill.
@@ -421,7 +415,7 @@ class CodexAppServerClient:
 def parse_codex_version(output: str) -> Optional[tuple[int, int, int]]:
     """Parse ``codex --version`` output ("codex-cli 0.130.0 ...") into (major, minor, patch)."""
     match = re.search(r"(\d+)\.(\d+)\.(\d+)", output or "")
-    return tuple(int(g) for g in match.groups()) if match else None
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3))) if match else None
 
 
 def check_codex_binary(

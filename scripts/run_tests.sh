@@ -341,6 +341,12 @@ _pf86="$(awk 'BEGIN { for (name in ENVIRON) if (tolower(name) == "programfiles(x
 #     tests/tools/test_docker_backend_real.py); remote-backends.yml points them at
 #     a throwaway sshd container and a small public image. The key is a
 #     per-run throwaway, never a credential.
+#   * HERMES_TEST_VIBE_321 plus VIBE_ACP_BINARY / VIBE_ACP_PYTHON arm the native
+#     Mistral Vibe 3.2.1 provider contracts (tests/test_mistral_vibe_structured_acp.py):
+#     the first is the operator opt-in that loads Vibe's native protocol package,
+#     the other two locate the installed `vibe-acp` entrypoint and Vibe's own
+#     interpreter when neither is on PATH. Dropping them silently skipped every
+#     native contract even with the opt-in exported.
 #
 # These are test-infrastructure knobs, not credentials — same class as the
 # HERMES_RUN_SLOW_PET_TESTS / HERMES_E2E_BROWSER / HERMES_RUN_E2E opt-ins
@@ -353,12 +359,14 @@ _pf86="$(awk 'BEGIN { for (name in ENVIRON) if (tolower(name) == "programfiles(x
 TEST_ENV=()
 for _test_var in HERMES_TEST_IMAGE HERMES_TEST_WORKERS HERMES_TEST_PATHS \
   HERMES_TEST_FILE_TIMEOUT HERMES_TEST_FILE_RETRIES HERMES_TEST_SLICE HERMES_TEST_FORKSERVER \
+  HERMES_TEST_POOLED HERMES_TEST_BATCH_SIZE HERMES_TEST_SHUFFLE HERMES_TEST_POOLED_STRICT \
   SSL_CERT_FILE SSL_CERT_DIR HERMES_GATEWAY_LOCK_DIR HERMES_E2E_REQUIRE_TUI CI GITHUB_ACTIONS \
   HERMES_E2E_WINDOWS_INSTALL HERMES_E2E_MACHINE_ROOT HERMES_E2E_PROFILES_ROOT HERMES_E2E_ARTIFACTS \
   HERMES_E2E_STRICT_ACCEPTANCE HERMES_E2E_UPGRADE_BASE HERMES_E2E_N1_REF \
   HERMES_E2E_INSTALL_REF HERMES_E2E_GIT_OBJECTS HERMES_E2E_KEEP_ROOT \
   HERMES_TEST_SSH_HOST HERMES_TEST_SSH_USER HERMES_TEST_SSH_PORT \
-  HERMES_TEST_SSH_KEY HERMES_TEST_DOCKER_IMAGE; do
+  HERMES_TEST_SSH_KEY HERMES_TEST_DOCKER_IMAGE \
+  HERMES_TEST_VIBE_321 VIBE_ACP_BINARY VIBE_ACP_PYTHON; do
   if [ -n "${!_test_var:-}" ]; then
     TEST_ENV+=("$_test_var=${!_test_var}")
   fi
@@ -378,9 +386,12 @@ cd "$REPO_ROOT"
 # Each test file runs in its own subprocess via run_tests_parallel.py.
 # Pre-building the bytecode cache once here (instead of each subprocess
 # compiling on first import) avoids redundant work across ~2000 processes.
-# Uses git to list tracked .py files (skips venv, node_modules, etc).
+# Uses git to list tracked .py files (skips venv, node_modules, etc); which
+# ones and why a pool reading stdin: scripts/run_tests/precompile.py.
+# A failure only costs speed (children compile on import), so it warns.
 echo "▶ pre-compiling bytecode cache"
-"$PYTHON" -m compileall -q -j 0 -- $(git ls-files '*.py') >/dev/null 2>&1 || true
+git ls-files -z '*.py' | "$PYTHON" scripts/run_tests/precompile.py \
+  || echo "⚠ pre-compiling failed (exit $?); each test process compiles on import instead" >&2
 
 echo "▶ launching test runner"
 exec env -i \

@@ -12,52 +12,44 @@ function touchEvent(type: string, y: number): TouchEvent {
   return ev;
 }
 
-function term(viewportY: number, baseY: number) {
-  const terminal = {
-    buffer: { active: { baseY, viewportY } },
-    scrollLines: vi.fn((amount: number) => {
-      const active = terminal.buffer.active;
-      active.viewportY = Math.max(0, Math.min(active.baseY, active.viewportY + amount));
-    }),
-  };
-
-  return terminal;
+function term() {
+  return { input: vi.fn() };
 }
 
 describe("installTerminalTouchScroll", () => {
-  it("converts one-finger vertical drags into xterm scrollback lines", () => {
+  it("routes one-finger vertical drags to Ink transcript scroll input", () => {
     const host = new EventTarget() as HTMLElement;
-    const terminal = term(20, 100);
+    const terminal = term();
     const cleanup = installTerminalTouchScroll(host, terminal);
 
     host.dispatchEvent(touchEvent("touchstart", 200));
     const move = touchEvent("touchmove", 164);
     host.dispatchEvent(move);
 
-    expect(terminal.scrollLines).toHaveBeenCalledWith(2);
+    expect(terminal.input).toHaveBeenCalledWith("\u001b[1;2B\u001b[1;2B", true);
     expect(move.defaultPrevented).toBe(true);
 
     cleanup();
   });
 
-  it("lets the outer page handle touch drags at the terminal boundary", () => {
+  it("keeps routing scroll input to Ink when xterm is at its buffer boundary", () => {
     const host = new EventTarget() as HTMLElement;
-    const terminal = term(0, 100);
+    const terminal = term();
     const cleanup = installTerminalTouchScroll(host, terminal);
 
     host.dispatchEvent(touchEvent("touchstart", 100));
     const move = touchEvent("touchmove", 136);
     host.dispatchEvent(move);
 
-    expect(terminal.scrollLines).not.toHaveBeenCalled();
-    expect(move.defaultPrevented).toBe(false);
+    expect(terminal.input).toHaveBeenCalledWith("\u001b[1;2A\u001b[1;2A", true);
+    expect(move.defaultPrevented).toBe(true);
 
     cleanup();
   });
 
   it("removes listeners on cleanup", () => {
     const host = new EventTarget() as HTMLElement;
-    const terminal = term(20, 100);
+    const terminal = term();
     const cleanup = installTerminalTouchScroll(host, terminal);
 
     cleanup();
@@ -65,6 +57,6 @@ describe("installTerminalTouchScroll", () => {
     host.dispatchEvent(touchEvent("touchstart", 200));
     host.dispatchEvent(touchEvent("touchmove", 164));
 
-    expect(terminal.scrollLines).not.toHaveBeenCalled();
+    expect(terminal.input).not.toHaveBeenCalled();
   });
 });

@@ -26,6 +26,7 @@ client runs one asyncio loop on a daemon thread and shuttles frames between asyn
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -62,6 +63,8 @@ class CodexAppServerWire(Protocol):
     def take_notification(self, timeout: float = ...) -> Optional[dict]: ...
     def take_server_request(self, timeout: float = ...) -> Optional[dict]: ...
     def stderr_tail(self, n: int = ...) -> list[str]: ...
+    @property
+    def initialized(self) -> bool: ...
     def is_alive(self) -> bool: ...
     def close(self, timeout: float = ...) -> None: ...
 
@@ -101,12 +104,16 @@ class _LoopThread:
 
     def start(self) -> asyncio.AbstractEventLoop:
         if self._thread is not None:
+            assert self._loop is not None
             return self._loop  # type: ignore[return-value]
-        self._thread = threading.Thread(target=self._run, name="codex-daemon-peer", daemon=True)
+        # Every coroutine reaches this loop through run_coroutine_threadsafe, which copies the
+        # submitting thread's context; the loop thread itself reads no profile-scoped state.
+        self._thread = threading.Thread(target=self._run, name="codex-daemon-peer", daemon=True)  # health: allow HX012 -- the loop thread runs no profile-scoped code; each submission carries its caller's context
         self._thread.start()
         if not self._ready.wait(timeout=_CONNECT_TIMEOUT):
             raise CodexAppServerTransportError(
                 code=_TRANSPORT_LOST_CODE, message="codex daemon peer loop did not start")
+        assert self._loop is not None
         return self._loop  # type: ignore[return-value]
 
     def _run(self) -> None:
@@ -165,9 +172,21 @@ class CodexDaemonPeerClient:
         # Connect + reader now: construction failing IS the "daemon absent" signal
         # the caller falls back on. start() spins the loop, _connect() performs the
         # WebSocket handshake, then the reader task is created ON that loop.
-        self._loop.start()
-        self._ws = self._loop.call(self._connect(), timeout=_CONNECT_TIMEOUT)
-        self._reader_task = self._loop.call(_spawn_reader(self), timeout=_CONNECT_TIMEOUT)
+        self._ws = None
+        try:
+            self._loop.start()
+            self._ws = self._loop.call(self._connect(), timeout=_CONNECT_TIMEOUT)
+            self._reader_task = self._loop.call(_spawn_reader(self), timeout=_CONNECT_TIMEOUT)
+        except BaseException:
+            # A caller never receives this object, so nobody can close() it: retire the loop
+            # thread (and any half-open socket) here or every failed probe leaks one thread.
+            self._closed = True
+            ws, self._ws = self._ws, None
+            if ws is not None:
+                with contextlib.suppress(Exception):
+                    self._loop.call(self._teardown(ws, None), timeout=_CONNECT_TIMEOUT)
+            self._loop.stop()
+            raise
 
     # -- lifecycle ---------------------------------------------------------------
 
@@ -210,7 +229,7 @@ class CodexDaemonPeerClient:
             if ws is not None or task is not None:
                 self._loop.call(self._teardown(ws, task), timeout=timeout)
         except Exception:  # pragma: no cover - teardown best-effort
-            pass
+            logger.debug("codex daemon peer close failed", exc_info=True)
         self._loop.stop()
 
     async def _teardown(self, ws, task) -> None:
@@ -220,9 +239,9 @@ class CodexDaemonPeerClient:
             try:
                 await ws.close()
             except Exception:  # pragma: no cover - teardown best-effort
-                pass
+                logger.debug("codex daemon peer socket close failed", exc_info=True)
 
-    def __enter__(self) -> "CodexDaemonPeerClient":
+    def __enter__(self) -> CodexDaemonPeerClient:
         return self
 
     def __exit__(self, *exc: object) -> None:
@@ -242,6 +261,7 @@ class CodexDaemonPeerClient:
             raise _try_error(exc, "codex daemon peer write failed") from exc
 
     async def _ws_send(self, obj: dict) -> None:
+        assert self._ws is not None
         await self._ws.send(json.dumps(obj))
 
     def request(self, method: str, params: Optional[dict] = None, timeout: float = 30.0) -> dict:
@@ -317,6 +337,11 @@ class CodexDaemonPeerClient:
         with self._diag_lock:
             return list(self._diagnostics[-n:])
 
+    @property
+    def initialized(self) -> bool:
+        """True once ``initialize``/``initialized`` completed — the join probe does it first."""
+        return self._initialized
+
     def is_alive(self) -> bool:
         """The WebSocket connection is the transport's liveness (a closed socket is a
         dead peer: the session loop must retire instead of waiting on the deadline)."""
@@ -330,15 +355,18 @@ def _take(q: queue.Queue, timeout: float) -> Optional[dict]:
         return None
 
 
-async def _spawn_reader(peer: "CodexDaemonPeerClient") -> asyncio.Task:
+async def _spawn_reader(peer: CodexDaemonPeerClient) -> asyncio.Task:
     """Create the reader task on the peer's loop; returns it for close() to cancel."""
     return asyncio.create_task(_read_peer_frames(peer))
 
 
-async def _read_peer_frames(peer: "CodexDaemonPeerClient") -> None:
+async def _read_peer_frames(peer: CodexDaemonPeerClient) -> None:
     """Pump every WebSocket frame into the dispatch queues; EOF fails pending requests."""
+    ws = peer._ws
+    if ws is None:
+        return
     try:
-        async for raw in peer._ws:
+        async for raw in ws:
             try:
                 msg = json.loads(raw)
             except (TypeError, ValueError) as exc:
@@ -350,7 +378,7 @@ async def _read_peer_frames(peer: "CodexDaemonPeerClient") -> None:
         raise
     except Exception as exc:
         peer._note_diagnostic(f"<peer connection lost> {exc}")
-        logger.info("codex daemon peer connection ended: %s", exc)
+        logger.info("codex daemon peer connection ended: %s", exc, exc_info=True)
     finally:
         # close() tears its own connection down; only an unexpected drop marks the
         # transport dead so the session loop retires on the next poll.
@@ -381,19 +409,39 @@ def connect_daemon_peer(codex_home: Path | str, *,
     try:
         peer = CodexDaemonPeerClient(socket_path=socket_path)
     except Exception as exc:  # a stale socket file is the common "daemon gone" shape
-        logger.debug("codex daemon control socket refused a peer (%s); spawning instead", exc)
+        logger.debug("codex daemon control socket refused a peer (%s); spawning instead", exc, exc_info=True)
         return None
     try:
         peer.initialize(client_name="hermes", client_title="Hermes Agent", client_version=client_version)
         logger.info("joined the codex app-server daemon: socket=%s", socket_path)
         return peer
     except Exception as exc:
-        logger.debug("codex daemon peer probe failed (%s); spawning instead", exc)
+        logger.debug("codex daemon peer probe failed (%s); spawning instead", exc, exc_info=True)
         try:
             peer.close()
         except Exception:  # pragma: no cover - diagnostic best-effort
-            pass
+            logger.debug("codex daemon peer close after failed probe failed", exc_info=True)
         return None
+
+
+def _routed_profile_codex_home() -> Optional[str]:
+    """The ROUTED profile's own CODEX_HOME setting — never the process environment's value.
+
+    ``os.environ`` holds the LAUNCH profile's Codex setting, and ``get_secret`` falls through to
+    it when no scope is bound (single-profile deployments inject credentials that way), so a
+    routed profile reads only its bound scope and, with no scope bound, the HERMES_HOME
+    override's own secret files (``override_home_secret`` — the same builds the spawn site's
+    ``build_profile_secret_scope`` does).
+    """
+    from agent.secret_scope import current_secret_scope, override_home_secret
+
+    scope = current_secret_scope()
+    if scope is not None:
+        value = scope.get("CODEX_HOME")
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    value = override_home_secret("CODEX_HOME")
+    return value.strip() if isinstance(value, str) and value.strip() else None
 
 
 def resolve_probe_codex_home(codex_home: Optional[str] = None) -> Optional[Path]:
@@ -403,31 +451,39 @@ def resolve_probe_codex_home(codex_home: Optional[str] = None) -> Optional[Path]
     profile scope's configured ``CODEX_HOME``, then the environment, then the shared
     ``~/.codex`` default. A ROUTED profile that has not named its own home returns None
     (fail closed, matching the spawn site's own "routed profile must configure
-    CODEX_HOME" refusal) instead of silently probing the launch profile's Codex store.
+    CODEX_HOME" refusal) instead of silently probing the launch profile's Codex store:
+    the process environment holds THAT profile's setting, so it is never consulted for a
+    routed profile.
     """
     explicit = str(codex_home or "").strip()
     if explicit:
         return Path(explicit).expanduser()
-    configured: object = None
-    try:
-        from agent.secret_scope import get_secret
-
-        configured = get_secret("CODEX_HOME")
-    except Exception:  # unscoped multiplex context: the spawn site raises the real error
-        configured = None
-    if isinstance(configured, str) and configured.strip():
-        return Path(configured.strip()).expanduser()
-    env_home = os.environ.get("CODEX_HOME", "").strip()
-    if env_home:
-        return Path(env_home).expanduser()
     try:
         from hermes_constants import get_hermes_home
         from terminal_backends.local import _is_routed_home
 
-        if _is_routed_home(get_hermes_home()):
-            return None
+        routed = _is_routed_home(get_hermes_home())
     except Exception:  # pragma: no cover - launch-scope resolution must not block probing
-        pass
+        logger.debug("routed-home check failed; treating the Codex home as the launch profile's", exc_info=True)
+        routed = True  # cannot tell whose store os.environ names: never probe it
+    configured: object = None
+    if routed:
+        configured = _routed_profile_codex_home()
+    else:
+        try:
+            from agent.secret_scope import get_secret
+
+            configured = get_secret("CODEX_HOME")
+        except Exception:  # unscoped multiplex context: the spawn site raises the real error
+            logger.debug("CODEX_HOME secret scope unavailable; falling back to the environment", exc_info=True)
+            configured = None
+    if isinstance(configured, str) and configured.strip():
+        return Path(configured.strip()).expanduser()
+    if routed:
+        return None
+    env_home = os.environ.get("CODEX_HOME", "").strip()
+    if env_home:
+        return Path(env_home).expanduser()
     return Path.home() / ".codex"
 
 

@@ -208,7 +208,7 @@ def _extract_thread_id(result: dict) -> Optional[str]:
 
 
 def _default_client_factory(codex_bin: str = "codex", codex_home: Optional[str] = None,
-                            **kwargs: Any) -> "CodexAppServerWire":
+                            **kwargs: Any) -> CodexAppServerWire:
     """Daemon-joined client when the shared daemon answers, else the spawned child.
 
     Joining the daemon is what lets Hermes append to a thread the Codex TUI/CLI has
@@ -322,7 +322,12 @@ class CodexAppServerSession:
                 # renders it. Rides client construction rather than `turn/start` so it also
                 # covers turns whose params we do not build (compaction, resumed threads).
                 extra_args=['-c', 'model_reasoning_summary="auto"'])
-            self._client.initialize(client_name="hermes", client_title="Hermes Agent", client_version=_get_hermes_version())
+            # A daemon peer arrives ALREADY handshaken: joining it runs initialize/initialized
+            # as the liveness probe (hermes_cli.codex_linked_threads' readers depend on that).
+            # Re-initializing it raises "already initialized" before thread/resume/start, so
+            # only a client that has not handshaken runs the session's own handshake.
+            if not getattr(self._client, "initialized", False):
+                self._client.initialize(client_name="hermes", client_title="Hermes Agent", client_version=_get_hermes_version())
         # Permissions are NOT sent on thread/start: codex gates ``thread/start.permissions``
         # behind experimentalApi + a matching ``[permissions]`` table in ~/.codex/config.toml.
         # Hermes supplies the agent identity through its own system prompt; ``personality: "none"`` strips
@@ -465,6 +470,7 @@ class CodexAppServerSession:
 
     def _request_for(self, result: TurnResult, method: str, params: dict, label: str) -> Optional[dict]:
         """Issue ``method``; on failure fill ``result.error`` and return None. A timeout always retires."""
+        assert self._client is not None
         try:
             return self._client.request(method, params, timeout=10)
         except CodexAppServerTransportError as exc:
@@ -595,6 +601,8 @@ class CodexAppServerSession:
 
         def on_server_request(sreq: dict) -> bool:
             nonlocal last_tool_completion_at
+            if client is None:  # close() landed between the poll snapshot and this request
+                return False
             # Drain pending notifications first so _pending_file_changes is current for the
             # approval decision and display events still reach on_event. Codex pauses while a
             # server request awaits its response, so this queue is finite; an arbitrary cap can

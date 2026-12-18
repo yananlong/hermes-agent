@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 
-import { linkedHistoryPage, LinkedHistoryWindow, probeLinkedHistory, type LinkedHistoryPage } from '../app/linkedHistory.js'
+import { linkedHistoryPage, type LinkedHistoryPage, LinkedHistoryWindow, probeLinkedHistory } from '../app/linkedHistory.js'
 
 const row = (text: string) => ({ role: 'user', text })
 
@@ -17,6 +17,7 @@ describe('linked history window', () => {
     const window = new LinkedHistoryWindow(request, 's')
     const budget = new TextEncoder().encode(JSON.stringify(first!.rows)).byteLength + 1
     await window.loadInitial(first!, budget)
+    expect(request).toHaveBeenCalledTimes(1)
     expect(window.rows).toEqual([row('new '.repeat(20))])
     await window.loadOlder()
     expect(window.hasNewer).toBe(true)

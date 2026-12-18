@@ -464,7 +464,8 @@ def test_display_page_is_bounded_and_never_returns_raw_native_items(monkeypatch)
     assert [(t["id"], t["status"], t["rows"]) for t in result["turns"]] == [
         ("native-turn", "completed", [{"role": "assistant", "content": "safe answer",
                                        "codex_native_row_id":
-                                           result["turns"][0]["rows"][0]["codex_native_row_id"]}])]
+                                           result["turns"][0]["rows"][0]["codex_native_row_id"],
+                                       "display_metadata": {"codex_native": True}}])]
     assert result["turns"][0]["rows"][0]["codex_native_row_id"].startswith("codex:")
     assert "secretField" not in json.dumps(result)
 
@@ -509,8 +510,12 @@ def test_browser_messages_use_native_history_not_stale_local_rows(monkeypatch):
     def unexpected_read(*args, **kwargs):
         raise AssertionError("linked sessions must not read the stale Hermes transcript")
 
-    row = SimpleNamespace(model=None, source="desktop", model_config={"codex_linked_thread": True, "codex_thread_id": thread_id})
+    # A real session row names the profile that owns it; the REST history read
+    # consults that before deciding which transcript to page.
+    row = SimpleNamespace(model=None, source="desktop", profile_name=None,
+                          model_config={"codex_linked_thread": True, "codex_thread_id": thread_id})
     store = SimpleNamespace(sessions=SimpleNamespace(get=lambda sid: row),
+                            bindings=SimpleNamespace(binding_marks=lambda sid: SimpleNamespace(policy=False)),
                             lineage=SimpleNamespace(resolve_resume_target=lambda sid: sid),
                             messages=SimpleNamespace(read_transcript=unexpected_read))
     monkeypatch.setattr(sessions, "_with_db", lambda profile, fn, read_only: fn(store))
@@ -528,13 +533,15 @@ def test_browser_messages_use_native_history_not_stale_local_rows(monkeypatch):
     call = {"id": "codex_exec_read", "type": "function",
             "function": {"name": "exec_command", "arguments": '{"command": "pwd"}'}}
     native = [
-        {"role": "user", "content": "native question"},
-        {"role": "assistant", "content": None, "codex_native": True,
-         "reasoning": "Check the linked workspace.",
+        {"codex_native_row_id": "codex:native-1", "role": "user", "content": "native question"},
+        {"codex_native_row_id": "codex:native-2", "role": "assistant", "content": None,
+         "codex_native": True, "reasoning": "Check the linked workspace.",
          "tool_calls": [call]},
-        {"role": "tool", "tool_call_id": call["id"], "tool_name": "exec_command",
-         "codex_native": True, "content": "/tmp/native-workspace"},
-        {"role": "assistant", "content": "native answer", "reasoning": "The result answers the question."},
+        {"codex_native_row_id": "codex:native-3", "role": "tool", "tool_call_id": call["id"],
+         "tool_name": "exec_command", "codex_native": True,
+         "content": "/tmp/native-workspace"},
+        {"codex_native_row_id": "codex:native-4", "role": "assistant",
+         "content": "native answer", "reasoning": "The result answers the question."},
     ]
     monkeypatch.setattr("gateway.session_linked_codex.read_display_history_window",
                         lambda got_id, **kwargs: native if got_id == thread_id else [])

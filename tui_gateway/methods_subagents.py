@@ -26,28 +26,46 @@ def _owned_subagent_records(session_id, transport, owner):
                 and r.get("owner_session_record") is owner]
 
 
+def _stored_session_ids(session_id, owner) -> set[str]:
+    """The stored conversation ids one session record speaks for: the id it was opened under and
+    the durable conversation it resumes. A record that still carries its agent resolves compression
+    rotation through ``_owns_subagent_record``; this tier is the one that answers without one, and
+    it reads no store."""
+    ids = {str(session_id or ""), str(owner.get("resume_session_id") or "")}
+    ids.discard("")
+    return ids
+
+
 def _visible_subagent_records(session_id, transport, owner):
     """Read-only roster for ``subagent.list``: the exact-owner records PLUS children whose durable
     conversation lineage (``owner_agent_session_id`` resolved to its compression tip) is this
-    session's agent — the same spine ``delegate_task(action="list")`` walks in-process.
+    session's agent or its stored conversation — the same spine ``delegate_task(action="list")``
+    walks in-process.
 
     Spawn freezes ``owner_session_id`` to the UI session id of that moment; a Desktop reconnect /
     resume remints the id and rebuilds the session record, and compression rotates the durable key,
-    so the exact match alone hid every still-running child from the panel for good (#114909).
-    Control RPCs (steer / interrupt / tail) keep the exact generation authority."""
+    so the exact match alone hid every still-running child from the panel for good (#114909). A
+    rebuilt record also arrives without the spawning agent (a reconnect, a renderer reload, an idle
+    eviction), so the roster falls back to the child's stamped durable owner: listing a child needs
+    no steering authority, and a background child outlives the turn — and the record — it was
+    spawned from. Control RPCs (steer / interrupt / tail) keep the exact generation authority."""
     from agent.subagents.registry import (
-        _active_subagents, _active_subagents_lock, _owns_subagent_record, _subagent_transport_matches,
+        _active_subagents, _active_subagents_lock, _owns_subagent_record, _owns_subagent_record_by_session,
+        _subagent_transport_matches,
     )
 
     with _active_subagents_lock:
         records = [dict(r) for r in _active_subagents.values()]
     agent = owner.get("agent")
-    # Lineage resolution may read the session DB — evaluated outside the registry lock.
+    # The list follows the conversation: this tier needs no live agent (an idle eviction, a resume
+    # or a renderer reload leaves the record with none) and reads no store.
+    stored_ids = _stored_session_ids(session_id, owner)
     return [r for r in records
             if (r.get("owner_session_id") == session_id
                 and _subagent_transport_matches(r, transport)
                 and r.get("owner_session_record") is owner)
-            or _owns_subagent_record(r, agent)]
+            or _owns_subagent_record(r, agent)
+            or _owns_subagent_record_by_session(r, stored_ids)]
 
 
 @method("subagent.list")
@@ -57,11 +75,33 @@ def _(rid, params):
     if transport is None or owner is None:
         return _err(rid, 4001, "session not found or not owned by this transport")
     live = _visible_subagent_records(session_id, transport, owner)
+    live_ids = {r.get("subagent_id") for r in live}
     return _ok(rid, {
         "subagents": [{**{key: r.get(key) for key in _SUBAGENT_SNAPSHOT_FIELDS},
                        "child_session_id": _child_session_id(r)} for r in live],
+        "stored": [row for row in _stored_children(session_id, owner) if row["subagent_id"] not in live_ids],
         "delegations": _failed_delegations(session_id, owner),
     })
+
+
+def _stored_children(session_id, owner):
+    """The session's stored delegate children from its own profile store: the live roster forgets
+    ended children and dies with a renderer reload, so a reopened parent could no longer name the
+    children it had already run. Read under the session's profile home scope; a store error
+    degrades to no rows."""
+    from gateway.subagent_stored_roster import stored_child_rows
+
+    agent_session_id = str(getattr(owner.get("agent"), "session_id", "") or "")
+    if not agent_session_id:
+        return []
+    try:
+        with _session_home_scope(owner):  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
+            from persistence_assembly import open_persistence, profile_scope
+            with open_persistence(profile_scope()) as store:
+                return stored_child_rows(store, agent_session_id)
+    except Exception:
+        logger.debug("subagent.list: stored-children read failed for %s", session_id, exc_info=True)  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
+        return []
 
 
 def _child_session_id(record):
@@ -70,24 +110,35 @@ def _child_session_id(record):
     return child if isinstance(child, str) and child else None
 
 
-def _live_work_owners():
-    """``(kind, owner candidates)`` for every live top-level child and running background process in this
-    process. A child names its durable conversation (``owner_agent_session_id``, the spine completion delivery
-    routes by). A process names the conversation that spawned it (``parent_session_id``, from
-    ``HERMES_SESSION_ID``) and its routing ``session_key``, which on the gateway path is a route
-    (``agent:main:local:dm:...``), never a stored id."""
+def _live_work_snapshot():
+    """Immutable snapshot of live top-level children and running background processes in this process.
+    Children carry their stamped ``owner_profile_home`` and ``goal_preview`` (computed at registration
+    outside the registry lock); background processes carry ``(parent_session_id, session_key)``."""
     from agent.subagents.registry import _active_subagents, _active_subagents_lock
     from terminal_backends.process_registry import process_registry
 
     with _active_subagents_lock:
-        owners = [("subagents", (str(r.get("owner_agent_session_id") or ""), ""))
-                  for r in _active_subagents.values() if not r.get("depth")]
+        children = [
+            (
+                str(r.get("owner_agent_session_id") or ""),
+                r.get("owner_profile_home") if isinstance(r.get("owner_profile_home"), str) else None,
+                str(r.get("subagent_id") or sid),
+                r.get("goal_preview") if isinstance(r.get("goal_preview"), str) else "",
+                r.get("status"),
+                float(r["started_at"]),
+            )
+            for sid, r in _active_subagents.items()
+            if not r.get("depth")
+        ]
+    processes = []
     for entry in process_registry.list_sessions():
         proc = process_registry.get(entry.get("session_id"))
         if proc is not None and not getattr(proc, "exited", True):
-            owners.append(("background", (str(getattr(proc, "parent_session_id", "") or ""),
-                                          str(getattr(proc, "session_key", "") or ""))))
-    return owners
+            processes.append((
+                str(getattr(proc, "parent_session_id", "") or ""),
+                str(getattr(proc, "session_key", "") or ""),
+            ))
+    return children, processes
 
 
 def _route_namespaces(profile_home):
@@ -124,10 +175,13 @@ def _(rid, params):
     """App-wide sidebar feed: which conversations still have children or background processes running.
     ``subagent.list`` needs the conversation's live, transport-attached session record, so it cannot answer
     for a row that is not open or for any row right after a renderer reload; this read needs neither. One
-    process hosts several profiles, so only conversations stored in the requested profile's state.db are
-    returned — a caller never learns another profile's session ids."""
-    owners = _live_work_owners()
-    if not owners:
+    process hosts several profiles, so only conversations stored in the requested profile's state.db (and
+    children positively owned by that profile's home) are returned — a caller never learns another profile's
+    session ids or task labels."""
+    from persistence_assembly import store_home_key
+
+    children, processes = _live_work_snapshot()
+    if not children and not processes:
         return _ok(rid, {"sessions": []})
     scope = params if isinstance(params, dict) else {}
     if not str(scope.get("profile") or "").strip():
@@ -140,9 +194,26 @@ def _(rid, params):
     with _profile_db(scope) as db:
         if db is None:
             return _ok(rid, {"sessions": []})
-        for kind, owner_ids in owners:
+        target_key = store_home_key(db)
+        if target_key is not None:
+            for owner_sid, owner_home, sub_id, goal_preview, status, started_at in children:
+                if not owner_home or owner_home != target_key:
+                    continue
+                if sid := _stored_owner(db, (owner_sid, ""), namespaces):
+                    row = counts.setdefault(sid, {"subagents": 0, "background": 0, "tasks": []})
+                    row["subagents"] += 1
+                    row["tasks"].append({
+                        "subagent_id": sub_id,
+                        "goal": goal_preview,
+                        "status": status,
+                        "started_at": started_at,
+                    })
+        for owner_ids in processes:
             if sid := _stored_owner(db, owner_ids, namespaces):
-                counts.setdefault(sid, {"subagents": 0, "background": 0})[kind] += 1
+                row = counts.setdefault(sid, {"subagents": 0, "background": 0, "tasks": []})
+                row["background"] += 1
+    for row in counts.values():
+        row["tasks"].sort(key=lambda t: (t["started_at"], t["subagent_id"]))
     return _ok(rid, {"sessions": [{"session_id": sid, **c} for sid, c in counts.items()]})
 
 
@@ -208,7 +279,11 @@ def _(rid, params):
     except OSError:
         # Creation/cleanup races are normal while a child starts or ends.
         return _ok(rid, result)
-    return _ok(rid, {**result, "available": True, "text": text, "truncated": size > _SUBAGENT_TAIL_BYTES})
+    truncated = size > _SUBAGENT_TAIL_BYTES
+    if not _session_show_reasoning(session_id):  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
+        from tui_gateway.subagent_tail import hide_reasoning_rows
+        text = hide_reasoning_rows(text, truncated=truncated)
+    return _ok(rid, {**result, "available": True, "text": text, "truncated": truncated})
 
 
 def register(server):

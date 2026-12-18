@@ -6,7 +6,7 @@ import logging
 import json
 import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 from agent.interrupt_compat import request_hard_interrupt
 from tools.registry import tool_error
 
@@ -25,6 +25,25 @@ _active_subagents: dict[str, dict[str, Any]] = {}
 # and need delegation attribution even though the live registry entry is gone.
 _RECENT_SUBAGENTS_CAP = 200
 _recent_subagents: dict[str, dict[str, Any]] = {}
+
+MAX_ANCESTOR_HOPS = 8  # spawn-tree depth every ancestor walk stops at
+
+
+def ancestors(agent: Any) -> Iterator[Any]:
+    """*agent*'s live spawn-tree ancestors, nearest first, over the ``_delegate_parent_ref`` weakref chain stamped at
+    build time; stops at a dead or missing parent or after :data:`MAX_ANCESTOR_HOPS`."""
+    cur = agent
+    for _ in range(MAX_ANCESTOR_HOPS):
+        ref = getattr(cur, "_delegate_parent_ref", None)
+        cur = ref() if callable(ref) else None
+        if cur is None:
+            return
+        yield cur
+
+
+def ancestor_session_ids(agent: Any) -> set[str]:
+    """Session ids of *agent*'s live spawn-tree ancestors (see :func:`ancestors`)."""
+    return {sid for a in ancestors(agent) if isinstance(sid := getattr(a, "session_id", None), str) and sid}
 
 def get_subagent_attribution(task_id: Optional[str]) -> Optional[dict[str, Any]]:
     """``{subagent_id, goal, delegation_id}`` for a process task_id that belongs to a live or recently-finished child
@@ -73,15 +92,7 @@ def _unregister_subagent(subagent_id: str, *, agent: Any = None, stopping: bool 
             owners.update(owner for owner in prev.get("ancestor_owner_session_ids", ()) if owner)
             if prev.get("owner_agent_session_id"):
                 owners.add(prev["owner_agent_session_id"])
-        cur = record.get("agent")
-        for _ in range(8):
-            ref = getattr(cur, "_delegate_parent_ref", None)
-            cur = ref() if callable(ref) else None
-            if cur is None:
-                break
-            owner_sid = getattr(cur, "session_id", None)
-            if isinstance(owner_sid, str) and owner_sid:
-                owners.add(owner_sid)
+        owners |= ancestor_session_ids(record.get("agent"))
         retained["ancestor_owner_session_ids"] = owners
         retained["state"] = "stopping" if stopping else "resumable"
         _recent_subagents[sid] = retained
@@ -120,6 +131,9 @@ def _close_subagent_steering(subagent_id: str, agent: Any) -> Optional[str]:
         if record is None or record.get("agent") is not agent:
             return None
         record["accepting_steer"] = False
+        # The record is unregistered before the child leaves the parent's ``_active_children``, so
+        # the agent carries the closure too: a fan-out that sees the child in that window must skip it.
+        agent._steer_closed = True
         drain = getattr(agent, "_drain_pending_steer", None)
         if not callable(drain):
             return None
@@ -129,6 +143,18 @@ def _close_subagent_steering(subagent_id: str, agent: Any) -> Optional[str]:
             logger.debug("final steer drain for %s failed: %s", subagent_id, exc)
             return None
         return pending if isinstance(pending, str) and pending.strip() else None
+
+def steer_acceptance(agent: Any) -> Optional[bool]:
+    """Whether *agent*'s live record still takes a steer: its ``accepting_steer`` flag, or None
+    when no record tracks it (a non-delegated child, a test double). A child that reached its
+    final drain (``_close_subagent_steering``) stays in ``_active_children`` until its cleanup
+    detaches it, so a fan-out over that list can still see a closed one: its text would be
+    counted as accepted and never read."""
+    with _active_subagents_lock:
+        for record in _active_subagents.values():
+            if record.get("agent") is agent:
+                return bool(record.get("accepting_steer", False))
+    return None
 
 def interrupt_subagent(subagent_id: str) -> bool:
     """Request that one running subagent stop at its next iteration boundary
@@ -210,7 +236,10 @@ def _capture_gateway_steer_authority(owner_session_id: Optional[str]) -> tuple[A
         return None, None
 
 # Registry record fields never exposed to the TUI/RPC snapshot.
-_PRIVATE_RECORD_KEYS = frozenset({"agent", "owner_session_id", "owner_transport", "owner_session_record", "accepting_steer"})
+_PRIVATE_RECORD_KEYS = frozenset({
+    "agent", "owner_session_id", "owner_transport", "owner_session_record", "accepting_steer",
+    "goal_preview", "owner_profile_home",
+})
 
 def list_active_subagents() -> list[dict[str, Any]]:
     """Copy of the running subagent tree ({subagent_id, parent_id, depth, goal, model,
@@ -218,22 +247,10 @@ def list_active_subagents() -> list[dict[str, Any]]:
     with _active_subagents_lock:
         return [{k: v for k, v in r.items() if k not in _PRIVATE_RECORD_KEYS} for r in _active_subagents.values()]
 
-def _is_descendant_of(child_agent: Any, parent_agent: Any, max_hops: int = 8) -> bool:
-    """True when *child_agent* sits below *parent_agent* in the spawn tree (walks the ``_delegate_parent_ref`` weakref
-    chain stamped at build time). Identity only — a parent may steer/stop its own children and grandchildren, never
-    a sibling tree owned by another conversation."""
-    if child_agent is None or parent_agent is None:
-        return False
-    cur = child_agent
-    for _ in range(max_hops):
-        ref = getattr(cur, "_delegate_parent_ref", None)
-        ancestor = ref() if callable(ref) else None
-        if ancestor is None:
-            return False
-        if ancestor is parent_agent:
-            return True
-        cur = ancestor
-    return False
+def _is_descendant_of(child_agent: Any, parent_agent: Any) -> bool:
+    """True when *child_agent* sits below *parent_agent* in the spawn tree (:func:`ancestors`). Identity only — a
+    parent may steer/stop its own children and grandchildren, never a sibling tree owned by another conversation."""
+    return parent_agent is not None and any(a is parent_agent for a in ancestors(child_agent))
 
 # Model-facing control actions accepted by delegate_task(action=...).
 # "spawn" (or omitted) keeps the historical spawn semantics.
@@ -251,6 +268,25 @@ def _resolve_session_lineage(session_id: Optional[str], parent_agent: Any) -> st
         return str(resolved) if resolved else sid
     except Exception:
         return sid
+
+
+def _owns_subagent_record_by_session(record: dict[str, Any], session_ids: Any) -> bool:
+    """True when one of *session_ids* (a conversation's stored id and its compression lineage)
+    owns this record — the READ-ONLY tier: it needs neither the live agent that spawned the child
+    nor the session record that commissioned it.
+
+    A background child outlives the turn that spawned it, and the parent's session record is
+    rebuilt under the same conversation on every reconnect, resume, renderer reload and idle
+    agent eviction: the record it was spawned from is gone, the spawning agent is gone (or is not
+    the one the rebuilt record carries), and only the frozen durable owner id it stamped at spawn
+    still names its conversation. Listing follows that id; control (steer / interrupt / tail)
+    stays on the exact generation authority.
+    """
+    owners: set[str] = set(record.get("ancestor_owner_session_ids") or ())
+    owners.add(str(record.get("owner_agent_session_id") or ""))
+    owners.discard("")
+    return bool(owners) and bool(owners & set(session_ids))
+
 
 def _owns_subagent_record(record: dict[str, Any], parent_agent: Any) -> bool:
     """True when *parent_agent*'s conversation owns this live-child record.

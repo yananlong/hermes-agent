@@ -1,7 +1,9 @@
 import type * as React from 'react'
 
 import type { ChatMessage } from '@/lib/chat-messages'
+import type { CorrectionLedger } from '@/lib/correction-ledger'
 import type { Tiered } from '@/store/interface-mode'
+import type { SessionOwnerScope } from '@/store/session-request-router'
 import type { SessionMessage, UsageStats } from '@/types/hermes'
 
 export interface ContextSuggestion {
@@ -75,6 +77,7 @@ export interface SessionCompressResponse {
   status?: string
   summary?: {
     aborted?: boolean
+    blocked_by_data_policy?: boolean
     headline?: string
     noop?: boolean
     note?: null | string
@@ -95,6 +98,15 @@ export interface SessionRedirectResponse {
   text?: string
   /** TUI-26: the text was a bare stop phrase that ended the LOCAL voice chat; no turn saw it. */
   voice_stopped?: boolean
+  /** The authority's journal id for this correction, the ticket its `correction` fanout frame
+   *  carries too (`gateway/session_corrections.py`). Absent on older gateways. */
+  correction_id?: null | string
+  /** The execution generation the correction was accepted into; an ACK naming a generation
+   *  older than the turn on screen is a straggler. Absent on older gateways. */
+  execution_generation?: number
+  /** The owner refused the words without a live agent taking them (the turn this view believed
+   *  busy is gone): the caller re-queues them as the next prompt. */
+  delivered?: false
 }
 
 export interface SessionTitleResponse {
@@ -150,6 +162,7 @@ export interface PersistedDisplayTranscriptProvenance {
 
 export interface ClientSessionState {
   storedSessionId: string | null
+  owner?: SessionOwnerScope
   transcriptAuthorityEpoch?: number
   transcriptProvenance?: PersistedDisplayTranscriptProvenance
   messages: ChatMessage[]
@@ -229,4 +242,9 @@ export interface ClientSessionState {
    *  the primary-only $currentUsage — the statusbar reads it for a focused
    *  tile's context count. Null until the first turn reports. */
   usage: null | UsageStats
+  /** THIS view's mid-turn correction tickets for the session (`correction` frames, the
+   *  submitter's own optimistic row, the attach snapshot's `correction_ids`). Presentation
+   *  state, so it lives with the rendered transcript and not on the backend: every window
+   *  paints its own copy of a correction exactly once (lib/correction-ledger.ts). */
+  correctionLedger?: CorrectionLedger
 }

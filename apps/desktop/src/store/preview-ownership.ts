@@ -123,6 +123,20 @@ function ownsTab(tab: PreviewTab, who: OwnerIdentity, inView: boolean): boolean 
   return inView && who.sessionId == null && runtime === draftRuntime
 }
 
+/** True when `sessionId` opened `tab` — the id half of `ownsTab`, through every compression
+ *  rotation. Pins and runtime-pending rules are left out: the drawer already shows every pin, and
+ *  this answers one question only, "did this chat open it?", for the chats on screen beside the
+ *  focused one. Who an AGENT TOOL acts for stays `ownsTab`'s (pins and pending runtimes included). */
+export function sessionOwnsTab(tab: PreviewTab, sessionId: null | string): boolean {
+  if (tab.sessionId == null || sessionId == null) {
+    return false
+  }
+
+  const rotated = $rotatedSessionIds.get()
+
+  return latestSessionId(tab.sessionId, rotated) === latestSessionId(sessionId, rotated)
+}
+
 /** `who`'s tabs in bucket `key`: its own, plus the bucket's pins when it is
  *  `who`'s profile. `viewKey` is the bucket on screen. */
 export function bucketTabsFor(
@@ -144,9 +158,16 @@ export const $selectionIsListed = computed([$focusedStoredSessionId, $sessions],
 )
 
 /** What the drawer is showing for: the focused session and the runtime on
- *  screen (see `$visiblePreviewTabs`). */
+ *  screen (see `$visiblePreviewTabs`), plus the other chats on screen beside it
+ *  when the window shows more than one (a split). */
 export interface DrawerView {
   activeRuntime: null | string
+  /** Stored ids of the chats on screen beside the focused one (a split); empty with one chat.
+   *  The focused id may be in here too — it is a no-op against the rules above. */
+  alsoVisible: readonly string[]
+  /** A chat pane with no stored id yet (a fresh draft) is on screen beside the focused one. A
+   *  draft's tabs carry no owner, so only this rung can keep them in the shared panel. */
+  draftOnScreen: boolean
   focusedIsTile: boolean
   pending: ReadonlyMap<string, string>
   rotated: ReadonlyMap<string, string>
@@ -154,12 +175,18 @@ export interface DrawerView {
   sessionId: null | string
 }
 
-/** True when the focused session's drawer shows `tab`: its own tabs and pins,
- *  plus — for the primary, never under a listed session — the tabs its runtime
- *  opened before its stored id arrived. */
+/** True when the drawer shows `tab`: the focused session's own tabs and pins — plus, while more
+ * than one chat is on screen, the tabs the chat beside it opened (they share the panel, so one
+ * chat's preview must not vanish when the other takes focus) and the tabs of a fresh draft on
+ * screen beside it (its tabs have no owner yet, so no id can name them) — plus, for the primary,
+ * never under a listed session, the tabs its runtime opened before its stored id arrived. */
 export function drawerShowsTab(tab: PreviewTab, view: DrawerView): boolean {
   return (
     tabVisibleTo(tab, view.sessionId, view.rotated, view.pending) ||
+    view.alsoVisible.some(owner => sessionOwnsTab(tab, owner)) ||
+    // The draft's own tabs: ownerless, and never a tab another runtime opened before its stored
+    // id bound (`pending`) — those belong to that runtime's drawer.
+    (view.draftOnScreen && tab.sessionId == null && !view.pending.has(tab.id)) ||
     (!view.focusedIsTile &&
       !view.selectionIsListed &&
       tab.sessionId == null &&

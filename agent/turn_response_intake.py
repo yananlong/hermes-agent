@@ -21,6 +21,37 @@ from agent.turn_truncation import (
 
 logger = logging.getLogger("agent.conversation_loop")
 
+from agent.codex_responses_adapter import REASONING_DEADLINE_EXCEEDED
+
+PERSISTENT_DEADLINE_EXPIRED_NOTICE = (
+    "⏱️ GPT-6.3 Astra's Persistent reasoning deadline (24h) expired before the model finished this turn. "
+    "Partial work above was kept; send a new message to start a fresh 24-hour window."
+)
+
+
+def end_turn_on_expired_deadline(
+    agent: Any, assistant_message: Any, finish_reason: str, *, messages: list, conversation_history: Any,
+    api_call_count: int, effective_task_id: Any,
+) -> dict[str, Any]:
+    """``incomplete`` + ``reasoning_deadline_exceeded``: end the turn with ONE request. Repeating ``"24h"`` does
+    not renew the cutoff, so the generic incomplete-continuation path would only burn identical requests.
+    Keeps any partial text/reasoning/timing items in history and reports the deadline to the user."""
+    from agent.message_metadata import append_message
+
+    agent._codex_incomplete_retries = 0
+    agent._codex_reasoning_only_streak = 0
+    interim_msg = agent._build_assistant_message(assistant_message, finish_reason)
+    partial_text = (interim_msg.get("content") or "").strip() if isinstance(interim_msg.get("content"), str) else ""
+    if partial_text or interim_msg.get("reasoning") or interim_msg.get("codex_reasoning_items"):
+        append_message(messages, interim_msg)
+    logger.warning("%sPersistent reasoning deadline exceeded; ending turn without continuation.", agent.log_prefix)
+    if not agent.quiet_mode:
+        agent._vprint(f"{agent.log_prefix}{PERSISTENT_DEADLINE_EXPIRED_NOTICE}", force=True)
+    agent._cleanup_task_resources(effective_task_id)
+    agent._persist_session(messages, conversation_history)
+    final = f"{partial_text}\n\n{PERSISTENT_DEADLINE_EXPIRED_NOTICE}" if partial_text else PERSISTENT_DEADLINE_EXPIRED_NOTICE
+    return partial_result(messages, api_call_count, final, error=REASONING_DEADLINE_EXCEEDED)
+
 # One alternation over the shared tag list so this path tracks every tag the scrubber hides
 # (the old 3-of-9 list leaked <thinking>/<思考>/... previews), case-insensitive like the scrubber.
 _THINK_TAG_ALT = "|".join(re.escape(name) for name in THINK_TAG_NAMES)
@@ -136,26 +167,47 @@ def _reasoning_preview(agent: Any, content: str, assistant_message: Any = None) 
     )
 
 
+def _safe_child_progress(agent: Any, *args: Any) -> None:
+    """Invoke a child's progress callback; a display failure never reaches the run (and is
+    logged with its traceback, the deliberate catch-all boundary)."""
+    try:
+        agent.tool_progress_callback(*args)
+    except Exception:
+        logger.debug("Child progress callback %s failed", args[:1], exc_info=True)
+
+
 def _relay_thinking(agent: Any, content: str, assistant_message: Any = None) -> None:
     """Relay the model's output to the progress callback: a subagent sends its first line to the
-    parent display; a top-level agent with a structured callback gets ``reasoning.available``
-    carrying extracted reasoning only — never the visible reply (#132477)."""
-    _think_text = _REASONING_TAG_RE.sub('', (content or "").strip()).strip()
+    parent display as an activity preview plus any un-streamed reasoning on the explicit
+    ``subagent.reasoning`` lane; a top-level agent with a structured callback gets
+    ``reasoning.available`` carrying extracted reasoning only — never the visible reply (#132477)."""
+    # Activity preview = the first line of the visible REPLY: full inline think blocks are
+    # removed (not just their tags — the old form left the think text as the "reply" line,
+    # showing reasoning where the answer belongs and duplicating the reasoning lane), while
+    # stray/unclosed tags are still scrubbed by the tag-only pass.
+    _think_text = _REASONING_TAG_RE.sub('', _INLINE_REASONING_RE.sub('', (content or "").strip())).strip()
     first_line = _think_text.split('\n')[0][:80] if _think_text else ""
 
     if getattr(agent, '_delegate_depth', 0) > 0:
         # Subagent lane: an activity preview for the parent, never a reasoning block.
         if first_line:
-            try:
-                agent.tool_progress_callback("_thinking", first_line)
-            except Exception:
-                pass
+            _safe_child_progress(agent, "_thinking", first_line)
+        # Reasoning the child did NOT already stream: a non-streaming provider (or a stream with no
+        # reasoning chunks) delivers it once, here, on the explicit reasoning lane. A response that
+        # DID stream native reasoning deltas is skipped — they already left through the child's
+        # reasoning_callback and re-sending the whole block would duplicate it.
+        if not (getattr(agent, "_native_reasoning_streamed", False)
+                or getattr(agent, "_reasoning_streamed", False)):
+            reasoning_text = _reasoning_preview(agent, content, assistant_message)
+            if reasoning_text:
+                _safe_child_progress(agent, "subagent.reasoning", None, reasoning_text, None)
         return
 
-    # Native reasoning already went out as ``reasoning.delta`` for this model response (the flag
-    # resets per response in _reset_stream_delivery_tracking); re-emitting it as
-    # ``reasoning.available`` renders the same thinking twice (#132477).
-    if getattr(agent, "_native_reasoning_streamed", False):
+    # Native or inline reasoning already reached the reasoning callback for this model response
+    # (the flags reset per response in _reset_stream_delivery_tracking); re-emitting the extracted
+    # block as ``reasoning.available`` renders the same thinking twice (#132477).
+    if (getattr(agent, "_native_reasoning_streamed", False)
+            or getattr(agent, "_reasoning_streamed", False)):
         return
 
     reasoning_text = _reasoning_preview(agent, content, assistant_message)
@@ -231,6 +283,11 @@ def normalize_model_response(
         ))
     agent._incomplete_scratchpad_retries = 0
 
+    if agent.api_mode == "codex_responses" and finish_reason == REASONING_DEADLINE_EXCEEDED:
+        return _verdict("return", end_turn_on_expired_deadline(
+            agent, assistant_message, finish_reason, messages=messages,
+            conversation_history=conversation_history, api_call_count=api_call_count, effective_task_id=effective_task_id,
+        ))
     if agent.api_mode == "codex_responses" and finish_reason == "incomplete":
         _codex_result = continue_codex_incomplete(
             agent, assistant_message, finish_reason, messages=messages,

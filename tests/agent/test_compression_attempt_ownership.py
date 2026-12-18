@@ -25,7 +25,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent.conversation_compression import (
+from agent.conversation_compression_attempts import (
     _COMPRESSOR_ATTEMPT_GENERATION,
     _claim_compressor_attempt,
     _clear_compression_cancelled_check_if_owner,
@@ -336,10 +336,8 @@ class TestStaleAttemptEndToEnd:
         from unittest.mock import patch
 
         from agent.auxiliary_client import AuxiliaryExplicitCancellation
-        from agent.conversation_compression import (
-            _claim_compressor_attempt,
-            _run_summary_dispatch,
-        )
+        from agent.conversation_compression import _run_summary_dispatch
+        from agent.conversation_compression_attempts import _claim_compressor_attempt
 
         cc = self._compressor()
         agent = SimpleNamespace(context_compressor=cc, session_id="s1")
@@ -407,10 +405,8 @@ class TestStaleAttemptEndToEnd:
         from unittest.mock import patch
 
         from agent.auxiliary_client import AuxiliaryExplicitCancellation
-        from agent.conversation_compression import (
-            _claim_compressor_attempt,
-            _run_summary_dispatch,
-        )
+        from agent.conversation_compression import _run_summary_dispatch
+        from agent.conversation_compression_attempts import _claim_compressor_attempt
 
         cc = self._compressor()
         cc._previous_summary = "pre-attempt summary"

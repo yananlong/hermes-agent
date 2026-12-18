@@ -237,6 +237,8 @@ class SlashCommandsMixin:
 
     def _cmd_reset(self, args: str, state: SessionState) -> str:
         state.history.clear()
+        from agent.prepared_compaction import forget_for_agent
+        forget_for_agent(state.agent)  # /reset ends the chat: drop its prepared summary and the saved copy
         try:
             reset_session_state = getattr(state.agent, "reset_session_state", None)
             if callable(reset_session_state):
@@ -290,9 +292,14 @@ class SlashCommandsMixin:
         if not steer_text:
             return "Usage: /steer <guidance>"
 
+        from gateway.session_busy_controls import steer_active_children
         if state.is_running and hasattr(state.agent, "steer"):
             try:
                 if state.agent.steer(steer_text):
+                    # A parent inside delegate_task reads its own buffer only after the tool
+                    # returns: the children are the work it is blocked on and take the words now
+                    # (gateway/session_busy_controls.py::steer_active_children).
+                    steer_active_children(state.agent, steer_text)
                     preview = steer_text[:80] + ("..." if len(steer_text) > 80 else "")
                     return f"⏩ Steer queued for the active turn: {preview}"
             except Exception as exc:

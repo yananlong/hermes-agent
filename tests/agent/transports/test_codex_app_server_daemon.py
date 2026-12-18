@@ -38,6 +38,7 @@ from agent.transports.codex_app_server_daemon import (
 from tests.waiting import wait_until
 
 TARGET_THREAD = "01a212d9-09be-7fb3-b8c7-90082e4fb805"
+STARTED_THREAD = "01a212d9-09be-7fb3-b8c7-90082e4fb806"
 
 
 class _FakeDaemon:
@@ -55,7 +56,7 @@ class _FakeDaemon:
         self.refuse_initialize = False
 
     def start(self) -> None:
-        import websockets.asyncio.server  # noqa: F401 - registers the asyncio subpackage
+        import websockets.asyncio.server
 
         self._thread = threading.Thread(target=self._run, daemon=True, name="fake-codex-daemon")
         self._thread.start()
@@ -101,6 +102,11 @@ class _FakeDaemon:
                 # subscriber so a second peer can observe fan-out.
                 await self.notify_all({"method": "thread/status/changed",
                                        "params": {"threadId": params["threadId"]}})
+                return
+            if method == "thread/start":
+                await ws.send(json.dumps({
+                    "id": rid, "result": {"thread": {"id": STARTED_THREAD}},
+                }))
                 return
             if method == "turn/start":
                 await ws.send(json.dumps({
@@ -250,6 +256,166 @@ class TestDaemonJoinSelection:
                 "absent daemon must fall back to the spawn path"
             assert {"codex_bin": "codex", "codex_home": str(short_home)} in [
                 {k: v for k, v in call.items()} for call in spawned]
+
+
+class TestDaemonSessionHandoff:
+    """A joined peer arrives ALREADY handshaken; the session adapter must resume on it.
+
+    ``join_codex_daemon`` completes ``initialize``/``initialized`` as its liveness probe, while
+    ``CodexAppServerSession.ensure_started`` used to initialize whatever client the factory
+    returned. A real daemon peer therefore answered ``RuntimeError('already initialized')``
+    before ``thread/resume``/``thread/start``, so no daemon turn could start.
+    """
+
+    def test_session_resumes_on_a_peer_that_joined_initialized(self, fake_daemon):
+        from agent.transports.codex_app_server_session import CodexAppServerSession
+
+        with _daemon_probe_enabled():
+            peer = join_codex_daemon(fake_daemon.codex_home)
+        assert isinstance(peer, CodexDaemonPeerClient)
+        session = CodexAppServerSession(
+            codex_home=str(fake_daemon.codex_home), cwd="/tmp",
+            resume_thread_id=TARGET_THREAD, preserve_thread_settings=True,
+            client_factory=lambda **kwargs: peer,
+        )
+        try:
+            assert session.ensure_started() == TARGET_THREAD
+        finally:
+            session.close()
+        methods = [method for method, _params in fake_daemon.requests]
+        assert methods == ["initialize", "initialized", "thread/resume"], methods
+
+    def test_session_starts_a_new_thread_on_a_peer_that_joined_initialized(self, fake_daemon):
+        """``thread/start`` (no stored id) must reach the daemon just the same."""
+        from agent.transports.codex_app_server_session import CodexAppServerSession
+
+        with _daemon_probe_enabled():
+            peer = join_codex_daemon(fake_daemon.codex_home)
+        assert isinstance(peer, CodexDaemonPeerClient)
+        session = CodexAppServerSession(
+            codex_home=str(fake_daemon.codex_home), cwd="/tmp",
+            client_factory=lambda **kwargs: peer,
+        )
+        try:
+            assert session.ensure_started() == STARTED_THREAD
+        finally:
+            session.close()
+        methods = [method for method, _params in fake_daemon.requests]
+        assert methods == ["initialize", "initialized", "thread/start"], methods
+
+
+class TestRoutedProfileIsolation:
+    """The daemon probe must resolve CODEX_HOME exactly as the spawn path does.
+
+    ``os.environ`` holds the LAUNCH profile's CODEX_HOME; a routed profile that never named its
+    own home must not join that daemon (the spawned ``CodexAppServerClient`` already refuses the
+    same shape), or it reads and writes another profile's Codex store.
+    """
+
+    @staticmethod
+    def _routed_session(tmp_path):
+        from hermes_constants import set_hermes_home_override
+
+        routed = tmp_path / "profiles" / "work"
+        routed.mkdir(parents=True)
+        return routed, set_hermes_home_override(routed)
+
+    def test_routed_profile_never_probes_the_launch_profiles_codex_home(
+            self, fake_daemon, tmp_path, monkeypatch):
+        from hermes_constants import reset_hermes_home_override
+        from agent.transports.codex_app_server_daemon import resolve_probe_codex_home
+
+        monkeypatch.setenv("CODEX_HOME", str(fake_daemon.codex_home))
+        routed, token = self._routed_session(tmp_path)
+        try:
+            assert resolve_probe_codex_home() is None, \
+                "a routed profile with no CODEX_HOME of its own must not inherit the process one"
+            with _daemon_probe_enabled():
+                assert join_codex_daemon() is None, \
+                    "the daemon factory must not join the launch profile's daemon for a routed profile"
+            with _daemon_probe_enabled():
+                assert join_codex_daemon(str(routed)) is None
+        finally:
+            reset_hermes_home_override(token)
+        assert [method for method, _params in fake_daemon.requests if method == "initialize"] == [], \
+            "the routed profile's probe reached the launch profile's daemon"
+
+    def test_routed_profile_with_an_empty_multiplexed_scope_never_uses_the_environment(
+            self, fake_daemon, tmp_path, monkeypatch):
+        """The reviewed repro's shape: multiplex on, the routed scope has no CODEX_HOME, env does."""
+        from hermes_constants import reset_hermes_home_override
+        from agent.secret_scope import reset_secret_scope, set_multiplex_active, set_secret_scope
+        from agent.transports.codex_app_server_daemon import resolve_probe_codex_home
+
+        monkeypatch.setenv("CODEX_HOME", str(fake_daemon.codex_home))
+        routed, token = self._routed_session(tmp_path)
+        set_multiplex_active(True)
+        secret_token = set_secret_scope({}, profile_home=str(routed))
+        try:
+            assert resolve_probe_codex_home() is None
+            with _daemon_probe_enabled():
+                assert join_codex_daemon() is None
+        finally:
+            reset_secret_scope(secret_token)
+            set_multiplex_active(False)
+            reset_hermes_home_override(token)
+
+    def test_routed_profile_uses_its_own_scoped_codex_home(self, fake_daemon, tmp_path):
+        from hermes_constants import reset_hermes_home_override
+        from agent.secret_scope import reset_secret_scope, set_secret_scope
+        from agent.transports.codex_app_server_daemon import resolve_probe_codex_home
+
+        routed, token = self._routed_session(tmp_path)
+        secret_token = set_secret_scope({"CODEX_HOME": str(fake_daemon.codex_home)}, profile_home=str(routed))
+        try:
+            assert resolve_probe_codex_home() == fake_daemon.codex_home
+        finally:
+            reset_secret_scope(secret_token)
+            reset_hermes_home_override(token)
+
+    def test_routed_profile_reads_its_own_env_file_when_no_scope_is_bound(
+            self, fake_daemon, tmp_path, monkeypatch):
+        """The Desktop/dashboard backend serves ?profile=B with an override and no secret scope."""
+        from hermes_constants import reset_hermes_home_override
+        from agent.transports.codex_app_server_daemon import resolve_probe_codex_home
+
+        monkeypatch.setenv("CODEX_HOME", str(tmp_path / "launch-profile-codex"))
+        routed, token = self._routed_session(tmp_path)
+        (routed / ".env").write_text(f"CODEX_HOME={fake_daemon.codex_home}\n", encoding="utf-8")
+        try:
+            assert resolve_probe_codex_home() == fake_daemon.codex_home
+        finally:
+            reset_hermes_home_override(token)
+
+    def test_default_profile_still_honors_the_process_codex_home(self, fake_daemon, monkeypatch):
+        from agent.transports.codex_app_server_daemon import resolve_probe_codex_home
+
+        monkeypatch.setenv("CODEX_HOME", str(fake_daemon.codex_home))
+        assert resolve_probe_codex_home() == fake_daemon.codex_home
+
+    def test_default_profile_falls_back_to_the_shared_codex_home(self, monkeypatch):
+        from agent.transports.codex_app_server_daemon import resolve_probe_codex_home
+
+        monkeypatch.delenv("CODEX_HOME", raising=False)
+        assert resolve_probe_codex_home() == Path.home() / ".codex"
+
+
+class TestPeerConstructionCleanup:
+    def test_failed_peer_construction_leaves_no_loop_thread(self, short_home):
+        """A stale socket file must not leak the peer's asyncio loop thread per attempt."""
+        from agent.transports.codex_app_server_daemon import connect_daemon_peer
+
+        stale = short_home / "app-server-control" / "app-server-control.sock"
+        stale.parent.mkdir(parents=True)
+        stale.write_bytes(b"")  # a crashed daemon's leftover: no listener, connect refused
+
+        def peer_threads():
+            return [thread for thread in threading.enumerate() if thread.name == "codex-daemon-peer"]
+
+        before = len(peer_threads())
+        for _ in range(5):
+            assert connect_daemon_peer(short_home) is None
+        assert len(peer_threads()) == before, "every failed peer construction leaked a loop thread"
 
 
 class TestPeerWire:

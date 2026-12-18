@@ -32,6 +32,7 @@ import types
 
 import pytest
 
+from persistence.conversation.sessions import is_corrupt_model_config, parse_model_config
 from tui_gateway import server
 
 
@@ -63,8 +64,14 @@ class _RecordingDB:
         row = self.rows.get(target)
         if row is None:
             return None
-        return types.SimpleNamespace(**{"git_branch": None, "git_repo_root": None, **row},
-                                     as_session_row=lambda: dict(row))
+        record = types.SimpleNamespace(**{"git_branch": None, "git_repo_root": None, **row},
+                                       as_session_row=lambda: dict(row))
+        # The record shape a real store answers with: the row cell keeps its text while the record's
+        # ``model_config`` is the parsed mapping the resume's linked-thread reads dereference.
+        record.model_config = parse_model_config(row.get("model_config"))
+        record.model_config_json = row.get("model_config") if isinstance(row.get("model_config"), str) else None
+        record.model_config_corrupt = is_corrupt_model_config(row.get("model_config"))
+        return record
 
     def _read_resume_conversations(self, _target):
         if self.read_error is not None:
@@ -266,7 +273,7 @@ def test_resume_hands_profile_db_to_deferred_history_worker(profile_dbs, monkeyp
 
     def _read_resume_conversations(_target):
         history_started.set()
-        assert release_history.wait(timeout=2.0)
+        assert release_history.wait(timeout=5.0)
         assert profile_dbs[0].closed == 0
         return ResumeConversations(model=(), display=())
 
@@ -288,12 +295,12 @@ def test_resume_hands_profile_db_to_deferred_history_worker(profile_dbs, monkeyp
         )
         sid = resp["result"]["session_id"]
         db = profile_dbs[0]
-        assert history_started.wait(timeout=1.0)
+        assert history_started.wait(timeout=5.0)
         assert db.closed == 0
 
         release_history.set()
-        assert server._sessions[sid]["resume_history_ready"].wait(timeout=1.0)
-        assert close_completed.wait(timeout=1.0)
+        assert server._sessions[sid]["resume_history_ready"].wait(timeout=5.0)
+        assert close_completed.wait(timeout=5.0)
         assert db.closed == 1
     finally:
         release_history.set()

@@ -18,7 +18,19 @@ from types import SimpleNamespace
 
 import pytest
 
+from persistence.conversation.sessions import is_corrupt_model_config, parse_model_config
 from tui_gateway import server
+
+
+def _stored_record(cells: dict) -> SimpleNamespace:
+    """The record a real store answers with: ``as_session_row()`` emits the stored cells, and the
+    record's own ``model_config`` is the PARSED mapping the resume path reads beside them."""
+    record = SimpleNamespace(**cells, as_session_row=lambda: dict(cells))
+    raw = cells.get("model_config")
+    record.model_config = parse_model_config(raw)
+    record.model_config_json = raw if isinstance(raw, str) else None
+    record.model_config_corrupt = is_corrupt_model_config(raw)
+    return record
 
 
 class _DB:
@@ -27,8 +39,8 @@ class _DB:
     def __init__(self, db_path=None, **_kwargs):
         self.db_path = db_path
         self.sessions = SimpleNamespace(
-            get=lambda target: SimpleNamespace(id="s1", cwd="", git_branch=None, git_repo_root=None,
-                                               as_session_row=lambda: {"id": "s1", "cwd": ""}) if target == "s1" else None,
+            get=lambda target: _stored_record(
+                {"id": "s1", "cwd": "", "git_branch": None, "git_repo_root": None}) if target == "s1" else None,
             get_by_title=lambda _target: None, is_kanban_owned=lambda _target: False,
             retire_undrained_queue_rows=lambda _target: 0)
         self.lineage = SimpleNamespace(resolve_resume_target=lambda target: target,

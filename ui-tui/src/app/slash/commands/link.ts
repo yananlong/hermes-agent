@@ -20,7 +20,7 @@ const openPicker = (agent: ForeignAgent | null) => patchOverlayState({ link: age
 
 /** The host's own sentence for an agent it cannot serve here. */
 const unavailableLine = (states: LinkAgentState[], agent: ForeignAgent) =>
-  `${LINK_AGENT_LABELS[agent]} is unavailable here: ${
+  `${LINK_AGENT_LABELS[agent]} history is unavailable here: ${
     states.find(state => state.agent === agent)?.reason ?? 'this gateway did not report its capability'
   }`
 
@@ -29,8 +29,8 @@ const unavailableLine = (states: LinkAgentState[], agent: ForeignAgent) =>
  *
  * The capability answer is asked once per invocation, the way the overlay asks it once when it
  * opens: a gateway that answered "-32601 unknown method" (an older backend) or that failed the
- * probe leaves every agent unavailable, so `/link-thread` refuses with the reason instead of creating a
- * pointer row the next send cannot use.
+ * probe leaves every agent unavailable. Reading/linking needs a readable native store; appending
+ * to the native thread is a separate capability and may remain unavailable.
  */
 const withAgentStates = (ctx: SlashRunCtx, run: (states: LinkAgentState[]) => void) => {
   ctx.gateway
@@ -71,9 +71,9 @@ const linkThread = (ctx: SlashRunCtx, agent: ForeignAgent, threadId: string) => 
     .catch(ctx.guardedErr)
 }
 
-/** `/link-thread <thread-id>` with no agent: the id is unambiguous only when ONE agent can serve it. */
+/** `/link-thread <thread-id>` with no agent: the id is unambiguous only when ONE store is readable. */
 const linkByThreadId = (ctx: SlashRunCtx, states: LinkAgentState[], threadId: string) => {
-  const usable = states.filter(state => state.writable)
+  const usable = states.filter(state => state.readable)
 
   if (usable.length === 1 && usable[0]) {
     return linkThread(ctx, usable[0].agent, threadId)
@@ -81,14 +81,14 @@ const linkByThreadId = (ctx: SlashRunCtx, states: LinkAgentState[], threadId: st
 
   if (usable.length === 0) {
     return ctx.transcript.sys(
-      `error: no agent on this host can open a linked thread (${states
+      `error: no readable native store on this host can open a linked thread (${states
         .map(state => `${state.label}: ${state.reason}`)
         .join('; ')})`
     )
   }
 
   return ctx.transcript.sys(
-    `error: name the agent — /link-thread <agent> ${threadId} (this host can serve ${usable
+      `error: name the agent — /link-thread <agent> ${threadId} (this host can read ${usable
       .map(state => state.agent)
       .join(', ')})`
   )
@@ -121,7 +121,7 @@ export const linkCommands: SlashCommand[] = [
           return linkByThreadId(ctx, states, threadId)
         }
 
-        if (!states.find(state => state.agent === agent)?.writable) {
+        if (!states.find(state => state.agent === agent)?.readable) {
           return ctx.transcript.sys(`error: ${unavailableLine(states, agent)}`)
         }
 

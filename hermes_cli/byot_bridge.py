@@ -109,8 +109,10 @@ def _register(url: str, token: str, hello: dict):
 class _Relay:
     """Run local input and output independently of the dashboard connection."""
 
-    def __init__(self, ws, child: _PtyChild, stdin_fd: int | None, out):
+    def __init__(self, ws, child: _PtyChild, stdin_fd: int | None, out, cols: int = 80,
+                 rows: int = 24):
         self.ws, self.child, self.stdin_fd, self.out = ws, child, stdin_fd, out
+        self.cols, self.rows = cols, rows
         self.stop = threading.Event()
         self.disconnected = threading.Event()
         self.ws_lock = threading.Lock()
@@ -154,8 +156,19 @@ class _Relay:
 
     def resize(self, signum, frame) -> None:
         size = shutil.get_terminal_size(fallback=(80, 24))
+        self.cols, self.rows = size.columns, size.lines
         _set_winsize(self.child.fd, size.columns, size.lines)
         self.send(json.dumps({"type": "resize", "cols": size.columns, "rows": size.lines}))
+
+    def redraw(self) -> None:
+        """Make the foreground program repaint its screen.
+
+        A PTY has no "redraw" request; changing the window size delivers SIGWINCH, and most
+        full-screen programs (shells, vim, htop, less) repaint the whole screen when they see
+        it. Nudge one column away and back so the final size is the real one.
+        """
+        _set_winsize(self.child.fd, max(1, self.cols - 1), self.rows)
+        _set_winsize(self.child.fd, self.cols, self.rows)
 
     def receive(self) -> None:
         while not self.stop.is_set():
@@ -187,10 +200,16 @@ class _Relay:
             control = json.loads(message)
         except (json.JSONDecodeError, ValueError):
             return
-        if not isinstance(control, dict) or control.get("type") != "resize":
+        if not isinstance(control, dict):
+            return
+        if control.get("type") == "redraw":
+            self.redraw()
+            return
+        if control.get("type") != "resize":
             return
         cols, rows = control.get("cols"), control.get("rows")
         if type(cols) is int and type(rows) is int:
+            self.cols, self.rows = cols, rows
             _set_winsize(self.child.fd, cols, rows)
 
     def run(self) -> int:
@@ -211,7 +230,7 @@ class _Relay:
                 output_thread.join(timeout=1)
             self.stop.set()
             signal.signal(signal.SIGWINCH, old_winch)
-            if saved_termios is not None:
+            if saved_termios is not None and self.stdin_fd is not None:
                 import termios
                 termios.tcsetattr(self.stdin_fd, termios.TCSADRAIN, saved_termios)
             self.ws.close()
@@ -260,4 +279,4 @@ def run_byot_bridge(url: str = DEFAULT_DASHBOARD_URL, token: str = "", name: str
         print(f"hermes byot: could not start terminal ({type(exc).__name__}).", file=sys.stderr)
         return 2
     stdin_fd = sys.stdin.fileno() if sys.stdin.isatty() else None
-    return _Relay(ws, child, stdin_fd, out or sys.stdout).run()
+    return _Relay(ws, child, stdin_fd, out or sys.stdout, cols=cols, rows=rows).run()

@@ -58,7 +58,7 @@ class FakeNativeSession:
 @pytest.fixture
 def linked_workspace(tmp_path, monkeypatch):
     import agent.transports.codex_app_server_session as transport
-    import tools.terminal_tool_lifecycle as terminal_lifecycle
+    import terminal_backends.lifecycle as terminal_lifecycle
 
     old, target, external = (tmp_path / name for name in ("old", "target", "external"))
     for path in (old, target, external):

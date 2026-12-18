@@ -73,6 +73,22 @@ class TestProjectionInvariants:
         r = p.project({"method": "totally/unknown", "params": {}})
         assert r.messages == []
 
+    def test_native_compaction_is_not_assistant_text_or_a_reasoning_boundary(self) -> None:
+        p = CodexEventProjector()
+        p.project({"method": "item/completed", "params": {"item": {
+            "type": "reasoning", "id": "reason", "summary": ["Reviewing the task."]
+        }}})
+        result = p.project({"method": "item/completed", "params": {"item": {
+            "type": "contextCompaction", "id": "compact", "startedAtMs": 123, "completedAtMs": 456
+        }}})
+        assert result.messages == []
+        assert result.is_tool_iteration is False
+        response = p.project({"method": "item/completed", "params": {"item": {
+            "type": "agentMessage", "id": "answer", "text": "Done."
+        }}})
+        assert response.messages[0]["content"] == "Done."
+        assert response.messages[0]["reasoning"] == "Reviewing the task."
+
 
 class TestCommandExecutionProjection:
     """Real captured notification → assistant tool_call + tool result."""
@@ -440,6 +456,25 @@ class TestUserAndOpaqueProjection:
         assert msgs[0]["role"] == "user"
         assert "hello" in msgs[0]["content"]
         assert "world" in msgs[0]["content"]
+        assert "[image]" in msgs[0]["content"]
+
+    def test_attachment_only_user_message_remains_visible_without_private_data(self) -> None:
+        item = {
+            "type": "userMessage", "id": "u2",
+            "content": [
+                {"type": "localImage", "path": "/private/work/secret.png"},
+                {"type": "input_audio", "data": "private-audio-payload"},
+                {"type": "localFile", "path": "/private/work/secret.txt"},
+            ],
+        }
+        message = CodexEventProjector().project(
+            {"method": "item/completed", "params": {"item": item}}
+        ).messages[0]
+
+        assert message["role"] == "user"
+        assert message["content"] == "[image]\n[audio]\n[file]"
+        assert "/private/" not in message["content"]
+        assert "private-audio-payload" not in message["content"]
 
     def test_opaque_item_recorded_without_fabricated_tool_calls(self) -> None:
         item = {"type": "plan", "id": "p1", "text": "do the thing"}

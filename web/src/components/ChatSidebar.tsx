@@ -39,6 +39,7 @@ import { useI18n } from '@/i18n'
 import { GatewayClient, type ConnectionState } from '@/lib/gatewayClient'
 import { EventsFeedClient } from '@/lib/eventsFeedClient'
 import { api } from '@/lib/api'
+import { persistentOfferedIn } from '@/lib/reasoning-effort'
 import {
   EVENTS_MAX_RECONNECT_ATTEMPTS,
   eventsGaveUpMessage,
@@ -50,7 +51,13 @@ import {
   isEventsFeedMessage,
   shouldRetryEventsClose
 } from '@/lib/events-reconnect'
-import { credentialWarning, sidecarErrorMessage } from '@/lib/chat-sidebar-banner'
+import {
+  credentialWarning,
+  isSidecarRelayMessage,
+  sidecarErrorMessage,
+  sidecarRelayCloseMessage
+} from '@/lib/chat-sidebar-banner'
+import { sidecarNeedsSession } from '@/lib/chat-sidebar-session'
 import { titleFromSessionInfoPayload } from '@/lib/chat-title'
 
 import { cn } from '@/lib/utils'
@@ -136,6 +143,12 @@ export function sidecarSessionCreateParams(profile?: string): Record<string, unk
   }
 }
 
+/** The model-picker button's tooltip: a linked row's model is owned by the native tool. */
+function modelButtonTitle(readOnly: boolean, modelName: string, linkedLabel: string): string {
+  if (readOnly) return linkedLabel
+  return modelName === '—' ? 'switch model' : modelName
+}
+
 export function ChatSidebar({
   channel,
   profile,
@@ -188,6 +201,7 @@ export function ChatSidebar({
   // (currently unused) ModelInfoCard surfaces, so the dashboard exposes a
   // control to *set* the level, not just a read-only "Reasoning" badge.
   const [supportsReasoning, setSupportsReasoning] = useState(false)
+  const [persistentOffered, setPersistentOffered] = useState(false)
   // Bumped on model change/save so ReasoningPicker re-reads the saved effort
   // (config is profile-scoped the same way the model badge is).
   const [modelRefreshKey, setModelRefreshKey] = useState(0)
@@ -198,12 +212,28 @@ export function ChatSidebar({
   // session is how the running chat adopts it; we confirm before discarding it).
   const [pendingReloadModel, setPendingReloadModel] = useState<string | null>(null)
 
+  const modelRequest = useRef(0)
   const refreshEffectiveModel = useCallback(() => {
+    const generation = ++modelRequest.current
+    setPersistentOffered(false)
     void api
       .getModelInfo(profile)
       .then(r => {
+        if (generation !== modelRequest.current) return
         if (r?.model) setEffectiveModel(String(r.model))
         setSupportsReasoning(!!r?.capabilities?.supports_reasoning)
+        // GPT-6.3 Astra Persistent: offered only when the catalog marks this
+        // route `persistent_reasoning` (backend signal, never the slug).
+        const model = String(r?.model ?? '')
+        const provider = String(r?.provider ?? '')
+        if (model && provider) {
+          void api
+            .getModelOptions(profile)
+            .then(options => {
+              if (generation === modelRequest.current) setPersistentOffered(persistentOfferedIn(options, provider, model))
+            })
+            .catch(() => {}) // Unavailable until the current request confirms support.
+        }
         // Bump so ReasoningPicker re-reads the saved effort for the new model.
         setModelRefreshKey(k => k + 1)
       })
@@ -240,7 +270,9 @@ export function ChatSidebar({
     queueMicrotask(() => {
       if (cancelled) return
       setInfo({})
-      setError(null)
+      // An automatic redial keeps the relay's reconnect explanation up until
+      // the socket opens or the budget runs out; any other banner is cleared.
+      setError(current => (isSidecarRelayMessage(current) ? current : null))
     })
     const offState = gw.onState(setState)
 
@@ -290,6 +322,9 @@ export function ChatSidebar({
           clearTimeout(redialTimer);
           redialTimer = null;
         }
+        setError((current: string | null) =>
+          isSidecarRelayMessage(current) ? null : current,
+        );
         if (healthyOpenTimer) {
           clearTimeout(healthyOpenTimer);
         }
@@ -318,6 +353,10 @@ export function ChatSidebar({
       if (cancelled || redialTimer) {
         return;
       }
+      const relayMessage = sidecarRelayCloseMessage(
+        gw.lastSocketClose?.code,
+        gw.lastSocketClose?.reason,
+      );
       // The attempt counter lives in a ref: each redial rebuilds the client
       // and re-runs this effect, so a closure-local counter would reset and
       // the budget would never exhaust (#95951).
@@ -328,9 +367,18 @@ export function ChatSidebar({
         // within-budget drop).
         if (!sidecarGaveUpRef.current) {
           sidecarGaveUpRef.current = true;
-          setError((current) => current ?? SIDE_CAR_GAVE_UP_MESSAGE);
+          setError((current) =>
+            !current || isSidecarRelayMessage(current)
+              ? SIDE_CAR_GAVE_UP_MESSAGE
+              : current,
+          );
         }
         return;
+      }
+      if (relayMessage) {
+        setError((current) =>
+          !current || isSidecarRelayMessage(current) ? relayMessage : current,
+        );
       }
       const attempt = sidecarRedialAttemptRef.current;
       sidecarRedialAttemptRef.current += 1;
@@ -343,13 +391,27 @@ export function ChatSidebar({
       }, delayMs);
     });
 
+    // The first `gateway.ready` names the wire. A session authority (a backend
+    // that pipes this socket to the gateway) refuses the throwaway session below,
+    // and the badge needs only the open socket, so none is created there.
+    // The unsubscribe is kept for cleanup: a connection that fails before its
+    // ready frame must not leave the listener on the reused client.
+    let offReady = (): void => undefined
+    const ready = new Promise<boolean>(resolve => {
+      offReady = gw.on('gateway.ready', ev => {
+        offReady()
+        resolve(sidecarNeedsSession(ev.payload))
+      })
+    })
+
     // Create the sidecar session so the gateway surfaces session-scoped
     // signals (connection state, credential warnings). It's independent of the
     // PTY pane's session by design. The model picker no longer rides this
     // session — it writes config.yaml over REST — so we don't track its id.
     gw.connect()
-      .then(() => {
-        if (cancelled) {
+      .then(() => ready)
+      .then(needsSession => {
+        if (cancelled || !needsSession) {
           return
         }
         // close_on_disconnect: the gateway reaps this sidecar session (and its
@@ -377,6 +439,7 @@ export function ChatSidebar({
       offState()
       offSessionInfo()
       offError()
+      offReady()
       gw.close()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -527,6 +590,9 @@ export function ChatSidebar({
   // (a profile/channel switch bumps `version`).
   useEffect(() => {
     refreshEffectiveModel()
+    return () => {
+      modelRequest.current += 1
+    }
   }, [refreshEffectiveModel, version])
 
   const reconnect = useCallback(() => {
@@ -568,7 +634,7 @@ export function ChatSidebar({
               'self-start normal-case tracking-normal text-sm font-medium',
               'hover:underline disabled:no-underline'
             )}
-            title={readOnly ? t.sessions.linkedResumeDisabled : modelName === '—' ? 'switch model' : modelName}
+            title={modelButtonTitle(readOnly, modelName, t.sessions.linkedResumeDisabled)}
           >
             <span className="flex min-w-0 max-w-full items-center gap-1">
               <span className="truncate">{modelLabel}</span>
@@ -589,6 +655,7 @@ export function ChatSidebar({
             currentModel={modelName}
             profile={profile}
             refreshKey={modelRefreshKey}
+            persistentOffered={persistentOffered}
             onChanged={effort =>
               setModelNotice(
                 `Reasoning effort set to ${effort}. Run /new or refresh the page to apply it to this chat.`

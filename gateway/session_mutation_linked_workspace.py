@@ -43,24 +43,24 @@ def commit_linked_workspace(store, sid, request_id, principal_id, prepared, publ
         return outcome
 
     try:
-        with server._linked_codex_workspace_operation_lock(store, thread_id):
+        with server._linked_codex_workspace_operation_lock(store, thread_id):  # ty: ignore[missing-attribute]  # published by session_workdir.register(bind_module)
             if linked_thread_id(store, sid) != thread_id:
                 raise AuthorityRefusal('revision_conflict', field='workspace', detail='linked thread identity changed')
-            intent = server._linked_codex_pending_intent(store, sid)
+            intent = server._linked_codex_pending_intent(store, sid)  # ty: ignore[missing-attribute]  # published by session_workdir.register(bind_module)
             if intent is not None:
                 if (intent['thread_id'] != thread_id
                         or intent.get('principal_id', principal_id) != principal_id):
                     raise AuthorityRefusal('revision_conflict', field='workspace',
                                             detail='another workspace change needs recovery first')
                 # The prior operation may have changed Codex but failed before the receipt transaction.
-                with server._linked_codex_resume(thread_id, target, profile_home,
+                with server._linked_codex_resume(thread_id, target, profile_home,  # ty: ignore[missing-attribute]  # published by session_workdir.register(bind_module)
                                                  override=False, accept_native=True) as native:
                     if same_cwd(native.effective_cwd, target):
                         return commit(intent, native)
                     if not same_cwd(native.effective_cwd, intent['from']):
                         raise AuthorityRefusal('revision_conflict', field='workspace',
                             detail=f'Codex currently uses {native.effective_cwd}; select that folder to synchronize first')
-                    server._linked_codex_clear_intent(store, sid, intent, intent['from'])
+                    server._linked_codex_clear_intent(store, sid, intent, intent['from'])  # ty: ignore[missing-attribute]  # published by session_workdir.register(bind_module)
 
             row = store.sessions.get(sid)
             original = row.cwd if row is not None else None
@@ -71,11 +71,11 @@ def commit_linked_workspace(store, sid, request_id, principal_id, prepared, publ
             if not store.sessions.claim_linked_codex_workspace_change(sid, intent):
                 raise AuthorityRefusal('revision_conflict', field='workspace', detail='workspace request changed')
             try:
-                with server._linked_codex_resume(thread_id, target, profile_home, override=True) as native:
+                with server._linked_codex_resume(thread_id, target, profile_home, override=True) as native:  # ty: ignore[missing-attribute]  # published by session_workdir.register(bind_module)
                     return commit(intent, native)
             except CodexThreadResumeError as exc:
                 if 'active writer' in str(exc).lower():
-                    server._linked_codex_clear_intent(store, sid, intent, original)
+                    server._linked_codex_clear_intent(store, sid, intent, original)  # ty: ignore[missing-attribute]  # published by session_workdir.register(bind_module)
                     raise AuthorityRefusal('session_busy', field='workspace',
                                             detail='Close this thread in the other Codex client and retry') from exc
                 raise AuthorityRefusal('storage_unavailable', field='workspace',
@@ -87,7 +87,7 @@ def commit_linked_workspace(store, sid, request_id, principal_id, prepared, publ
                                     detail='Close this thread in the other Codex client and retry') from exc
         raise AuthorityRefusal('storage_unavailable', field='workspace',
                                 detail='Codex workspace recovery is unavailable; retry this request') from exc
-    except server.LinkedCodexWorkspaceBusy as exc:
+    except server.LinkedCodexWorkspaceBusy as exc:  # ty: ignore[missing-attribute]  # published by session_workdir.register(bind_module)
         raise AuthorityRefusal('session_busy', field='workspace', detail=str(exc)) from exc
-    except server.LinkedCodexWorkspaceError as exc:
+    except server.LinkedCodexWorkspaceError as exc:  # ty: ignore[missing-attribute]  # published by session_workdir.register(bind_module)
         raise AuthorityRefusal('storage_unavailable', field='workspace', detail=str(exc)) from exc

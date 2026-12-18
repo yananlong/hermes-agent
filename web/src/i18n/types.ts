@@ -129,6 +129,7 @@ export interface Translations {
     diskElevatedBanner?: string;
     /** Multi-profile host whose gateway boots standalone on a guard — optional, English fallback. */
     multiplexStandaloneBanner?: string;
+    dashboardDeprecatedBanner?: string;
     dismiss?: string;
     /** First-run shared-metrics offer — optional, English fallback. */
     sharedMetricsTitle?: string;
@@ -252,6 +253,10 @@ export interface Translations {
     linkedHostWritable: (label: string) => string;
     linkedHostUnnamed: string;
     newChat: string;
+    /** Sessions page transcript preview: fetch the next older history page.
+     *  Optional — English fallback until translated. */
+    loadOlder?: string;
+    loadOlderFailed?: string;
     workspace: string;
     workspaceDefault: string;
     workspaceRescan: string;
@@ -499,6 +504,7 @@ export interface Translations {
     editDescription?: string;
     descriptionSaved?: string;
     reviewBadge?: string;
+    unfinishedDelete?: string;
     autoGenerate?: string;
     generating?: string;
     describeFailed?: string;

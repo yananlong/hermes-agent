@@ -1,3 +1,5 @@
+# health: allow FILE_LINES -- the 2,128-line shared RPC suite only gains the stored-record shape its session.resume
+# double was missing (the parsed model_config mapping beside the stored cell); splitting the file is a separate refactor
 """Tests for tui_gateway JSON-RPC protocol plumbing."""
 
 import contextlib
@@ -750,8 +752,18 @@ def _resume_store(server, monkeypatch, *, row, messages=None, lineage=None, reti
         found = row(sid)
         if found is None:
             return None
-        return types.SimpleNamespace(cwd=found.get("cwd"), git_branch=None, git_repo_root=None,
-                                     as_session_row=lambda: dict(found))
+        from persistence.conversation.sessions import is_corrupt_model_config, parse_model_config
+        raw = found.get("model_config")
+        record = types.SimpleNamespace(cwd=found.get("cwd"), git_branch=None, git_repo_root=None,
+                                       as_session_row=lambda: dict(found))
+        # The record carries the PARSED mapping beside the row cell the store kept as text: the resume
+        # reads both (``as_session_row()`` for the overrides, ``.model_config`` through
+        # ``row_model_config``/the linked-thread readers), so a double with only the cells raises
+        # AttributeError and answers a generic "Could not reopen that session".
+        record.model_config = parse_model_config(raw)
+        record.model_config_json = raw if isinstance(raw, str) else None
+        record.model_config_corrupt = is_corrupt_model_config(raw)
+        return record
 
     store = types.SimpleNamespace(
         sessions=types.SimpleNamespace(get=get, get_by_title=lambda _title: None,

@@ -14,6 +14,7 @@ import SystemPage from "@/pages/SystemPage";
 const PAGE_REQUESTS = [
   "GET /api/status",
   "GET /api/system/stats",
+  "GET /api/config", // the mounted Console reads the terminal appearance from config
   "GET /api/memory",
   "GET /api/credentials/pool",
   "GET /api/ops/checkpoints",

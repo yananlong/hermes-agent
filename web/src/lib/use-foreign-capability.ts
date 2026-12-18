@@ -32,6 +32,10 @@ export function useForeignCapability(active: boolean, profile: string): HostCapa
 
   useEffect(() => {
     if (!active) {
+      // A view that stops showing the linked thread must not keep the previous read on screen
+      // (its notice would claim a capability the new view never probed). That is a gate on an
+      // external input, not a render-derived value, so the reset stays here by design.
+      // eslint-disable-next-line react-hooks/set-state-in-effect
       setCapability(undefined)
 
       return undefined

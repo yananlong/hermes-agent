@@ -26,10 +26,11 @@ import {
 import type { Msg, PanelSection } from '../../../types.js'
 import type { StatusBarMode } from '../../interfaces.js'
 import { patchOverlayState } from '../../overlayStore.js'
+import { turnController } from '../../turnController.js'
 import { getUiState, patchUiState, sessionCwd } from '../../uiStore.js'
 import { openRewindPicker } from '../canonicalRewindPicker.js'
 import { canonicalRewind, canonicalTitle } from '../canonicalSessionCommands.js'
-import type { SlashCommand } from '../types.js'
+import type { SlashCommand, SlashRunCtx } from '../types.js'
 
 import { batteryCommand, flagFromArg, indicatorCommand, saveDisplayPref } from './display.js'
 
@@ -89,6 +90,20 @@ const previewOf = (text: string): string => `${text.slice(0, PREVIEW_CHARS)}${te
 
 // `/statusbar battery|indicator [args]` runs the battery and indicator handlers (display.ts).
 const STATUSBAR_SUBCOMMANDS: Record<string, SlashCommand> = { battery: batteryCommand, indicator: indicatorCommand }
+
+// A prompt can arrive while undo inspects checkpoints. Match rows by identity, not prompt text.
+const captureExchange = (ctx: SlashRunCtx) => {
+  const rows = ctx.local.getHistoryItems()
+  const start = rows.findLastIndex(row => row.role === 'user' && !row.userSource)
+  // A truncated transcript may show only the tail of the exchange. Keep notices and slash echoes.
+  const target = new Set(
+    rows.slice(Math.max(0, start)).filter(row =>
+      row.role === 'system' ? row.kind === 'trail' || row.kind === 'image' : row.userSource !== 'shell'
+    )
+  )
+
+  return (current: Msg[]) => current.filter(row => !target.has(row))
+}
 
 export const coreCommands: SlashCommand[] = [
   {
@@ -729,6 +744,11 @@ export const coreCommands: SlashCommand[] = [
         .then(
           ctx.guarded<SessionSteerResponse>(r => {
             if (r?.status === 'queued') {
+              // The same visibility contract as a typed busy correction: the accepted
+              // words are the user's message on screen, sealed in AFTER the output the
+              // user already watched, so the reply they steer streams below them.
+              turnController.sealLiveArchive(ctx.transcript.appendMessage)
+              ctx.transcript.appendMessage({ role: 'user', text: payload })
               ctx.transcript.sys(t('slashCmd.core.steer.queued', previewOf(payload)))
             } else {
               // The turn ended before the steer landed (#64578): keep the words as the next turn.
@@ -753,10 +773,12 @@ export const coreCommands: SlashCommand[] = [
         return canonicalRewind('undo', ctx)
       }
 
+      const removeTarget = captureExchange(ctx)
+
       ctx.gateway.rpc<SessionUndoResponse>('session.undo', { session_id: ctx.sid }).then(
         ctx.guarded<SessionUndoResponse>(r => {
           if ((r.removed ?? 0) > 0) {
-            ctx.transcript.setHistoryItems((prev: Msg[]) => ctx.transcript.trimLastExchange(prev))
+            ctx.transcript.setHistoryItems(removeTarget)
             ctx.transcript.sys(
               t(r.removed === 1 ? 'slashCmd.core.undo.undidOne' : 'slashCmd.core.undo.undidOther', String(r.removed))
             )
@@ -797,13 +819,15 @@ export const coreCommands: SlashCommand[] = [
         return ctx.transcript.send(last)
       }
 
+      const removeTarget = captureExchange(ctx)
+
       ctx.gateway.rpc<SessionUndoResponse>('session.undo', { intent: 'retry', session_id: ctx.sid }).then(
         ctx.guarded<SessionUndoResponse>(r => {
           if ((r.removed ?? 0) <= 0) {
             return ctx.transcript.sys(t('slashCmd.core.retry.nothing'))
           }
 
-          ctx.transcript.setHistoryItems((prev: Msg[]) => ctx.transcript.trimLastExchange(prev))
+          ctx.transcript.setHistoryItems(removeTarget)
           ctx.transcript.send(last)
         })
       )

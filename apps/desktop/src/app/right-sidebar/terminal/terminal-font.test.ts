@@ -1,7 +1,10 @@
+// @vitest-environment jsdom
 import { describe, expect, it, vi } from 'vitest'
 
 import {
+  $terminalFontFamily,
   applyTerminalFont,
+  BASE_TERMINAL_FONT_SIZE,
   DEFAULT_TERMINAL_FONT_FAMILY,
   DEFAULT_TERMINAL_FONT_SIZE,
   MAX_TERMINAL_FONT_SIZE,
@@ -9,6 +12,9 @@ import {
   normalizeTerminalFontSize,
   prepareTerminalFontFamily,
   resolveTerminalFontFamily,
+  scaledTerminalFontSize,
+  setTerminalFontSizeFromConfig,
+  startTerminalFontPrewarm,
   warmTerminalFontFamily
 } from './terminal-font'
 
@@ -48,16 +54,88 @@ describe('terminal font resolution', () => {
   })
 })
 
+describe('terminal font prewarm', () => {
+  it('loads the configured family once, and again when the preference changes', async () => {
+    const load = vi.fn<(font: string, text?: string) => Promise<FontFace[]>>(async () => [])
+    // Spy only on a real FontFaceSet; the jsdom stand-in already uses the mock.
+    const fonts = document.fonts ?? ({ load } as unknown as FontFaceSet)
+    const spy = document.fonts ? vi.spyOn(fonts, 'load').mockImplementation(load) : null
+    Object.defineProperty(document, 'fonts', { configurable: true, value: fonts })
+    $terminalFontFamily.set('')
+
+    try {
+      startTerminalFontPrewarm()
+      await fonts.ready
+      await Promise.resolve()
+      await Promise.resolve()
+      const warmed = load.mock.calls.length
+      // One boot warm at the configured size: the default stack's first face and the bundled
+      // fallback face, each in 400, 700 and italic 400.
+      expect(warmed).toBe(6)
+      expect(String(load.mock.calls[0]?.[0])).toContain('Source Code Pro')
+      expect(load.mock.calls.some(call => String(call[0]).includes('JetBrains Mono'))).toBe(true)
+      expect(load.mock.calls.every(call => String(call[0]).includes(`${DEFAULT_TERMINAL_FONT_SIZE}px`))).toBe(true)
+      expect(load.mock.calls.some(call => String(call[0]).includes('Cascadia Code'))).toBe(false)
+
+      startTerminalFontPrewarm()
+      await Promise.resolve()
+      expect(load.mock.calls.length).toBe(warmed)
+
+      $terminalFontFamily.set('MesloLGS NF')
+      await Promise.resolve()
+      expect(load.mock.calls.length).toBeGreaterThan(warmed)
+      expect(load.mock.calls.some(call => String(call[0]).includes('MesloLGS NF'))).toBe(true)
+      expect(load.mock.calls.some(call => String(call[0]).includes('Cascadia Code'))).toBe(false)
+    } finally {
+      $terminalFontFamily.set('')
+      spy?.mockRestore()
+    }
+  })
+})
+
+describe('terminal font warming', () => {
+  const loadedFaces = async (stack: string, check: (spec: string) => boolean = () => false) => {
+    const load = vi.fn<(font: string) => Promise<FontFace[]>>(async () => [])
+    await warmTerminalFontFamily(stack, DEFAULT_TERMINAL_FONT_SIZE, { check, load } as unknown as FontFaceSet)
+
+    return [...new Set(load.mock.calls.map(([spec]) => spec.replace(/^(italic )?\d+ \d+px /, '')))]
+  }
+
+  it('keeps a quoted family that holds a comma whole', async () => {
+    await expect(loadedFaces("'Mono, Custom', monospace")).resolves.toEqual(["'Mono, Custom'", "'JetBrains Mono'"])
+  })
+
+  it('quotes an unquoted family with an apostrophe so the font shorthand parses', async () => {
+    await expect(loadedFaces("Foo's Mono, monospace")).resolves.toEqual(["'Foo\\'s Mono'", "'JetBrains Mono'"])
+  })
+
+  it('still warms, and resolves, when check() cannot parse a spec', async () => {
+    const check = () => {
+      throw new SyntaxError('Could not resolve')
+    }
+
+    await expect(loadedFaces("'Mono, Custom', monospace", check)).resolves.toEqual([
+      "'Mono, Custom'",
+      "'JetBrains Mono'"
+    ])
+  })
+})
+
 describe('terminal font lifecycle', () => {
   it('warms regular, bold, and italic faces at the selected size', async () => {
     const load = vi.fn(async (_font: string) => [])
 
     await warmTerminalFontFamily('MesloLGS NF', 16, { load } as unknown as FontFaceSet)
 
+    // The configured face in 400, 700 and italic at the selected size, then the bundled
+    // fallback face: the family is quoted for the font shorthand, and zoom/size compose.
     expect(load.mock.calls.map(([descriptor]) => descriptor)).toEqual([
-      '400 16px MesloLGS NF',
-      '700 16px MesloLGS NF',
-      'italic 400 16px MesloLGS NF'
+      "400 16px 'MesloLGS NF'",
+      "700 16px 'MesloLGS NF'",
+      "italic 400 16px 'MesloLGS NF'",
+      "400 16px 'JetBrains Mono'",
+      "700 16px 'JetBrains Mono'",
+      "italic 400 16px 'JetBrains Mono'"
     ])
   })
 
@@ -153,5 +231,18 @@ describe('terminal font lifecycle', () => {
     expect(fit).toHaveBeenCalledOnce()
     expect(clearTextureAtlas).toHaveBeenCalledOnce()
     expect(term.refresh).toHaveBeenCalledWith(0, 23)
+  })
+})
+
+describe('scaledTerminalFontSize', () => {
+  it('scales the base font size across Webapp UI scales and falls back cleanly on invalid inputs', () => {
+    setTerminalFontSizeFromConfig(DEFAULT_TERMINAL_FONT_SIZE)
+    expect(scaledTerminalFontSize(1)).toBe(BASE_TERMINAL_FONT_SIZE)
+    expect(scaledTerminalFontSize(1.25)).toBe(18.75)
+    expect(scaledTerminalFontSize(1.5)).toBe(22.5)
+    expect(scaledTerminalFontSize(0.8)).toBe(12)
+    expect(scaledTerminalFontSize(0)).toBe(BASE_TERMINAL_FONT_SIZE)
+    expect(scaledTerminalFontSize(-1)).toBe(BASE_TERMINAL_FONT_SIZE)
+    expect(scaledTerminalFontSize(Number.NaN)).toBe(BASE_TERMINAL_FONT_SIZE)
   })
 })

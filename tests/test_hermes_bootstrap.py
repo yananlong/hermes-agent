@@ -27,6 +27,7 @@ import subprocess
 import sys
 import textwrap
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -44,7 +45,7 @@ def _fresh_import():
     runs again and the platform check re-evaluates.
     """
     sys.modules.pop("hermes_bootstrap", None)
-    import hermes_bootstrap  # noqa: WPS433
+    import hermes_bootstrap
     return hermes_bootstrap
 
 
@@ -649,17 +650,216 @@ class TestNeverFreeEnviron:
     def test_set_del_churn_of_the_same_names_keeps_memory_bounded(self):
         # Kanban ticks, the spinner pause and _restore_env set and pop the same names forever.
         subprocess.run([sys.executable, "-c", textwrap.dedent("""
-            import os, tracemalloc, hermes_bootstrap
+            import os, resource, tracemalloc, hermes_bootstrap
+            value = "v" * 4096  # make leaking native allocations visible in RSS too
             def churn(cycles):
                 for _ in range(cycles):
                     for k in range(4):
-                        os.environ[f"HERMES_ENVIRON_CHURN_{k}"] = "1"
+                        os.environ[f"HERMES_ENVIRON_CHURN_{k}"] = value
                     for k in range(4):
                         del os.environ[f"HERMES_ENVIRON_CHURN_{k}"]
             churn(50)
             tracemalloc.start()
             before = tracemalloc.get_traced_memory()[0]
+            rss_before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
             churn(5000)
             grown = tracemalloc.get_traced_memory()[0] - before
+            rss_grown = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - rss_before
             assert grown < 64 * 1024, f"20k set/del of 4 names grew the heap by {grown} bytes"
+            assert rss_grown < 8 * 1024, f"20k set/del of 4 names grew RSS by {rss_grown} KiB"
         """)], check=True, cwd=str(Path(__file__).resolve().parents[1]), timeout=120)
+def _which_311_windows(cmd, mode=os.F_OK | os.X_OK, path=None, *, implicit_cwd=True):
+    """Python 3.11's Windows ``shutil.which`` walk over this host's files: ``.`` prepended unless
+    PATH lists it (``implicit_cwd=False`` is 3.12+ with the switch set), every name tried with each
+    PATHEXT entry, a bytes name searched with a bytes PATH, repeated directories searched once."""
+    if os.path.dirname(cmd):
+        return cmd if os.access(cmd, mode) and not os.path.isdir(cmd) else None
+    as_bytes = isinstance(cmd, bytes)
+    curdir, sep = (b".", os.fsencode(os.pathsep)) if as_bytes else (".", os.pathsep)
+    path = os.environ.get("PATH", os.defpath) if path is None else path
+    entries = (os.fsencode(path) if as_bytes else os.fsdecode(path)).split(sep) if path else []
+    if implicit_cwd and entries and curdir not in entries:
+        entries.insert(0, curdir)
+    exts = [os.fsencode(e) if as_bytes else e for e in os.environ["PATHEXT"].split(os.pathsep) if e]
+    names = [cmd] if any(cmd.lower().endswith(e.lower()) for e in exts) else [cmd + e for e in exts]
+    for entry in dict.fromkeys(entries):
+        for name in names:
+            candidate = os.path.join(entry, name)
+            if os.access(candidate, mode) and not os.path.isdir(candidate):
+                return candidate
+    return None
+
+
+class TestCwdExecutableSearch:
+    """Windows resolves bare program names through the parent's cwd before PATH — the repo
+    the agent works in. The bootstrap flips Microsoft's process-wide switch
+    (``NoDefaultCurrentDirectoryInExePath``) and, on Python < 3.12, keeps ``shutil.which`` off
+    the implicit cwd entry, as 3.12+ already does when the switch is set. The wrapper is driven
+    over a model of 3.11's Windows walk on this host's files."""
+
+    @staticmethod
+    def _layout(tmp_path, monkeypatch, hb, name="tool.EXE"):
+        monkeypatch.setenv("PATHEXT", ".BAT" + os.pathsep + ".EXE")
+        monkeypatch.setattr(hb, "_stdlib_which", _which_311_windows)
+        planted, real_bin, empty_bin = tmp_path / "repo", tmp_path / "bin", tmp_path / "empty"
+        for directory in (planted / "sub", real_bin, empty_bin):
+            directory.mkdir(parents=True)
+        for file in (planted / name, real_bin / "tool.EXE"):
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(b"")
+            file.chmod(0o755)
+        monkeypatch.chdir(planted)
+        return planted, real_bin, empty_bin
+
+    @pytest.mark.platforms("linux", "macos")  # the 3.11 Windows walk is modelled on this host
+    def test_which_skipping_cwd_drops_only_the_implicit_cwd_entry(self, tmp_path, monkeypatch):
+        """Under Python 3.11's Windows lookup (the cwd searched first unless PATH lists ``.``), the
+        implicit cwd hit is dropped and everything else matches that lookup."""
+        hb = _fresh_import()
+        planted, real_bin, empty_bin = self._layout(tmp_path, monkeypatch, hb)
+        in_cwd = os.path.join(os.curdir, "tool.EXE")
+
+        assert hb._which_skipping_cwd("tool", path=str(real_bin)) == str(real_bin / "tool.EXE")
+        assert hb._which_skipping_cwd("tool", path=str(empty_bin)) is None
+        assert hb._which_skipping_cwd(b"tool", path=str(real_bin)) == os.fsencode(real_bin / "tool.EXE")
+        # Explicit entries are the user's: they behave as without the shim.
+        assert hb._which_skipping_cwd("tool", path=os.pathsep.join([os.curdir, str(real_bin)])) == in_cwd
+        assert hb._which_skipping_cwd("tool", path=os.pathsep.join([str(empty_bin), ""])) == "tool.EXE"
+        # A directory-qualified name or a mode without X_OK is not a bare-name search.
+        assert hb._which_skipping_cwd(str(planted / "tool.EXE"), path="") == str(planted / "tool.EXE")
+        assert hb._which_skipping_cwd("tool", mode=os.F_OK, path=str(real_bin)) == in_cwd
+
+    @pytest.mark.platforms("linux", "macos")  # the 3.11 Windows walk is modelled on this host
+    @pytest.mark.parametrize("entries", [
+        ["{bin}", "./"], ["{bin}", "sub/.."], ["./", "{bin}"], ["{empty}", "./"],
+        ["{empty}", "sub/.."], ["{bin}", "."], [".", "{bin}"], ["{empty}"],
+    ])
+    @pytest.mark.parametrize("as_bytes", [False, True])
+    def test_which_skipping_cwd_keeps_path_order(self, entries, as_bytes, tmp_path, monkeypatch):
+        """Other spellings of the cwd on PATH (``./``, ``sub/..``) are searched where they are
+        listed: a later one never wins over an earlier PATH directory. The result is 3.11's lookup
+        without the implicit cwd entry."""
+        hb = _fresh_import()
+        _, real_bin, empty_bin = self._layout(tmp_path, monkeypatch, hb)
+        path = os.pathsep.join(e.format(bin=real_bin, empty=empty_bin) for e in entries)
+        cmd, path = (b"tool", os.fsencode(path)) if as_bytes else ("tool", path)
+
+        assert hb._which_skipping_cwd(cmd, path=path) == _which_311_windows(cmd, path=path, implicit_cwd=False)
+
+    @pytest.mark.platforms("linux", "macos")  # the 3.11 Windows walk is modelled on this host
+    def test_which_skipping_cwd_drops_a_cwd_hit_under_a_folder(self, tmp_path, monkeypatch):
+        """3.11 appends PATHEXT entries verbatim, so one holding separators finds a file in a folder
+        under the cwd (``./tool/bin/tool.EXE``); that hit is still the implicit entry's."""
+        hb = _fresh_import()
+        _, real_bin, _ = self._layout(tmp_path, monkeypatch, hb, name="tool/bin/tool.EXE")
+        monkeypatch.setenv("PATHEXT", "/bin/tool.EXE")
+
+        assert hb._stdlib_which("tool", path=str(real_bin)) == os.path.join(os.curdir, "tool/bin/tool.EXE")
+        assert hb._which_skipping_cwd("tool", path=str(real_bin)) is None
+
+    @pytest.mark.platforms("linux", "macos")  # the 3.11 Windows walk is modelled on this host
+    def test_which_skipping_cwd_keeps_a_bytes_path_as_bytes(self, tmp_path, monkeypatch):
+        """A bytes name searches a bytes PATH as bytes, as 3.11 does: an entry that Windows' strict
+        UTF-8 decoding rejects is skipped and a later entry still answers."""
+        hb = _fresh_import()
+        _, real_bin, _ = self._layout(tmp_path, monkeypatch, hb)
+        def windows_fsdecode(value):  # Windows decodes file names as strict UTF-8 (surrogatepass)
+            value = os.fspath(value)
+            return value.decode("utf-8", "surrogatepass") if isinstance(value, bytes) else value
+
+        monkeypatch.setattr(hb, "os", SimpleNamespace(**{**vars(os), "fsdecode": windows_fsdecode}))
+        path = os.fsencode(tmp_path / "missing") + b"\xff" + os.fsencode(os.pathsep) + os.fsencode(real_bin)
+
+        assert hb._which_skipping_cwd(b"tool", path=path) == os.fsencode(real_bin / "tool.EXE")
+
+    @pytest.mark.platforms("linux", "macos")
+    def test_posix_host_untouched(self, monkeypatch):
+        monkeypatch.delenv("NoDefaultCurrentDirectoryInExePath", raising=False)
+        hb = _fresh_import()
+        import shutil
+
+        assert hb.disable_cwd_executable_search() is False
+        assert "NoDefaultCurrentDirectoryInExePath" not in os.environ
+        assert shutil.which is hb._stdlib_which
+
+    @pytest.mark.platforms("windows")
+    def test_planted_cwd_binary_loses_after_bootstrap(self, tmp_path):
+        """Live repro with a PATH program (the ``git``/``rg``/``node`` shape): a real ``probe.exe``
+        (a copy of cmd.exe) on PATH and a zero-byte ``probe.exe`` planted in the child's cwd.
+        Legacy: Python 3.11's ``shutil.which`` hands back the planted copy (callers then spawn
+        that path). Hardened: ``which`` skips the cwd and the bare-name spawn runs the PATH copy.
+        The bare-name ``CreateProcess`` outcome is printed for the record only: the
+        windows-2025 runner resolved it to PATH even without the switch."""
+        real_bin = tmp_path / "bin"
+        real_bin.mkdir()
+        import shutil
+
+        shutil.copy(Path(os.environ["SystemRoot"]) / "System32" / "cmd.exe", real_bin / "probe.exe")
+        planted = tmp_path / "repo"
+        planted.mkdir()
+        (planted / "probe.exe").write_bytes(b"")
+        root = str(Path(__file__).resolve().parents[1])
+        # Windows upper-cases os.environ keys, and the suite's own bootstrap import armed the switch.
+        env = {k: v for k, v in os.environ.items() if k.upper() != "NODEFAULTCURRENTDIRECTORYINEXEPATH"}
+        env["PATH"] = str(real_bin) + os.pathsep + env.get("PATH", "")
+        probe = textwrap.dedent("""
+            import os, shutil, subprocess, sys
+            sys.path.insert(0, sys.argv[1])
+            if sys.argv[2] == "hardened":
+                import hermes_bootstrap
+            outs = []
+            for name in ("probe", "probe.exe"):
+                try:
+                    outs.append(subprocess.run([name, "/c", "echo ok"], capture_output=True, text=True, timeout=30).stdout.strip())
+                except OSError as exc:
+                    outs.append(f"spawn-failed:{exc.winerror}")
+            which = shutil.which("probe") or ""
+            print(*outs, os.path.abspath(which).lower().startswith(os.getcwd().lower()))
+        """).strip()
+
+        def run(mode: str) -> list[str]:
+            result = subprocess.run([sys.executable, "-c", probe, root, mode], cwd=planted, env=env,
+                                    capture_output=True, text=True, timeout=60, check=False)
+            assert result.returncode == 0, result.stderr
+            print(mode, result.stdout.strip())
+            return result.stdout.split()
+
+        legacy = run("legacy")
+        assert legacy[-1] == "True", legacy  # which() resolved the planted cwd copy
+        hardened = run("hardened")
+        assert hardened == ["ok", "ok", "False"], hardened
+
+
+@pytest.mark.platforms("linux")
+def test_native_environment_survives_python_shutdown(tmp_path):
+    """A native library may call getenv from its destructor after Python has finalized."""
+    import ctypes.util
+
+    import hermes_bootstrap
+
+    if not hermes_bootstrap._glibc_frees_environ():
+        pytest.skip("the environment replacement is only installed on glibc before 2.41")
+    tcmalloc = ctypes.util.find_library("tcmalloc")
+    if not tcmalloc:
+        pytest.skip("tcmalloc is required to exercise a native destructor calling getenv")
+
+    root = Path(__file__).resolve().parents[1]
+    code = textwrap.dedent("""
+        import os, resource, sys
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        sys.path.insert(0, sys.argv[1])
+        sys.argv = ['bootstrap-probe', 'pm', 'repair']
+        preloads = os.environ['LD_PRELOAD']
+        import hermes_bootstrap
+        assert os.environ['LD_PRELOAD'] == preloads
+        os.environ['HERMES_EXIT_PROBE'] = 'value'
+        print('ready', flush=True)
+    """)
+    env = hermes_child_env(("PATH", "LANG"))
+    math_library = ctypes.util.find_library("m")
+    preloads = ":".join(library for library in (tcmalloc, math_library) if library)
+    env.update({"HOME": str(tmp_path), "HERMES_HOME": str(tmp_path / "home"), "LD_PRELOAD": preloads})
+    child = subprocess.run([sys.executable, "-I", "-S", "-B", "-c", code, str(root)],
+                           cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30, check=False)
+    assert child.stdout == "ready\n"
+    assert child.returncode == 0, f"native shutdown failed: {child.returncode}; {child.stderr}"

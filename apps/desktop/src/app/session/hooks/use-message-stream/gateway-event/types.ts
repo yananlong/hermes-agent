@@ -4,6 +4,7 @@ import type { MutableRefObject } from 'react'
 
 import type { GatewayEventPayload } from '@/lib/chat-messages'
 import type { ErrorSurface } from '@/lib/error-surface'
+import type { ExecutionAuthority } from '@/lib/execution-authority'
 
 import type { ClientSessionState } from '../../../../types'
 import type { SegmentStamp } from '../segment-identity'
@@ -20,7 +21,7 @@ export interface GatewayEventDeps {
     sessionId: string,
     text: string,
     responsePreviewed?: boolean,
-    failure?: { error: string; partial: boolean },
+    failure?: { error: string; partial: boolean; surface?: ErrorSurface | null },
     occurredAt?: number,
     persistedTurn?: PersistedTurn | null,
     responseTransformed?: boolean,
@@ -69,6 +70,9 @@ export interface GatewayEventDeps {
 /** Everything a per-family handler needs about the event being dispatched —
  *  the routing preamble in index.ts computes it once per event. */
 export interface GatewayEventContext {
+  /** The newest execution this view admitted for the routed session (`acceptExecutionEvent`):
+   *  the generation an ordering-sensitive family fences against, and whether it sealed. */
+  authority?: ExecutionAuthority
   deps: GatewayEventDeps
   event: GatewayEvent
   payload: GatewayEventPayload | undefined

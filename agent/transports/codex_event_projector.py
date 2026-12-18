@@ -228,6 +228,11 @@ class CodexEventProjector:
             if self._pending_reasoning:
                 self._pending_reasoning = [self._reasoning("\n".join(self._pending_reasoning))]
             return ProjectionResult()
+        if item_type == "contextCompaction":
+            # This records a native context boundary, not user-facing conversation. Skip it
+            # before `_assistant_message` so readable reasoning remains attached to the next
+            # actual assistant message instead of being consumed by metadata.
+            return ProjectionResult()
         if item_type == "userMessage":
             return self._stamp_native_rows(self._project_user_message(item), item_id)
         tool_projection = self._TOOL_PROJECTIONS.get(item_type)
@@ -257,6 +262,7 @@ class CodexEventProjector:
                 ensure_ascii=False, separators=(",", ":"),
             ).encode("utf-8")).hexdigest()
             row["codex_native_row_id"] = f"codex:{digest}"
+            self._mark_codex_native(row)
         return result
 
     def _assistant_message(self, content: Optional[str], **extra: Any) -> dict[str, Any]:
@@ -289,13 +295,31 @@ class CodexEventProjector:
 
     @staticmethod
     def _project_user_message(item: dict) -> ProjectionResult:
-        # userMessage content is a list of UserInput variants; flatten text
-        # fragments and drop non-text parts (Hermes' messages store text only).
-        text_parts = [
-            (fragment.get("text") or "") if fragment.get("type") == "text" else str(fragment["text"])
-            for fragment in item.get("content") or []
-            if isinstance(fragment, dict) and (fragment.get("type") == "text" or "text" in fragment)
-        ]
+        # Linked/session history is text-only, but omitting every attachment
+        # makes an image-only prompt disappear. Preserve the kind and order of
+        # non-text parts without copying Codex-local paths or inline payloads.
+        display_kinds = {
+            "image": "image",
+            "localImage": "image",
+            "image_url": "image",
+            "input_image": "image",
+            "audio": "audio",
+            "input_audio": "audio",
+            "file": "file",
+            "localFile": "file",
+            "input_file": "file",
+        }
+        text_parts = []
+        for fragment in item.get("content") or []:
+            if not isinstance(fragment, dict):
+                continue
+            kind = fragment.get("type")
+            if kind in {"text", "input_text"} or (kind is None and "text" in fragment):
+                text = fragment.get("text")
+                if text:
+                    text_parts.append(str(text))
+            elif kind:
+                text_parts.append(f"[{display_kinds.get(kind, str(kind))}]")
         return ProjectionResult(messages=[{"role": "user", "content": "\n".join(text_parts)}])
 
     def _project_tool_item(

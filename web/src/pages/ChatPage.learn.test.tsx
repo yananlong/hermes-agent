@@ -77,6 +77,8 @@ const { FakeFitAddon, FakeTerminal, FakeWebglAddon } = vi.hoisted(() => {
 
 const apiMocks = vi.hoisted(() => ({
   buildWsUrl: vi.fn(async () => "ws://localhost/api/pty?channel=chat-1"),
+  // ChatPage's terminal-appearance hook reads the profile config on mount.
+  getConfig: vi.fn(async (): Promise<Record<string, unknown>> => ({})),
   getProfiles: vi.fn(() => new Promise(() => {})),
   getActiveProfile: vi.fn(() => new Promise(() => {})),
 }));

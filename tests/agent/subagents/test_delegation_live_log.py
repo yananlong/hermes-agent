@@ -66,6 +66,77 @@ def test_stream_deltas_buffer_and_flush_as_one_line():
     assert text.index("more text") < text.index("-> read_file")
 
 
+def test_reasoning_deltas_buffer_and_flush_as_think_lines():
+    """Streamed provider reasoning never writes one line per token: deltas buffer and flush
+    as compact ``think`` lines (one-line, truncated) — the .log is an operational view, not
+    a verbatim record (the child's SessionDB transcript is)."""
+    w = LiveTranscriptWriter("deleg_reasoning", 0, "g")
+    w.observe("subagent.reasoning", None, "The claim says ~6.09s per call; ")
+    w.observe("subagent.reasoning", None, "recompute: 12.18/2 = 6.09.")
+    body = w.path.read_text(encoding="utf-8")
+    assert "recompute" not in body, "buffered, not written per delta"
+    w.tool_start("terminal", "python3 -c ...")
+    body = w.path.read_text(encoding="utf-8")
+    assert body.index("recompute") < body.index("-> terminal"), "flushed before the tool line"
+    assert body.count(" think    |") == 1, "one joined think line, not one per delta"
+
+
+def test_reasoning_flushes_promptly_on_a_newline():
+    """A newline past the flush floor makes long silent thinks visible without waiting for
+    the next tool or completion (the 37s-blank-window failure mode)."""
+    w = LiveTranscriptWriter("deleg_reasoning_nl", 0, "g")
+    chunk = ("step " * 10) + "\n"  # 51 chars incl. newline
+    for _ in range(5):
+        w.observe("subagent.reasoning", None, chunk)
+    assert "step step" in w.path.read_text(encoding="utf-8"), "flushed at the newline"
+
+
+def test_reasoning_hard_cap_withholds_an_unbroken_line_instead_of_splitting_it():
+    """An unfinished line that exceeds the cap is withheld whole. Splitting it into
+    separately redacted writes could leak a credential whose prefix and body straddle the cap."""
+    w = LiveTranscriptWriter("deleg_reasoning_cap", 0, "g")
+    key = "sk-" + "A" * 32
+    first = "x" * (dll._REASONING_LINE_MAX_CHARS - len("sk-" + "A" * 8)) + "sk-" + "A" * 8
+    w.observe("subagent.reasoning", None, first)
+    assert "sk-" + "A" * 8 not in w.path.read_text(encoding="utf-8")
+    w.observe("subagent.reasoning", None, key[len("sk-" + "A" * 8):])
+    w.flush_reasoning()
+
+    body = w.path.read_text(encoding="utf-8")
+    assert key not in body
+    assert "sk-" + "A" * 8 not in body
+    assert "reasoning line withheld" in body
+
+
+def test_reasoning_newline_flush_excludes_a_partial_next_line():
+    """A complete line can flush promptly while the partial next line stays buffered,
+    allowing its credential to be redacted after later deltas complete it."""
+    w = LiveTranscriptWriter("deleg_reasoning_partial_line", 0, "g")
+    key = "sk-" + "B" * 32
+    partial = "sk-" + "B" * 8
+    w.observe("subagent.reasoning", None, "C" * dll._REASONING_NEWLINE_FLUSH_CHARS + "\n" + partial)
+    body = w.path.read_text(encoding="utf-8")
+    assert "C" * 20 in body, "the complete line is visible immediately"
+    assert partial not in body, "the partial next line was not included in the newline flush"
+
+    w.observe("subagent.reasoning", None, key[len(partial):])
+    w.flush_reasoning()
+    body = w.path.read_text(encoding="utf-8")
+    assert key not in body, "the now-complete credential is redacted as one line"
+
+
+def test_reasoning_split_secret_is_redacted_on_flush():
+    """A credential split across two deltas is joined in the buffer before the per-line
+    redactor runs, so the flushed line never carries the whole key."""
+    w = LiveTranscriptWriter("deleg_reasoning_redact", 0, "g")
+    w.observe("subagent.reasoning", None, f"the key is sk-proj-{'L' * 12}")
+    w.observe("subagent.reasoning", None, f"{'L' * 12} - use it carefully\n")
+    w.flush_reasoning()
+    body = w.path.read_text(encoding="utf-8")
+    assert "sk-proj-" + "L" * 24 not in body
+    assert "use it carefully" in body
+
+
 # ---------------------------------------------------------------------------
 # observe() demux — the tool_progress_callback seam
 # ---------------------------------------------------------------------------
@@ -81,6 +152,8 @@ def test_observe_maps_child_callback_events_to_lines():
               duration=0.5, is_error=False, result="ok output")
     w.observe("subagent.text", preview="final reply ")
     w.observe("subagent.text", preview="streamed in parts")
+    w.observe("subagent.reasoning", None, "streamed thought ", None)
+    w.observe("subagent.reasoning", None, "in two deltas", None)
     w.observe("subagent.complete", preview="short", status="completed",
               duration_seconds=3.2, summary="did the thing")
     text = w.path.read_text(encoding="utf-8")
@@ -90,6 +163,7 @@ def test_observe_maps_child_callback_events_to_lines():
     assert "-> terminal(ls /tmp)" in text
     assert "terminal ok 0.5s: ok output" in text
     assert "final reply streamed in parts" in text
+    assert "streamed thought in two deltas" in text, "reasoning deltas join into one think line"
     assert "status=completed" in text
     assert "did the thing" in text
 

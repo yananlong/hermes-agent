@@ -2,8 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { resetHostCapabilityCache as resetHostCapabilityCacheFromStore } from '@/store/host-capability-cache'
 
-import type { ForeignAgentCapability, ForeignStatus } from './api'
-import { foreignStatusRequest } from './api'
+import { type ForeignAgentCapability, type ForeignStatus, foreignStatusRequest } from './api'
 import {
   agentHostCapability,
   continueReason,

@@ -14,12 +14,14 @@ here may pull in a Hermes package that a project-local directory could shadow.
 """
 
 from __future__ import annotations
+from typing import Any
 
 import errno
 import importlib.abc
 import importlib.util
 import os
 import selectors
+import shutil
 import socket
 import sys
 import time
@@ -215,7 +217,8 @@ def install_happy_eyeballs_socket_connect() -> None:
         return _happy_eyeballs_create_connection(address, effective, source_address=source_address)
 
     _socket_racer._hermes_happy_eyeballs = True  # type: ignore[attr-defined]
-    socket.create_connection = _socket_racer
+    socket_mod: Any = socket
+    socket_mod.create_connection = _socket_racer
 
     urllib3_connection = sys.modules.get(_URLLIB3_CONNECTION_MODULE)
     if urllib3_connection is not None:
@@ -293,6 +296,74 @@ def enable_windows_vt(streams=None) -> bool:
         os.environ.setdefault("NO_COLOR", "1")
     return enabled
 
+_NO_CWD_EXE_SEARCH_VAR = "NoDefaultCurrentDirectoryInExePath"
+# Re-import safe: a wrapped ``which`` carries the original so the module never wraps itself.
+_stdlib_which = getattr(shutil.which, "_hermes_stdlib_which", shutil.which)
+
+
+def _which_skipping_cwd(cmd, mode=os.F_OK | os.X_OK, path=None):
+    """``shutil.which`` for Windows Python < 3.12, minus the implicit current-directory entry.
+
+    Python 3.11 always searches the cwd first; 3.12+ skips it when the switch is set. Only
+    that decision changes: an explicit ``.`` or empty ``PATH`` entry, a directory-qualified
+    name, bytes, and a mode without ``X_OK`` behave as in 3.11's own ``which`` (which lacks
+    3.12's other PATHEXT changes).
+    """
+    hit = _stdlib_which(cmd, mode, path)
+    if hit is None or not mode & os.X_OK or os.path.dirname(cmd):
+        return hit
+    as_bytes = isinstance(cmd, bytes)
+    curdir, sep = (os.fsencode(os.curdir), os.fsencode(os.pathsep)) if as_bytes else (os.curdir, os.pathsep)
+    path = os.environ.get("PATH", os.defpath) if path is None else path
+    # A bytes name always comes with bytes curdir, sep and entries; ty cannot follow that pairing.
+    entries = (os.fsencode(path) if as_bytes else os.fsdecode(path)).split(sep)  # ty: ignore[invalid-argument-type, no-matching-overload]
+    names = _which_names(cmd)
+    # 3.11 searches a prepended "." first, so the hit is that implicit entry's exactly when it is
+    # one of the names joined to "."; a literal "." on PATH is listed, and nothing is prepended.
+    if curdir in entries or hit not in [os.path.join(curdir, name) for name in names]:
+        return hit
+    # Walk PATH in order. A trailing "." stops 3.11's prepend and is searched after the entry, so
+    # a hit is the entry's exactly when it is one of the entry's own candidates.
+    for entry in entries:
+        hit = _stdlib_which(cmd, mode, entry + sep + curdir)  # ty: ignore[unsupported-operator]
+        if hit in [os.path.join(entry, name) for name in names]:
+            return hit
+    return None
+
+
+def _which_names(cmd):
+    """The names Python 3.11's Windows ``which`` tries in each directory, in order."""
+    default = shutil._WIN_DEFAULT_PATHEXT  # ty: ignore[missing-attribute]  # private; the 3.11 which reads it
+    exts = [ext for ext in (os.getenv("PATHEXT") or default).split(os.pathsep) if ext]
+    if isinstance(cmd, bytes):
+        exts = [os.fsencode(ext) for ext in exts]
+    if any(cmd.lower().endswith(ext.lower()) for ext in exts):
+        return [cmd]
+    return [cmd + ext for ext in exts]
+
+
+def disable_cwd_executable_search() -> bool:
+    """Windows: stop bare program names resolving through the current directory.
+
+    ``CreateProcess`` and ``cmd.exe`` look for a bare name (``git``, ``rg``, ``node``,
+    ``powershell``) in the parent's cwd BEFORE ``PATH`` unless this variable exists in
+    the process environment (its value is irrelevant — Microsoft's documented switch,
+    ``NeedCurrentDirectoryForExePath``). The agent's cwd is the repo it works in, which
+    anyone who can commit to that repo controls, so a planted ``git.exe`` at its root would
+    run as the user on the next ``git status``. It removes only the implicit cwd lookup
+    (explicit paths and ``PATH`` entries are unchanged) and is deliberately left in child
+    environments; cmd.exe, libuv/Node and Go read it too. ``shutil.which`` honors it from 3.12
+    (via ``NeedCurrentDirectoryForExePath``); 3.11 gets the wrapper above.
+    True only when applied.
+    """
+    if not _IS_WINDOWS:
+        return False
+    os.environ.setdefault(_NO_CWD_EXE_SEARCH_VAR, "1")
+    if sys.version_info < (3, 12) and shutil.which is _stdlib_which:
+        _which_skipping_cwd._hermes_stdlib_which = _stdlib_which  # type: ignore[attr-defined]
+        shutil.which = _which_skipping_cwd
+    return True
+
 
 def suppress_platform_ver_console() -> None:
     """Stub ``platform._syscmd_ver`` on Windows — decode-crash + console-flash guard.
@@ -361,18 +432,30 @@ def install_never_free_environ() -> None:
         libc = ctypes.CDLL(None)
         environ = ctypes.c_void_p.in_dll(libc, "environ")
         getenv = libc.getenv
+        malloc, free = libc.malloc, libc.free
     except (AttributeError, OSError, ValueError):
         return
     getenv.restype, getenv.argtypes = ctypes.c_void_p, [ctypes.c_char_p]
+    malloc.restype, malloc.argtypes = ctypes.c_void_p, [ctypes.c_size_t]
+    free.restype, free.argtypes = None, [ctypes.c_void_p]
     real_putenv, real_unsetenv = os.putenv, os.unsetenv
     # Two unserialized writers both copy the live array and the later publish drops the
     # other's new name or undoes its replacement. Reentrant: audit hooks run inside it.
     lock = _thread.RLock()
     # A fork while another thread holds the lock would leave it held forever in the child.
     os.register_at_fork(before=lock.acquire, after_in_parent=lock.release, after_in_child=lock.release)
-    lines: dict[bytes, ctypes.Array] = {}  # b"NAME=value" -> its C string (glibc's known_values)
-    arrays: list[tuple[ctypes.Array, int]] = []  # every array we published + its address; only the last grows
+    # Native destructors can call getenv *after* Python has finalized. ctypes-owned buffers
+    # die with the interpreter, leaving environ dangling; native allocations intentionally
+    # live until the OS reclaims the process, just like glibc's never-freed entries.
+    lines: dict[bytes, int] = {}  # b"NAME=value" -> C string address (glibc's known_values)
+    arrays: list[tuple[Any, int, int]] = []  # pointer view, address, capacity; only the last grows
     gen = [0]  # bumped by every publish, so a nested write inside an audited call forces a redo
+
+    def _allocate(size: int) -> int:
+        address = malloc(size)
+        if not address:
+            raise MemoryError("cannot allocate environment storage")
+        return address
 
     def _putenv(key, value) -> None:
         name, val = os.fsencode(key), os.fsencode(value)
@@ -382,12 +465,17 @@ def install_never_free_environ() -> None:
         sys.audit("os.putenv", name, val)
         prefix = name + b"="
         with lock:
-            if (line := lines.get(prefix + val)) is None:
-                line = lines[prefix + val] = ctypes.create_string_buffer(prefix + val)
-            entry = ctypes.addressof(line)
-            # create_string_buffer/addressof above are audited and a hook may write os.environ
-            # re-entrantly (RLock): redo the read if any write was published before ours. The loop
-            # itself makes no audited call, so a hook that writes on every event cannot spin it.
+            if (entry := lines.get(prefix + val)) is None:
+                data = prefix + val + b"\0"
+                entry = _allocate(len(data))
+                try:
+                    ctypes.memmove(entry, data, len(data))
+                except BaseException:
+                    free(entry)
+                    raise
+                lines[prefix + val] = entry
+            # An audit hook may write os.environ re-entrantly (RLock): redo the read if
+            # any write was published before ours.
             while True:
                 start = gen[0]
                 # getenv returns a pointer just past "NAME=" inside the matching entry, so the
@@ -401,24 +489,35 @@ def install_never_free_environ() -> None:
                         hit = True
                         break
                     n += 1
-                own, own_addr = arrays[-1] if arrays else (None, None)
-                grow = not hit and not (own is not None and environ.value == own_addr and n + 2 <= len(own))
+                own, own_addr, capacity = arrays[-1] if arrays else (None, None, 0)
+                grow = not hit and not (own is not None and environ.value == own_addr and n + 2 <= capacity)
                 if grow:
-                    fresh = (ctypes.c_void_p * max(2 * (n + 2), 64))(*(live[:n] if live else ()), entry)
-                    fresh_addr = ctypes.cast(fresh, ctypes.c_void_p).value  # unaudited, unlike addressof
+                    fresh_capacity = max(2 * (n + 2), 64)
+                    word_size = ctypes.sizeof(ctypes.c_void_p)
+                    fresh_addr = _allocate(fresh_capacity * word_size)
+                    try:
+                        fresh = ctypes.cast(fresh_addr, ctypes.POINTER(ctypes.c_void_p))
+                        if live:
+                            ctypes.memmove(fresh_addr, live, n * word_size)
+                        fresh[n], fresh[n + 1] = entry, None
+                    except BaseException:
+                        free(fresh_addr)
+                        raise
                 if gen[0] == start:
                     break
+                if grow:
+                    free(fresh_addr)  # it was never published
             # No audited call from here on. Plain aligned stores: a concurrent walker sees them in
             # order on x86-64 (TSO). aarch64 may reorder them, which is theoretical there and
             # matches glibc < 2.41's own plain-store publish; Python has no cheap portable fence.
             gen[0] += 1
-            if hit:
+            if hit and live is not None:
                 live[n] = entry  # replace in place, as glibc does
-            elif not grow:
+            elif not grow and own is not None:
                 own[n + 1] = None  # terminator first, so a walker never runs past the new entry
                 own[n] = entry
             else:
-                arrays.append((fresh, fresh_addr))
+                arrays.append((fresh, fresh_addr, fresh_capacity))
                 environ.value = fresh_addr
 
     def _unsetenv(key) -> None:
@@ -428,7 +527,50 @@ def install_never_free_environ() -> None:
 
     _putenv._hermes_never_free_environ = True  # type: ignore[attr-defined]
     _unsetenv._hermes_never_free_environ = True  # type: ignore[attr-defined]
-    os.putenv, os.unsetenv = _putenv, _unsetenv
+    os_mod: Any = os
+    os_mod.putenv, os_mod.unsetenv = _putenv, _unsetenv
+
+
+def _drop_zipapp_launcher_from_sys_path() -> None:
+    """Keep a Windows distlib ``.exe`` zipapp launcher off ``sys.path``.
+
+    distlib's ``t64.exe`` runs ``python.exe -I <path>\\hermes.exe``, so
+    CPython adds ``hermes.exe`` to ``sys.path`` as a zip archive. The first
+    ``importlib.metadata`` scan (e.g. ``load_post_move_modules`` during
+    ``hermes update``) then opens ``hermes.exe`` as a ``ZipFile`` inside
+    ``FastPath.__new__``'s unbounded LRU cache — holding a handle without
+    ``FILE_SHARE_DELETE`` until the process exits and blocking every in-place
+    launcher replacement (``WinError 32``), even ``.deleteme`` renames. The
+    zipapp contains only ``__main__.py`` (already executing); nothing imports
+    packages or distribution metadata from it.
+    """
+    loader = getattr(sys.modules.get("__main__"), "__loader__", None)
+    archive = getattr(loader, "archive", None)
+    if not isinstance(archive, str) or not archive.lower().endswith(".exe"):
+        return
+    target = os.path.normcase(os.path.abspath(archive))
+    removed: list[str] = []
+    kept: list[str] = []
+    for entry in sys.path:
+        if not entry:
+            kept.append(entry)
+            continue
+        same = os.path.normcase(os.path.abspath(entry)) == target
+        if not same:
+            try:
+                same = os.path.samefile(entry, archive)
+            except OSError:
+                same = False
+        if same:
+            removed.append(entry)
+        else:
+            kept.append(entry)
+    if not removed:
+        return
+    sys.path[:] = kept
+    for entry in removed:
+        sys.path_importer_cache.pop(entry, None)
+    sys.path_importer_cache.pop(archive, None)
 
 
 def harden_import_path(src_root: str | None = None) -> None:
@@ -443,6 +585,7 @@ def harden_import_path(src_root: str | None = None) -> None:
     shipped entry point), never an inherited ``HERMES_PYTHON_SRC_ROOT``: a checkout's dev
     shell exports that, and an install started from it would import the checkout's code.
     """
+    _drop_zipapp_launcher_from_sys_path()
     root = src_root or os.path.dirname(os.path.abspath(__file__))
 
     sys.path[:] = [p for p in sys.path if p not in ("", ".")]
@@ -473,6 +616,8 @@ def export_scratch_tmp_env() -> None:
 # import side effect does the right thing.
 apply_windows_utf8_bootstrap()
 enable_windows_vt()
+
+disable_cwd_executable_search()
 suppress_platform_ver_console()
 install_never_free_environ()
 
@@ -533,8 +678,11 @@ def _settle_interrupted_update() -> None:
             if recovery.restore_interrupted_pull(_root):
                 recovery.relaunch_after_restore()
         finally:
-            for name in [n for n in sys.modules if n == "hermes_cli" or n.startswith("hermes_cli.")]:
-                del sys.modules[name]
+            # Same atomic-snapshot eviction as plugins_loader._evict_modules: a comprehension
+            # walks the live dict and can race a concurrent import (#132259).
+            for name in list(sys.modules):
+                if name == "hermes_cli" or name.startswith("hermes_cli."):
+                    sys.modules.pop(name, None)
         return
     if recovery.restore_interrupted_pull(_root):
         recovery.relaunch_after_restore()
@@ -578,7 +726,7 @@ class RelaunchExit(SystemExit):
     relaunched = True
 
 
-from pm.environments import activate_dependencies, install_state_permission_message
+from pm.environments import NoCommittedEnvironment, activate_dependencies, install_state_permission_message
 from hermes_cli._early_recovery import recover_if_needed
 
 from hermes_cli._parser import command_argv
@@ -621,7 +769,14 @@ if not _pm_repair:
             print(f"hermes: {message}", file=sys.stderr)
             raise SystemExit(1) from None
         if command_argv(sys.argv[1:])[:1] != ["pm"]:
-            print(f"hermes: {exc}; run `hermes pm repair`", file=sys.stderr)
-            raise SystemExit(1) from None
+            from hermes_cli.venv_sync import unbootable_launch_exit_code
+
+            # An unprovisioned home is an INSTALL, not a repair: `pm install` is the command that
+            # provisions a home (tools, Python and the `all` extra); `pm repair` is the recovery
+            # path for a recorded environment that is damaged.
+            remedy = ("run `hermes pm install` to provision this home"
+                      if isinstance(exc, NoCommittedEnvironment) else "run `hermes pm repair`")
+            print(f"hermes: {exc}; {remedy}", file=sys.stderr)
+            raise SystemExit(unbootable_launch_exit_code(_root)) from None
 install_happy_eyeballs_socket_connect()
 export_scratch_tmp_env()

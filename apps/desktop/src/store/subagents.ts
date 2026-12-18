@@ -32,6 +32,9 @@ export interface SubagentProgress {
   inputTokens?: number
   outputTokens?: number
   toolCount?: number
+  /** Verbatim child reasoning deltas, bounded to the most recent 8 Ki UTF-16 code units. */
+  reasoning?: string
+  reasoningTruncated?: boolean
   filesRead: string[]
   filesWritten: string[]
   stream: SubagentStreamEntry[]
@@ -50,6 +53,7 @@ const TERMINAL: ReadonlySet<SubagentStatus> = new Set(['completed', 'failed', 'i
 const MAX_STREAM = 24
 const PREVIEW_MAX = 220
 const TOOL_PREVIEW_MAX = 96
+const MAX_REASONING_CHARS = 8 * 1024
 
 export const $subagentsBySession = atom<Record<string, SubagentProgress[]>>({})
 
@@ -208,6 +212,19 @@ function streamFromPayload(
   return out
 }
 
+/** The child's verbatim reasoning after one frame, bounded to its most recent window.
+ *  Reasoning keeps its own lane: the activity preview and the reply never enter it. */
+const withReasoning = (prev: SubagentProgress | undefined, eventType: string, text: string) => {
+  const delta = eventType === 'subagent.reasoning' ? text : ''
+  const combined = `${prev?.reasoning ?? ''}${delta}`
+  const truncated = prev?.reasoningTruncated === true || combined.length > MAX_REASONING_CHARS
+
+  return {
+    reasoning: truncated ? combined.slice(-MAX_REASONING_CHARS) : combined,
+    reasoningTruncated: truncated
+  }
+}
+
 function toProgress(payload: SubagentPayload, prev: SubagentProgress | undefined, eventType = ''): SubagentProgress {
   const at = Date.now()
   const status = asStatus(payload.status, eventType === 'subagent.complete')
@@ -233,6 +250,7 @@ function toProgress(payload: SubagentPayload, prev: SubagentProgress | undefined
     inputTokens: num(payload.input_tokens) ?? prev?.inputTokens,
     outputTokens: num(payload.output_tokens) ?? prev?.outputTokens,
     toolCount: num(payload.tool_count) ?? prev?.toolCount,
+    ...withReasoning(prev, eventType, str(payload.text)),
     filesRead: filesRead.length ? filesRead : (prev?.filesRead ?? []),
     filesWritten: filesWritten.length ? filesWritten : (prev?.filesWritten ?? []),
     stream,
@@ -243,24 +261,29 @@ function toProgress(payload: SubagentPayload, prev: SubagentProgress | undefined
 
 const failedDelegationId = (p: SubagentPayload) => `delegation:${str(p.delegation_id)}:${num(p.task_index) ?? 0}`
 
-/** Reconcile a scoped, race-checked snapshot without replacing stream history.
- *  `failedDelegations` are durable failed tasks the live roster no longer holds
- *  (ended, or a renderer reload dropped them): they land as terminal failed rows
- *  unless a live row already covers that task or a turn already retired it. */
-export function reconcileSubagentSnapshot(
-  sid: string,
-  children: SubagentPayload[],
-  failedDelegations: SubagentPayload[] = []
-) {
-  const map = $subagentsBySession.get()
-  const previous = getSubagentsForSession(map, sid) ?? []
-  const ids = new Set(children.map(p => str(p.subagent_id)).filter(Boolean))
-  const next = previous.filter(item => TERMINAL.has(item.status) || ids.has(item.id))
+/** A child this chat already ran, as the profile's store records it (`subagent.list`'s `stored`
+ *  rows). It carries no activity — the run is over — but it does carry the child's own session id,
+ *  the handle its panel reads the stored transcript with, and that is the only thing left once a
+ *  reload has emptied the live roster. The row lands terminal: the live roster is the single live
+ *  view of a running child, so anything only the store remembers has no live state to claim. */
+function storedProgress(payload: SubagentPayload): SubagentProgress {
+  const projected = toProgress(payload, undefined, 'subagent.complete')
+  projected.startedAt = (num(payload.started_at) ?? 0) * 1000 || projected.startedAt
+  projected.updatedAt = (num(payload.ended_at) ?? 0) * 1000 || projected.startedAt
 
+  return projected
+}
+
+/** Merge the roster's live children into `next` without replacing stream history. */
+function mergeRosterChildren(
+  next: SubagentProgress[],
+  children: SubagentPayload[],
+  retired: Set<string> | undefined
+) {
   for (const payload of children) {
     const id = str(payload.subagent_id)
 
-    if (!id || retiredSubagents.get(previous)?.has(id)) {
+    if (!id || retired?.has(id)) {
       continue
     }
 
@@ -287,7 +310,35 @@ export function reconcileSubagentSnapshot(
       next[index] = JSON.stringify(prev) === JSON.stringify(projected) ? prev : projected
     }
   }
+}
 
+/** Stored rows land terminal, and only when no live or event-fed row already covers the
+ *  child — those are the richer view of the same run, and a child a turn already
+ *  retired stays gone. */
+function mergeStoredChildren(
+  next: SubagentProgress[],
+  stored: SubagentPayload[],
+  ids: Set<string>,
+  retired: Set<string> | undefined
+) {
+  for (const payload of stored) {
+    const id = str(payload.subagent_id)
+
+    if (!id || ids.has(id) || retired?.has(id) || next.some(item => item.id === id)) {
+      continue
+    }
+
+    next.push(storedProgress(payload))
+  }
+}
+
+/** Durable failed tasks the live roster no longer holds: terminal failed rows unless
+ *  a live row already covers that task or a turn already retired it. */
+function mergeFailedDelegations(
+  next: SubagentProgress[],
+  failedDelegations: SubagentPayload[],
+  retired: Set<string> | undefined
+) {
   for (const payload of failedDelegations) {
     const id = failedDelegationId(payload)
     const delegationId = str(payload.delegation_id)
@@ -295,7 +346,7 @@ export function reconcileSubagentSnapshot(
 
     if (
       !delegationId ||
-      retiredSubagents.get(previous)?.has(id) ||
+      retired?.has(id) ||
       next.some(item => item.id === id || (item.delegationId === delegationId && item.taskIndex === taskIndex))
     ) {
       continue
@@ -312,6 +363,29 @@ export function reconcileSubagentSnapshot(
       updatedAt: at
     })
   }
+}
+
+/** Reconcile a scoped, race-checked snapshot without replacing stream history.
+ *  `failedDelegations` are durable failed tasks the live roster no longer holds
+ *  (ended, or a renderer reload dropped them): they land as terminal failed rows
+ *  unless a live row already covers that task or a turn already retired it.
+ *  `stored` are the same store's finished children — the roster forgets those the
+ *  moment they end, so this is what keeps a reloaded chat's rows openable. */
+export function reconcileSubagentSnapshot(
+  sid: string,
+  children: SubagentPayload[],
+  failedDelegations: SubagentPayload[] = [],
+  stored: SubagentPayload[] = []
+) {
+  const map = $subagentsBySession.get()
+  const previous = getSubagentsForSession(map, sid) ?? []
+  const ids = new Set(children.map(p => str(p.subagent_id)).filter(Boolean))
+  const next = previous.filter(item => TERMINAL.has(item.status) || ids.has(item.id))
+  const retired = retiredSubagents.get(previous)
+
+  mergeRosterChildren(next, children, retired)
+  mergeStoredChildren(next, stored, ids, retired)
+  mergeFailedDelegations(next, failedDelegations, retired)
 
   if (next.length !== previous.length || next.some((item, index) => item !== previous[index])) {
     setSessionSubagents(sid, previous, next)

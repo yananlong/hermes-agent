@@ -1,6 +1,13 @@
 import { useEffect, useState } from "react";
 
+import { useI18n } from "@/i18n";
 import { api } from "@/lib/api";
+import {
+  agentDisplayName,
+  capabilityHost,
+  isHostWritable,
+  storeBlockedReason,
+} from "@/lib/foreign-capability";
 import { linkedForeignAgent } from "@/lib/linked-session";
 import {
   linkedResumeBlocked as linkedResumeBlockedFor,
@@ -8,6 +15,7 @@ import {
   linkedResumeReadonly,
   type LinkedResumeCheck,
 } from "@/lib/linked-session";
+import { useForeignCapability } from "@/lib/use-foreign-capability";
 
 /**
  * Resolve one resume target's linked-session verdict for the chat pane.
@@ -61,5 +69,39 @@ export function useLinkedResume(resumeParam: string | null | undefined, profile:
     overlay: linkedResumeOverlay(check, resumeParam),
     readOnly: linkedResumeReadonly(check, resumeParam),
     agent: linkedResumeReadonly(check, resumeParam) ? (check?.agent ?? null) : null,
+  };
+}
+
+/**
+ * The chat pane's linked-session state: the resume verdict plus the host capability note and
+ * the single spawn gate. Kept out of ChatPage so its render function stays a view, not a
+ * decision table: the page only consumes `gate`, `overlay`, `readOnly`, `agent` and the notes.
+ */
+export function useLinkedChatState(
+  resumeParam: string | null | undefined,
+  profile: string | undefined
+) {
+  const linked = useLinkedResume(resumeParam, profile);
+  const agent = linked.agent;
+  const capability = useForeignCapability(Boolean(agent), profile ?? "");
+  const { t } = useI18n();
+  const unverifiedNote = linked.unverified && !agent ? t.sessions.linkedResumeUnverified : null;
+  let capabilityNote: string | null = null;
+  if (agent) {
+    const agentLabel = agentDisplayName(agent);
+    const host = capabilityHost(capability) ?? t.sessions.linkedHostUnnamed;
+    if (storeBlockedReason(capability, agent)) {
+      capabilityNote = t.sessions.linkedHostStore(agentLabel, host);
+    } else if (isHostWritable(capability, agent)) {
+      capabilityNote = t.sessions.linkedHostWritable(agentLabel);
+    }
+  }
+
+  return {
+    ...linked,
+    capabilityNote,
+    // One spawn gate: an unverified lookup fails closed just like a blocked verdict.
+    gate: linked.blocked || linked.pending,
+    unverifiedNote,
   };
 }

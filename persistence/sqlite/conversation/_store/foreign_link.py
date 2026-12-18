@@ -64,10 +64,18 @@ def is_linked_foreign_config(model_config: Any) -> bool:
     return any(config.get(flag) is True for flag in linked_foreign_config_flags())
 
 
+def linked_foreign_flag_sql(config_expr: str = "s.model_config") -> str:
+    """``(flag = 1 OR flag = 1 …)`` over the pointer flags, for a message-floor clause."""
+    return "(" + " OR ".join(
+        _sql_json_extract(config_expr, f"$.{flag}") + " = 1"
+        for flag in linked_foreign_config_flags()
+    ) + ")"
+
+
 def linked_foreign_message_count_filter(min_message_count: int) -> tuple[str, list[int]]:
     """Keep linked pointer rows visible when a list requests at least one transcript message."""
     if min_message_count == 1:
-        return f"(s.message_count >= ?{linked_foreign_message_count_disjunct()})", [min_message_count]
+        return f"(s.message_count >= ? OR {linked_foreign_flag_sql()})", [min_message_count]
     return "s.message_count >= ?", [min_message_count] if min_message_count > 0 else []
 
 

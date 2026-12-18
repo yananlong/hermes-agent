@@ -1,3 +1,4 @@
+/* oxlint-disable react/preserve-manual-memoization */
 /**
  * ChatPage — embeds `hermes --tui` inside the dashboard.
  *
@@ -80,6 +81,7 @@ import {
   shouldFollowPtyOutput,
 } from "@/lib/pty-scroll";
 import { installTerminalTouchScroll } from "@/lib/terminal-touch-scroll";
+import { installTerminalWheelScroll } from "@/lib/terminal-transcript-scroll";
 import { uploadChatImage } from "@/lib/chatImagePaste";
 import { attachChatImageDropListeners } from "@/lib/chat-image-drop";
 import { maybeReloadForLoopbackWsAuthFailure } from "@/lib/dashboard-auth-reload";
@@ -98,14 +100,7 @@ import { ptyAttachToken } from "@/lib/pty-attach-token";
 import { refitWhenTerminalFontLoads } from "@/lib/terminal-font-refit";
 import { useEmbeddedTerminalAppearance } from "@/hooks/useTerminalAppearance";
 import { generateChannelId } from "@/lib/chat-channel-id";
-import {
-  agentDisplayName,
-  capabilityHost,
-  isHostWritable,
-  storeBlockedReason,
-} from "@/lib/foreign-capability";
-import { useForeignCapability } from "@/lib/use-foreign-capability";
-import { useLinkedResume } from "@/lib/use-linked-resume";
+import { useLinkedChatState } from "@/lib/use-linked-resume";
 import { sendCopyLastCommand } from "@/lib/chat-copy-last";
 import { isUserInitiatedTerminalInput } from "@/lib/learn-handoff";
 import { useLearnHandoff } from "@/lib/use-learn-handoff";
@@ -133,6 +128,11 @@ import { SGR_MOUSE_RE } from "@/lib/pty-mouse-report";
 // Per-tab keep-alive identity (`?attach=`): lives in pty-attach-token.ts so a
 // second tab — including a Chrome "Duplicate tab" — gets its own PTY instead of
 // taking over this one. See #115304.
+
+/** BYOT chats attach to an external terminal, so their embedded resume target is ignored. */
+function embeddedResumeFor(byotParam: string | null, resumeParam: string | null): string | null {
+  return byotParam ? null : resumeParam
+}
 
 export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
   const hostRef = useRef<HTMLDivElement | null>(null);
@@ -357,7 +357,7 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
   // treat the current resume target as part of the PTY identity and rebuild the
   // terminal session when it changes.
   const embeddedResume = searchParams.get("resume");
-  const resumeParam = byotParam ? null : embeddedResume;
+  const resumeParam = embeddedResumeFor(byotParam, embeddedResume);
   // Profile-scoped chat: spawn the PTY under the globally selected
   // management profile. Changing it remounts the terminal (key below /
   // effect dep) so the user explicitly starts a fresh scoped session.
@@ -371,43 +371,18 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
   const externalChannel = useMemo(() => generateChannelId(byotParam ?? ""), [byotParam]);
   const channel = byotParam ? externalChannel : embeddedChannel;
   const learnHandoff = useLearnHandoff(isActive, channel);
-  // Linked foreign sessions (Codex / Claude / Mistral pointer rows) must never
-  // be spawned into a PTY here: the native tool owns their transcript, so a
-  // `?resume=<linked id>` target has nothing for a terminal to attach to. The
-  // check is a SINGLE-SESSION lookup (`GET /api/sessions/{id}`, which now
-  // stamps the same `*_linked` markers as the list), not the paged list — a
-  // linked row outside the first page, or any list error, used to read as an
-  // ordinary session and could still be resumed into a PTY.
-  //
-  // The answer is TRI-STATE and fails CLOSED: `verified` is only true when the
-  // gateway answered for this exact id. A 404 is definitive (no such stored
-  // row, so it cannot be a pointer → the ordinary resume path stays
-  // available); any other failure means we cannot prove the row is not a
-  // pointer, so no terminal is spawned for it.
-  const linked = useLinkedResume(resumeParam, scopedProfile);
-  const { blocked: linkedResumeBlocked } = linked;
+  const linked = useLinkedChatState(resumeParam, scopedProfile);
   const resumeOverlay = linked.overlay;
   const linkedResumeReadOnly = linked.readOnly;
   const linkedAgent = linked.agent;
-  const linkedResumeUnverifiedNote =
-    linked.unverified && !linkedAgent ? t.sessions.linkedResumeUnverified : null;
-  const linkedCapability = useForeignCapability(Boolean(linkedAgent), scopedProfile);
-  let linkedCapabilityNote: string | null = null;
-  if (linkedAgent) {
-    const linkedAgentLabel = agentDisplayName(linkedAgent);
-    const linkedHost = capabilityHost(linkedCapability) ?? t.sessions.linkedHostUnnamed;
-    if (storeBlockedReason(linkedCapability, linkedAgent)) {
-      linkedCapabilityNote = t.sessions.linkedHostStore(linkedAgentLabel, linkedHost);
-    } else if (isHostWritable(linkedCapability, linkedAgent)) {
-      linkedCapabilityNote = t.sessions.linkedHostWritable(linkedAgentLabel);
-    }
-  }
+  const linkedResumeUnverifiedNote = linked.unverifiedNote;
+  const linkedCapabilityNote = linked.capabilityNote;
   const titleScope = `${channel}\0${reconnectNonce}`;
   const sessionTitle =
     sessionTitleState.scope === titleScope ? sessionTitleState.title : null;
   const handleSessionTitleChange = useCallback(
     (title: string | null) => setSessionTitleState({ scope: titleScope, title }),
-    [titleScope],
+      [titleScope],
   );
 
   useLayoutEffect(() => {
@@ -547,8 +522,8 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
     // A linked foreign row (Codex / Claude / Mistral pointer) DOES open here: the embedded TUI is a
     // canonical client that pages its native transcript and appends new turns to the same thread.
     // What must still wait is an UNANSWERED lookup — spawning a PTY for a row we cannot vouch for is
-    // the bug this gate exists for, and a failed lookup stays refused (see linkedResumeBlocked).
-    if (linkedResumeBlocked || linked.pending) return;
+    // the bug this gate exists for, and a failed lookup stays refused (see linked.gate).
+    if (linked.gate) return;
 
     const host = hostRef.current;
     if (!host) return;
@@ -816,21 +791,10 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
     fitRef.current = fit;
     term.loadAddon(fit);
 
-    // Dashboard chat should scroll the browser-side transcript, not send
-    // mouse-wheel protocol bytes through the PTY.
-    term.attachCustomWheelEventHandler((ev) => {
-      const delta = ev.deltaY;
-      if (!delta) {
-        return false;
-      }
-
-      const step = Math.max(1, Math.round(Math.abs(delta) / 50));
-      term.scrollLines(delta > 0 ? step : -step);
-
-      ev.preventDefault();
-      ev.stopPropagation();
-      return false;
-    });
+    // The dashboard hosts the real Ink TUI in this PTY. Route wheel/touch
+    // scrolling through its transcript viewport so linked-history paging can
+    // run at Ink's viewport edge instead of moving xterm's output buffer.
+    installTerminalWheelScroll(term);
     const cleanupTouchScroll = installTerminalTouchScroll(host, term);
 
     const unicode11 = new Unicode11Addon();
@@ -1653,8 +1617,7 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
     byotParam,
     scopedProfile,
     reconnectNonce,
-    linkedResumeBlocked,
-    linked.pending,
+    linked.gate,
   ]);
 
   // NS-434 follow-up: attach the visualViewport keyboard-inset listeners
