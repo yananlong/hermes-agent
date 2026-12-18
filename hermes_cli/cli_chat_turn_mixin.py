@@ -18,7 +18,7 @@ from functools import cached_property
 from pathlib import Path
 from rich import box as rich_box
 from rich.panel import Panel
-from typing import Optional
+from typing import Any, Optional
 
 from agent.i18n import t
 
@@ -56,6 +56,10 @@ class CLIChatTurnMixin:
     """chat() and its per-turn phase helpers."""
 
     session_id: str
+    # Set by CLIAgentSetupMixin on the host class: the run's AIAgent (or a gateway agent), None
+    # before the first build. This mixin only reads it, dynamically on paths that may run on a
+    # partially built CLI.
+    agent: Any
 
     # Last completed turn's raw agent result. chat() returns only the rendered
     # response string, so one-shot callers that must map an outcome onto a

@@ -591,7 +591,6 @@ def _truncate_history_for_submit(rid, sid, session, params, requested_rebind_ids
     """Rewind/regenerate cut under ``history_lock``: ``(err, survivor_fields)``; the fields
     are the client rowId-rebind payload."""
     history = _history_without_ephemeral_scaffolding(session.get("history", []))
-    history = _history_without_ephemeral_scaffolding(session.get("history", []))
     if (admission_error := _truncation_admission(rid, sid, session, params, history)) is not None:
         return admission_error, {}
     resolved = _resolve_truncation_ordinal(rid, sid, session, params, history)
