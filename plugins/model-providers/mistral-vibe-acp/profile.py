@@ -11,6 +11,7 @@ from providers.base import ProviderProfile
 from .client import VibeACPClient
 
 DEFAULT_COMMAND = str(Path(__file__).with_name("vibe-acp-local"))
+GLM_5_4_MODEL = "zai-glm-5-4"
 _LOG = logging.getLogger(__name__)
 
 
@@ -51,11 +52,21 @@ class VibeACPProfile(ProviderProfile):
             return {}, {"reasoning_effort": "none"}
         return {}, ({"reasoning_effort": effort} if effort else {})
 
+    def get_model_context_length(self, model: str) -> int | None:
+        return 1_048_576 if model == GLM_5_4_MODEL else None
+
+    def supported_reasoning_efforts(self, model: str | None) -> tuple[str, ...] | None:
+        if model == GLM_5_4_MODEL:
+            return ("low", "high", "max")
+        return None
+
     def fetch_models(self, **_kwargs: Any) -> list[str] | None:
         """Read the exact model aliases Vibe offers over ACP; this does no inference."""
         try:
             models = VibeACPClient().list_models(timeout_seconds=30.0)
-            return models or None
+            if not models:
+                return [GLM_5_4_MODEL]
+            return list(dict.fromkeys([*models, GLM_5_4_MODEL]))
         except Exception:  # health: allow BLE001 -- a catalog probe failure returns None; the traceback is logged below
             _LOG.debug("Could not read the Vibe ACP model list", exc_info=True)
             return None

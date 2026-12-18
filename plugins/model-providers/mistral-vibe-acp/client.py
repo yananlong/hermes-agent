@@ -17,11 +17,14 @@ from .wire import normalized_messages, normalized_tools, result_to_openai, tool_
 
 _METHOD = "_hermes/v1/complete"
 _DEFAULT_TIMEOUT_SECONDS = 900.0
+_GLM_5_4_MODEL = "zai-glm-5-4"
+_GLM_5_4_VIBE_HOME = "mistral-vibe-api-acp"
 
 
 class _CallState:
-    def __init__(self, stream: LiveStream | None) -> None:
+    def __init__(self, stream: LiveStream | None, requested_model: str) -> None:
         self.stream = stream
+        self.requested_model = requested_model
         self.process: subprocess.Popen[str] | None = None
         self.cancelled = threading.Event()
         self.lock = threading.Lock()
@@ -43,11 +46,33 @@ class _CallState:
             ACPClient._terminate_process(process)
 
 
+def _hermes_home() -> Path:
+    # A multiplexed gateway binds a profile home in Hermes' request context while the
+    # process environment still names its launch profile. Resolve credentials and Vibe
+    # configuration from the bound request home without mutating that shared environment.
+    from hermes_constants import get_hermes_home
+
+    return Path(get_hermes_home()).expanduser().resolve()
+
+
 def _vibe_home() -> Path:
     return Path(os.environ.get("VIBE_HOME") or (Path.home() / ".vibe")).expanduser().resolve()
 
 
-def _child_environment() -> dict[str, str]:
+def _api_vibe_home(hermes_home: Path | None = None) -> Path:
+    home = (hermes_home or _hermes_home()) / "plugin-data" / _GLM_5_4_VIBE_HOME
+    if home.is_symlink() or not home.is_dir():
+        raise RuntimeError("GLM 5.4's private Vibe home is missing or is a symbolic link.")
+    if os.stat(home).st_mode & 0o077:
+        raise RuntimeError("GLM 5.4's private Vibe home must not be accessible to group or other users.")
+    for name in ("config.toml", "trusted_folders.toml"):
+        path = home / name
+        if path.is_symlink() or not path.is_file() or os.stat(path).st_mode & 0o077:
+            raise RuntimeError(f"GLM 5.4's private Vibe home is missing a private {name}.")
+    return home.resolve()
+
+
+def _child_environment(*, api_model_route: bool = False) -> dict[str, str]:
     """Pass only runtime plumbing and Vibe-owned auth selectors; never Hermes API keys."""
     allowed = {
         "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE",
@@ -64,7 +89,13 @@ def _child_environment() -> dict[str, str]:
     }
     env = {key: value for key, value in os.environ.items() if key in allowed}
     env.setdefault("HOME", str(Path.home()))
-    env["VIBE_HOME"] = str(_vibe_home())
+    if api_model_route:
+        home = _hermes_home()
+        env["HERMES_HOME"] = str(home)
+        env["VIBE_HOME"] = str(_api_vibe_home(home))
+        env["HERMES_VIBE_API_KEY_ROUTE"] = "glm54"
+    else:
+        env["VIBE_HOME"] = str(_vibe_home())
     # Structured requests never enter Vibe's agent/tool/MCP/connector loop.
     env.update({
         "VIBE_DEFAULT_AGENT": "ask",
@@ -138,6 +169,12 @@ class VibeACPClient(ACPClient):
         command = self._acp_command
         if not command:
             raise RuntimeError("Vibe ACP structured launcher is not configured.")
+        stack = getattr(self._spawn_state, "stack", ())
+        state = stack[-1] if stack else None
+        api_model_route = state is not None and state.requested_model == _GLM_5_4_MODEL
+        if api_model_route:
+            command = str(Path(__file__).with_name("vibe-api-acp-local"))
+        env = _child_environment(api_model_route=api_model_route)
         try:
             from hermes_cli._subprocess_compat import windows_hide_flags
 
@@ -151,7 +188,7 @@ class VibeACPClient(ACPClient):
                 errors="replace",
                 bufsize=1,
                 cwd=self._acp_cwd,
-                env=_child_environment(),
+                env=env,
                 creationflags=windows_hide_flags(),
             )
         except FileNotFoundError as exc:
@@ -166,7 +203,6 @@ class VibeACPClient(ACPClient):
         with self._active_process_lock:
             self._active_processes.add(proc)
             self.is_closed = False
-        state = getattr(self._spawn_state, "current", None)
         if state is not None:
             state.attach(proc)
         return proc
@@ -286,8 +322,12 @@ class VibeACPClient(ACPClient):
         normalized_messages(messages)
         validated_tools = normalized_tools(tools)
         tool_choice_to_mistral(tool_choice, validated_tools)
-        state = _CallState(stream)
-        self._spawn_state.current = state
+        state = _CallState(stream, requested_model)
+        stack = getattr(self._spawn_state, "stack", None)
+        if stack is None:
+            stack = []
+            self._spawn_state.stack = stack
+        stack.append(state)
         try:
             with self._session(timeout_seconds, allow_file_requests=False) as (session, request):
                 active_model = self._select_model(request, session, requested_model)
@@ -321,7 +361,13 @@ class VibeACPClient(ACPClient):
                     )
                 return _response_from_wire(result, active_model)
         finally:
-            self._spawn_state.current = None
+            if stack and stack[-1] is state:
+                stack.pop()
+            else:  # keep a nested/re-entrant request from disturbing its caller's route
+                try:
+                    stack.remove(state)
+                except ValueError:
+                    pass
             if stream is not None:
                 stream.detach()
 

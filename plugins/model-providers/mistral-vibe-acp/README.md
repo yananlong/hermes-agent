@@ -19,16 +19,10 @@ Hermes v1 already carries the `ACPClient.initialize_params` hook (`agent/acp_cli
 the v1 ACP capability-hook change). `patches/hermes-core-acp-hook.patch` is kept for older Hermes
 checkouts that predate it; do not apply it to v1.
 
-This provider is an out-of-tree model-provider plugin: keep it outside the Hermes source tree.
-Install it from this repository, or copy the directory into
-`$HERMES_HOME/plugins/model-providers/mistral-vibe-acp/` (the discovery path for user model
-providers) and restart or reload plugins.
-
-```sh
-hermes plugins install <owner>/hermes-mistral-vibe-acp
-# or, from a checkout of this repository:
-cp -R . "$HERMES_HOME/plugins/model-providers/mistral-vibe-acp"
-```
+This provider is an out-of-tree model-provider plugin. Until it has a standalone repository, its
+source is maintained on a separate branch of the Hermes fork and is not part of Hermes core. The
+[Hermes integration guide](https://github.com/yananlong/hermes-agent/blob/pr/v1-on-main-health/apps/docs/content/en/integrations/mistral-vibe-acp.md)
+provides the installation command with an immutable commit. Restart or reload plugins after installing.
 
 The packaged `vibe-acp-local` launcher finds the Python interpreter from the installed `vibe-acp` entrypoint and starts the reviewed adapter with `-I`. Vibe's native Python packages stay in that subprocess; they are not required in Hermes's Python environment. If Vibe is installed outside `PATH`, set `VIBE_ACP_BINARY` to the `vibe-acp` entrypoint. If its shebang does not identify the right interpreter, set `VIBE_ACP_PYTHON` to Vibe's Python executable. `VIBE_ACP_LOCAL_COMMAND` can point at a replacement launcher that implements the same extension.
 
@@ -64,18 +58,68 @@ chunk is a protocol anomaly and is refused.
 ## Isolation and limitations
 
 - The launcher is tied to an empty scratch workspace and does not advertise ACP filesystem, terminal, or MCP client capabilities. Requests from Vibe for any ACP client tool are rejected. Vibe prompt execution is disabled, and the child environment disables Vibe tools, MCP, connectors, plugins, remote plugins, and telemetry.
-- Hermes API credentials and inherited `MISTRAL_API_KEY` shell values are not forwarded to the Vibe process. Vibe authenticates from its `VIBE_HOME/.env`, keyring, or the retained Vibe OIDC settings; run `vibe --setup` against the same `VIBE_HOME` used by Hermes. Vibe may maintain its own session and authentication state in that home.
+- Hermes API credentials and inherited `MISTRAL_API_KEY` shell values are not forwarded to ordinary Vibe requests. Vibe authenticates existing subscription models from its normal `VIBE_HOME/.env`, keyring, or retained Vibe OIDC settings. The exact `zai-glm-5-4` model uses a separate private `VIBE_HOME` at `$HERMES_HOME/plugin-data/mistral-vibe-api-acp`, its declared model config, and the configured `HERMES_CUSTOM_API_MISTRAL_AI_API_KEY` read from `$HERMES_HOME/.env` by `vibe-api-acp-local`. The API key is injected into that one child process only; it is not copied into plugin files or global environment. Keep both Vibe homes separate.
 - Every Hermes completion uses a fresh ACP process and session. Streaming cancellation terminates only that request's child. There is no fallback to stock Vibe prompting or an HTTP client.
 - **Billing is uncertain.** This adapter bypasses Vibe's agent turn while using its authenticated Unified Harness completion backend. Hermes usage values are provider response usage, not evidence of which Mistral account or allowance was charged. Verify billing with Mistral before relying on a specific subscription bucket.
 
 No paid inference is needed for the automated tests. A real provider call uses the configured Vibe account.
 
-## Development
+### GLM 5.4 API route
 
-Run the provider tests from a Hermes v1 checkout, replacing the path with this plugin directory:
+The `zai-glm-5-4` entry appears under **Mistral Vibe (structured ACP)**. It uses the Mistral API
+credential stored in the selected Hermes profile's `.env` as
+`HERMES_CUSTOM_API_MISTRAL_AI_API_KEY`. Configure that credential through Hermes on each machine;
+do not copy it into the plugin or the Vibe configuration. The `.env` file must be owned by the user
+and have no group or other access.
+
+The GLM 5.4 route also needs its own private Vibe configuration in each Hermes profile. The
+following creates it under the current `HERMES_HOME`, or under `~/.hermes` when that is unset.
+It refuses to overwrite either configuration file:
 
 ```sh
-scripts/run_tests.sh /path/to/hermes-mistral-vibe-acp/tests/test_mistral_vibe_structured_acp.py
+( set -eu
+hermes_profile="${HERMES_HOME:-$HOME/.hermes}"
+vibe_api_home="$hermes_profile/plugin-data/mistral-vibe-api-acp"
+if [ -L "$vibe_api_home" ]; then
+  printf '%s\n' "Vibe API configuration directory must not be a symbolic link." >&2
+  exit 1
+fi
+install -d -m 700 "$vibe_api_home"
+if [ -e "$vibe_api_home/config.toml" ] || [ -L "$vibe_api_home/config.toml" ] ||
+   [ -e "$vibe_api_home/trusted_folders.toml" ] || [ -L "$vibe_api_home/trusted_folders.toml" ]; then
+  printf '%s\n' "Vibe API configuration already exists; leaving it unchanged." >&2
+  exit 1
+fi
+umask 077
+cat > "$vibe_api_home/config.toml" <<'TOML'
+active_model = "zai-glm-5-4"
+enable_builtin_models = false
+enable_model_catalog = false
+
+[[models]]
+name = "zai-glm-5-4"
+provider = "mistral"
+alias = "zai-glm-5-4"
+max_context_length = 1048576
+thinking = "high"
+thinking_levels = ["low", "high", "max"]
+TOML
+printf 'trusted = []\nuntrusted = []\n' > "$vibe_api_home/trusted_folders.toml"
+)
+```
+
+Create this configuration separately for each profile that uses the API route. Other Vibe models
+continue to use their ordinary Vibe home and credentials.
+
+## Development
+
+The provider branch keeps its tests in the fork's top-level `tests/` directory. To test the
+package against a Hermes v1 checkout, first copy the plugin directory and the two
+`test_mistral_vibe_*.py` files into a separate temporary directory, with the tests in its `tests/`
+subdirectory. Then run from the Hermes checkout:
+
+```sh
+scripts/run_tests.sh /path/to/hermes_vibe_acp/tests/test_mistral_vibe_structured_acp.py /path/to/hermes_vibe_acp/tests/test_mistral_vibe_glm54_route.py
 ```
 
 When Vibe is on `PATH`, a test starts its real ACP subprocess with a fake backend and verifies that
