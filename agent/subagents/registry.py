@@ -269,6 +269,25 @@ def _resolve_session_lineage(session_id: Optional[str], parent_agent: Any) -> st
     except Exception:
         return sid
 
+
+def _owns_subagent_record_by_session(record: dict[str, Any], session_ids: Any) -> bool:
+    """True when one of *session_ids* (a conversation's stored id and its compression lineage)
+    owns this record — the READ-ONLY tier: it needs neither the live agent that spawned the child
+    nor the session record that commissioned it.
+
+    A background child outlives the turn that spawned it, and the parent's session record is
+    rebuilt under the same conversation on every reconnect, resume, renderer reload and idle
+    agent eviction: the record it was spawned from is gone, the spawning agent is gone (or is not
+    the one the rebuilt record carries), and only the frozen durable owner id it stamped at spawn
+    still names its conversation. Listing follows that id; control (steer / interrupt / tail)
+    stays on the exact generation authority.
+    """
+    owners: set[str] = set(record.get("ancestor_owner_session_ids") or ())
+    owners.add(str(record.get("owner_agent_session_id") or ""))
+    owners.discard("")
+    return bool(owners) and bool(owners & set(session_ids))
+
+
 def _owns_subagent_record(record: dict[str, Any], parent_agent: Any) -> bool:
     """True when *parent_agent*'s conversation owns this live-child record.
 
