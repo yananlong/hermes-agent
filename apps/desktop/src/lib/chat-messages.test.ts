@@ -14,6 +14,7 @@ import {
   preserveLocalAssistantErrors,
   reasoningPart,
   renderMediaTags,
+  replaceReasoningPart,
   restorePendingClarifyToolCall,
   sealOpenToolParts,
   stripPendingClarifyProjectionForCache,
@@ -780,24 +781,26 @@ describe('renderMediaTags', () => {
 })
 
 describe('interleaved reasoning/text boundaries', () => {
-  it('preserves text → reasoning → text as three ordered activities', () => {
+  it('draws a step that fed text, reasoning and text as its thought above one text', () => {
     let parts: ChatMessagePart[] = appendAssistantTextPart([], 'Let me ', 1)
     parts = appendReasoningPart(parts, 'checking the file...', 2)
     parts = appendAssistantTextPart(parts, 'verify the full file is correct:', 3)
 
-    expect(parts.map(p => p.type)).toEqual(['text', 'reasoning', 'text'])
-    expect(parts.map(p => p.timestamp)).toEqual([1, 2, 3])
-    expect(parts.map(p => p.completedAt)).toEqual([2, 3, undefined])
+    expect(parts.map(p => p.type)).toEqual(['reasoning', 'text'])
+    expect(parts.map(p => p.timestamp)).toEqual([2, 1])
+    expect((parts[0] as { text: string }).text).toBe('checking the file...')
+    expect((parts[1] as { text: string }).text).toBe('Let me verify the full file is correct:')
   })
 
-  it('preserves reasoning → text → reasoning as three ordered activities', () => {
+  it("extends the step's own thought when reasoning resumes after its text", () => {
     let parts: ChatMessagePart[] = appendReasoningPart([], 'first thought ', 1)
     parts = appendAssistantTextPart(parts, 'Working on it.', 2)
     parts = appendReasoningPart(parts, 'second thought', 3)
 
-    expect(parts.map(p => p.type)).toEqual(['reasoning', 'text', 'reasoning'])
-    expect(parts.map(p => p.timestamp)).toEqual([1, 2, 3])
-    expect(parts.map(p => p.completedAt)).toEqual([2, 3, undefined])
+    expect(parts.map(p => p.type)).toEqual(['reasoning', 'text'])
+    expect(parts.map(p => p.timestamp)).toEqual([1, 2])
+    expect((parts[0] as { text: string }).text).toBe('first thought second thought')
+    expect((parts[1] as { text: string }).text).toBe('Working on it.')
   })
 
   it('starts a fresh text part after a tool call (segment boundary)', () => {
@@ -820,6 +823,102 @@ describe('interleaved reasoning/text boundaries', () => {
     expect(parts.map(p => p.type)).toEqual(['reasoning', 'tool-call', 'reasoning'])
     expect((parts[0] as { text: string }).text).toBe('before tool')
     expect((parts[2] as { text: string }).text).toBe('after tool')
+  })
+})
+
+describe("live reasoning stays above its step's text", () => {
+  const drawn = (parts: ChatMessagePart[]) => parts.map(part => [part.type, 'text' in part ? part.text : ''] as const)
+
+  it("keeps the completion frame's reasoning tail above the sentence it finishes", () => {
+    // The Vibe adapter holds the last reasoning piece and the rest of the text back until
+    // the response completes, so the tail arrives after the message's first words.
+    let parts: ChatMessagePart[] = appendReasoningPart([], 'I should read the thread first, then find its fil', 1)
+    parts = appendAssistantTextPart(parts, "I'll read", 2)
+    parts = appendReasoningPart(parts, 'e.', 3)
+    parts = appendAssistantTextPart(parts, ' that Codex thread to see what the cleanup is doing.', 4)
+
+    expect(drawn(parts)).toEqual([
+      ['reasoning', 'I should read the thread first, then find its file.'],
+      ['text', "I'll read that Codex thread to see what the cleanup is doing."]
+    ])
+  })
+
+  it('draws the same parts a reloaded message of that turn is built with', () => {
+    let parts: ChatMessagePart[] = appendReasoningPart([], 'I should read the thread first, then find its fil', 1)
+    parts = appendAssistantTextPart(parts, "I'll read", 2)
+    parts = appendReasoningPart(parts, 'e.', 3)
+    parts = appendAssistantTextPart(parts, ' that Codex thread to see what the cleanup is doing.', 4)
+
+    const [reloaded] = toChatMessages([
+      {
+        content: "I'll read that Codex thread to see what the cleanup is doing.",
+        reasoning: 'I should read the thread first, then find its file.',
+        role: 'assistant',
+        timestamp: 1
+      }
+    ])
+
+    expect(drawn(parts)).toEqual(drawn(reloaded.parts))
+  })
+
+  it('starts the thought above text that arrived first', () => {
+    let parts: ChatMessagePart[] = appendAssistantTextPart([], 'The answer.', 1)
+    parts = appendReasoningPart(parts, 'A thought that arrived late.', 2)
+
+    expect(drawn(parts)).toEqual([
+      ['reasoning', 'A thought that arrived late.'],
+      ['text', 'The answer.']
+    ])
+  })
+
+  it("keeps each step's reasoning above its own text, below the tool that separates them", () => {
+    let parts: ChatMessagePart[] = appendReasoningPart([], 'Read the file first. ', 1)
+    parts = appendAssistantTextPart(parts, 'Checking the file.', 2)
+    parts = upsertToolPart(parts, { name: 'read_file', tool_id: 'tc-1' }, 'running', 3)
+    parts = appendReasoningPart(parts, 'Now I know its shape. ', 4)
+    parts = appendAssistantTextPart(parts, 'The file is fine.', 5)
+
+    expect(drawn(parts)).toEqual([
+      ['reasoning', 'Read the file first. '],
+      ['text', 'Checking the file.'],
+      ['tool-call', ''],
+      ['reasoning', 'Now I know its shape. '],
+      ['text', 'The file is fine.']
+    ])
+  })
+
+  it('puts a replaced reasoning block above text that already streamed', () => {
+    // A non-streaming provider delivers its whole reasoning block at completion, after the
+    // answer's first words: it is still that answer's thought, drawn above it.
+    let parts: ChatMessagePart[] = appendAssistantTextPart([], 'The answer.', 1)
+    parts = replaceReasoningPart(parts, 'The whole thought.', 2)
+
+    expect(drawn(parts)).toEqual([
+      ['reasoning', 'The whole thought.'],
+      ['text', 'The answer.']
+    ])
+  })
+
+  it("replaces the step's thought where it stands, and repaints nothing for a repeat", () => {
+    let parts: ChatMessagePart[] = appendReasoningPart([], 'partial', 1)
+    parts = appendAssistantTextPart(parts, 'The answer.', 2)
+    parts = replaceReasoningPart(parts, 'The whole thought.', 3)
+
+    expect(drawn(parts)).toEqual([
+      ['reasoning', 'The whole thought.'],
+      ['text', 'The answer.']
+    ])
+    expect(replaceReasoningPart(parts, 'The whole thought.', 4)).toBe(parts)
+  })
+
+  it("keeps today's ordinary shape: one thought, then one text", () => {
+    let parts: ChatMessagePart[] = appendReasoningPart([], 'Thinking it over. ', 1)
+    parts = appendAssistantTextPart(parts, 'Done.', 2)
+
+    expect(drawn(parts)).toEqual([
+      ['reasoning', 'Thinking it over. '],
+      ['text', 'Done.']
+    ])
   })
 })
 
@@ -1448,15 +1547,18 @@ describe('upsertToolPart', () => {
 })
 
 describe('mergeFinalAssistantText', () => {
-  it('keeps confirmed text-reasoning-text boundaries in the final response', () => {
-    let parts: ChatMessagePart[] = appendAssistantTextPart([], 'First. ', 1)
-    parts = appendReasoningPart(parts, 'Think.', 2)
-    parts = appendAssistantTextPart(parts, 'Last.', 3)
+  it('keeps the confirmed thought above the text its final restates', () => {
+    let parts: ChatMessagePart[] = appendReasoningPart([], 'Think. ', 1)
+    parts = appendAssistantTextPart(parts, 'First. ', 2)
+    parts = appendReasoningPart(parts, 'More.', 3)
+    parts = appendAssistantTextPart(parts, 'Last.', 4)
 
-    const result = mergeFinalAssistantText(parts, 'First. Last.', 4)
+    const result = mergeFinalAssistantText(parts, 'First. Last.', 5)
 
-    expect(result.map(part => part.type)).toEqual(['text', 'reasoning', 'text'])
-    expect(result.map(part => part.timestamp)).toEqual([1, 2, 3])
+    expect(result.map(part => part.type)).toEqual(['reasoning', 'text'])
+    expect(result.map(part => part.timestamp)).toEqual([1, 2])
+    expect((result[0] as { text: string }).text).toBe('Think. More.')
+    expect((result[1] as { text: string }).text).toBe('First. Last.')
   })
 
   it('timestamps completion-only text when no streamed text preceded it', () => {
