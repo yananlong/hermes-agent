@@ -12,6 +12,9 @@ import { composer, coreAppEnv, REPO_ROOT, webappLaunchLink, withWebapp } from '.
 const LONG_TITLE = 'Hermes v1 integration follow up with a deliberately long title'
 const PRIMARY_SESSION = 'e2e-pane-primary'
 const SECONDARY_SESSION = 'e2e-pane-secondary'
+// The chat pane's floor is CHAT_PANE_MIN_WIDTH (`min(16rem, 22vw)`, src/app/chat/pane-mirror.ts):
+// 256px at the 16px root, and the 22vw side of it only falls under 16rem in a window below about
+// 1164px. This spec runs at 1280px (the context below), so the floor here is the full 256px.
 const CHAT_MIN_WIDTH = 256
 
 function seedSessions(sandbox: Parameters<typeof coreAppEnv>[0]): void {

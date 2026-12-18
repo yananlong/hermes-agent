@@ -14,6 +14,10 @@ import { TreeSplit } from './tree-split'
 // A page split above or below the chat nests the chat in a column SECTION. The
 // section had no floor of its own, so the pages beside it squeezed the chat
 // to nothing. The section must carry its children's floors.
+//
+// jsdom lays nothing out and only reduces a min-width whose terms share a unit, so the
+// observable here is the floor EXPRESSION the app writes: the largest of the section's
+// children across its orientation, the sum along it — with the chat's own floor inside it.
 
 beforeAll(() => {
   stubResizeObserver()
@@ -76,7 +80,7 @@ describe('a section nested across the row', () => {
       )
     )
 
-    expect(sectionWrapper('col')?.style.minWidth).toBe('calc(22rem)')
+    expect(sectionWrapper('col')?.style.minWidth).toBe(`max(22rem, ${CHAT_PANE_MIN_WIDTH})`)
   })
 
   it('floors a row nested in that column at the sum of its panes', () => {
@@ -97,7 +101,9 @@ describe('a section nested across the row', () => {
       )
     )
 
-    expect(sectionWrapper('col')?.style.minWidth).toBe('calc(38rem)')
+    // The inner row's floor is the sum of its panes; the section then takes the largest of that
+    // row and the page below it (22rem).
+    expect(sectionWrapper('col')?.style.minWidth).toBe(`max(calc(${CHAT_PANE_MIN_WIDTH} + 22rem), 22rem)`)
   })
 
   it('counts a minimized zone as its strip, not its panes', () => {
@@ -121,6 +127,7 @@ describe('a section nested across the row', () => {
       )
     )
 
-    expect(sectionWrapper('col')?.style.minWidth).toBe('calc(16rem)')
+    // Two collapsed zones are their 28px strips (1.75rem each), so the chat's floor leads.
+    expect(sectionWrapper('col')?.style.minWidth).toBe(`max(calc(1.75rem + 1.75rem), ${CHAT_PANE_MIN_WIDTH})`)
   })
 })

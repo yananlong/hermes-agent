@@ -21,8 +21,10 @@ import type { MenuKit } from '@/components/ui/actions-menu'
 import { registry } from '@/contrib/registry'
 import type { TileDock } from '@/store/session-states'
 
-/** Primary and mirrored chat panes share one content floor at every viewport size. */
-export const CHAT_PANE_MIN_WIDTH = '16rem'
+/** One content floor for primary and mirrored chat panes: 16rem (256px) once the window is
+ *  wide, capped at 22vw so a narrow window never inherits a floor higher than the 22vw the
+ *  main chat pane had before — the row cannot scroll, so an oversized floor just clips. */
+export const CHAT_PANE_MIN_WIDTH = 'min(16rem, 22vw)'
 
 interface DockHint {
   before: null | string | undefined
