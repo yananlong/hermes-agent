@@ -828,47 +828,36 @@ describe('interleaved reasoning/text boundaries', () => {
 
 describe("live reasoning stays above its step's text", () => {
   const drawn = (parts: ChatMessagePart[]) => parts.map(part => [part.type, 'text' in part ? part.text : ''] as const)
-
-  it("keeps the completion frame's reasoning tail above the sentence it finishes", () => {
-    // The Vibe adapter holds the last reasoning piece and the rest of the text back until
-    // the response completes, so the tail arrives after the message's first words.
-    let parts: ChatMessagePart[] = appendReasoningPart([], 'I should read the thread first, then find its fil', 1)
+  // The Vibe adapter holds the last reasoning piece, and the rest of the text, back until the
+  // response completes, so the tail arrives after the message's first words.
+  const completionTail = (): ChatMessagePart[] => {
+    let parts = appendReasoningPart([], 'I should read the thread first, then find its fil', 1)
     parts = appendAssistantTextPart(parts, "I'll read", 2)
     parts = appendReasoningPart(parts, 'e.', 3)
-    parts = appendAssistantTextPart(parts, ' that Codex thread to see what the cleanup is doing.', 4)
+    return appendAssistantTextPart(parts, ' that Codex thread to see what the cleanup is doing.', 4)
+  }
 
-    expect(drawn(parts)).toEqual([
+  it("keeps the completion frame's reasoning tail above the sentence it finishes", () => {
+    expect(drawn(completionTail())).toEqual([
       ['reasoning', 'I should read the thread first, then find its file.'],
       ['text', "I'll read that Codex thread to see what the cleanup is doing."]
     ])
   })
 
   it('draws the same parts a reloaded message of that turn is built with', () => {
-    let parts: ChatMessagePart[] = appendReasoningPart([], 'I should read the thread first, then find its fil', 1)
-    parts = appendAssistantTextPart(parts, "I'll read", 2)
-    parts = appendReasoningPart(parts, 'e.', 3)
-    parts = appendAssistantTextPart(parts, ' that Codex thread to see what the cleanup is doing.', 4)
+    const [reloaded] = toChatMessages([{
+      content: "I'll read that Codex thread to see what the cleanup is doing.", role: 'assistant',
+      reasoning: 'I should read the thread first, then find its file.', timestamp: 1
+    }])
 
-    const [reloaded] = toChatMessages([
-      {
-        content: "I'll read that Codex thread to see what the cleanup is doing.",
-        reasoning: 'I should read the thread first, then find its file.',
-        role: 'assistant',
-        timestamp: 1
-      }
-    ])
-
-    expect(drawn(parts)).toEqual(drawn(reloaded.parts))
+    expect(drawn(completionTail())).toEqual(drawn(reloaded.parts))
   })
 
   it('starts the thought above text that arrived first', () => {
     let parts: ChatMessagePart[] = appendAssistantTextPart([], 'The answer.', 1)
     parts = appendReasoningPart(parts, 'A thought that arrived late.', 2)
 
-    expect(drawn(parts)).toEqual([
-      ['reasoning', 'A thought that arrived late.'],
-      ['text', 'The answer.']
-    ])
+    expect(drawn(parts)).toEqual([['reasoning', 'A thought that arrived late.'], ['text', 'The answer.']])
   })
 
   it("keeps each step's reasoning above its own text, below the tool that separates them", () => {
@@ -879,11 +868,8 @@ describe("live reasoning stays above its step's text", () => {
     parts = appendAssistantTextPart(parts, 'The file is fine.', 5)
 
     expect(drawn(parts)).toEqual([
-      ['reasoning', 'Read the file first. '],
-      ['text', 'Checking the file.'],
-      ['tool-call', ''],
-      ['reasoning', 'Now I know its shape. '],
-      ['text', 'The file is fine.']
+      ['reasoning', 'Read the file first. '], ['text', 'Checking the file.'], ['tool-call', ''],
+      ['reasoning', 'Now I know its shape. '], ['text', 'The file is fine.']
     ])
   })
 
@@ -893,10 +879,7 @@ describe("live reasoning stays above its step's text", () => {
     let parts: ChatMessagePart[] = appendAssistantTextPart([], 'The answer.', 1)
     parts = replaceReasoningPart(parts, 'The whole thought.', 2)
 
-    expect(drawn(parts)).toEqual([
-      ['reasoning', 'The whole thought.'],
-      ['text', 'The answer.']
-    ])
+    expect(drawn(parts)).toEqual([['reasoning', 'The whole thought.'], ['text', 'The answer.']])
   })
 
   it("replaces the step's thought where it stands, and repaints nothing for a repeat", () => {
@@ -904,10 +887,7 @@ describe("live reasoning stays above its step's text", () => {
     parts = appendAssistantTextPart(parts, 'The answer.', 2)
     parts = replaceReasoningPart(parts, 'The whole thought.', 3)
 
-    expect(drawn(parts)).toEqual([
-      ['reasoning', 'The whole thought.'],
-      ['text', 'The answer.']
-    ])
+    expect(drawn(parts)).toEqual([['reasoning', 'The whole thought.'], ['text', 'The answer.']])
     expect(replaceReasoningPart(parts, 'The whole thought.', 4)).toBe(parts)
   })
 
@@ -915,10 +895,7 @@ describe("live reasoning stays above its step's text", () => {
     let parts: ChatMessagePart[] = appendReasoningPart([], 'Thinking it over. ', 1)
     parts = appendAssistantTextPart(parts, 'Done.', 2)
 
-    expect(drawn(parts)).toEqual([
-      ['reasoning', 'Thinking it over. '],
-      ['text', 'Done.']
-    ])
+    expect(drawn(parts)).toEqual([['reasoning', 'Thinking it over. '], ['text', 'Done.']])
   })
 })
 
