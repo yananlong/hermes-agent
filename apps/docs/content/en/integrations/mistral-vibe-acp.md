@@ -22,12 +22,12 @@ The plugin is not bundled with Hermes and is not affiliated with Mistral. It dep
 
 ## Install
 
-The provider is an out-of-tree plugin. Until it has a standalone repository, its source is
-[versioned on a separate fork branch](https://github.com/yananlong/hermes-agent/tree/ce190d1b478776f11928d0c049e857e7369b145c/plugins/model-providers/mistral-vibe-acp).
+The provider is an out-of-tree plugin, maintained in the
+[mistral-vibe-structured-acp repository](https://github.com/yananlong/mistral-vibe-structured-acp).
 Install the same reviewed revision on each machine:
 
 ```bash
-hermes plugins install "https://github.com/yananlong/hermes-agent.git#plugins/model-providers/mistral-vibe-acp" --ref ce190d1b478776f11928d0c049e857e7369b145c --enable
+hermes plugins install https://github.com/yananlong/mistral-vibe-structured-acp.git --ref 38f87969f7c9f808a0faa23eda03e98a6e5884f9 --enable
 ```
 
 The installer puts it under the user's plugin directory; it does not modify the Hermes source
@@ -42,7 +42,7 @@ hermes chat --provider mistral-vibe-acp --model mistral-large-4-0
 `hermes model` lists it as **Mistral Vibe (structured ACP)**. The picker reads Vibe's available models and also offers the separately configured `zai-glm-5-4` API route under that same provider. The provider accepts text messages, JSON Schema function definitions, `tool_choice`, temperature, output-token limits, reasoning effort and streaming; images, audio, redacted reasoning and malformed tool calls are rejected before inference instead of being silently dropped.
 
 GLM 5.4 requires a private Vibe configuration and the profile's Mistral API credential on each
-machine. Follow the [GLM 5.4 setup instructions](https://github.com/yananlong/hermes-agent/blob/ce190d1b478776f11928d0c049e857e7369b145c/plugins/model-providers/mistral-vibe-acp/README.md#glm-54-api-route); installing the plugin does not copy credentials or profile state.
+machine. Follow the [GLM 5.4 setup instructions](https://github.com/yananlong/mistral-vibe-structured-acp/blob/38f87969f7c9f808a0faa23eda03e98a6e5884f9/README.md#glm-54-api-route); installing the plugin does not copy credentials or profile state.
 
 Vibe's extension only completes on its Mistral backend, so every alias this route offers — including `deepseek-…` and `zai-…` ids — is executed through Mistral's API. Mistral accepts only a nine-character alphanumeric tool-call id, so the profile declares the backend (`requires_mistral_tool_ids`) and Hermes rewrites the id on the outgoing copy while keeping each call paired with its tool result. Hermes still executes every call; the id a model returns is the id Hermes records and replays.
 
