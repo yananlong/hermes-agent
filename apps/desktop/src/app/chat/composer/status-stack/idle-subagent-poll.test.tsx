@@ -246,4 +246,61 @@ describe('F1: idle subagent.list polling in Advanced mode', () => {
     expect(calls).toBeGreaterThan(2)
     expect($subagentsBySession.get()[key]?.some(item => item.id === 'sub-2')).toBe(true)
   })
+
+  it('lets the roster revive a chat whose hydration hit the failure cap', async () => {
+    // A chat whose first reads all failed (a rebind, a dropped socket) used to stay empty for the
+    // rest of the visit: the three-failure cap blocked every later read, the roster backstop
+    // included, so a running child could never come back after a reload.
+    const key = 'sess-failure-cap'
+    setSessionOwnerHint(key, { connectionId: 'local', profile: 'default' })
+    let calls = 0
+    ownedRequest.mockImplementation(async (_c: string, _p: string, method: string) => {
+      if (method === 'subagent.list') {
+        calls += 1
+
+        if (calls <= 3) {
+          throw new Error('timeout')
+        }
+
+        return { subagents: [{ goal: 'Late task', status: 'running', subagent_id: 'sub-cap' }] }
+      }
+
+      return {}
+    })
+
+    function SubagentHarness() {
+      useSubagentSnapshot(key, false, key)
+
+      return null
+    }
+
+    await act(async () => {
+      render(
+        <PaneVisibleContext.Provider value>
+          <SubagentHarness />
+        </PaneVisibleContext.Provider>
+      )
+      await vi.advanceTimersByTimeAsync(0)
+    })
+    expect(calls).toBe(1)
+
+    for (let i = 0; i < 2; i += 1) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10_000)
+        setLiveWorkRosterSource('primary', [{ background: 0, session_id: key, subagents: 1 }], Date.now(), [key])
+        await vi.advanceTimersByTimeAsync(0)
+      })
+    }
+
+    expect(calls).toBe(3)
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000)
+      setLiveWorkRosterSource('primary', [{ background: 0, session_id: key, subagents: 1 }], Date.now(), [key])
+      await vi.advanceTimersByTimeAsync(0)
+    })
+
+    expect(calls).toBe(4)
+    expect($subagentsBySession.get()[key]?.some(item => item.id === 'sub-cap')).toBe(true)
+  })
 })
