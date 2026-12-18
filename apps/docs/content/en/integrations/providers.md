@@ -221,13 +221,7 @@ Setup, models and environment variables: [github-copilot plugin docs](https://gi
 
 ### Mistral Vibe (structured ACP, plugin)
 
-The `mistral-vibe-acp` provider uses a local Mistral Vibe 3.2.1 install as an inference backend while Hermes keeps the tool loop. It is an out-of-tree model-provider plugin and is not bundled with Hermes:
-
-```bash
-hermes plugins install <owner>/hermes-mistral-vibe-acp
-```
-
-Requirements, isolation, billing caveats and the model context windows: [Mistral Vibe (structured ACP)](./mistral-vibe-acp.md).
+The `mistral-vibe-acp` provider uses a local Mistral Vibe 3.2.1 install as an inference backend while Hermes keeps the tool loop. It is an out-of-tree model-provider plugin and is not bundled with Hermes. The [Mistral Vibe (structured ACP) guide](./mistral-vibe-acp.md) gives the pinned installation command, requirements, isolation details and model context windows.
 
 ### First-Class API-Key Providers
 
