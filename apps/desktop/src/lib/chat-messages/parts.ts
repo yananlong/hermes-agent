@@ -505,6 +505,7 @@ export function collectUnspokenTurnSpeech(
 export const normalizeWs = (value: string) => value.replace(/\s+/g, ' ').trim()
 
 type TextPart = Extract<ChatMessagePart, { type: 'text' }>
+type ReasoningPart = Extract<ChatMessagePart, { type: 'reasoning' }>
 const isTextPart = (part: ChatMessagePart): part is TextPart => part.type === 'text'
 
 /** The same physical row delivered twice is one occurrence; keep its last copy. */
@@ -691,9 +692,27 @@ export function finalizeInterruptedMessages(
     )
 }
 
-// Coalesce only adjacent deltas of the same channel. Switching between text
-// and reasoning is a real timeline boundary and must remain visible even when
-// both channels arrive inside one batched renderer flush.
+type StreamedPart = ReasoningPart | TextPart
+const isStreamedPart = (part: ChatMessagePart): part is StreamedPart =>
+  part.type === 'reasoning' || part.type === 'text'
+
+/** Where the model step being drawn begins: after the last part that is neither reasoning nor
+ *  text (a tool call ends a step). A step's reasoning belongs above that same step's text. */
+function stepStart(parts: ChatMessagePart[]): number {
+  return parts.findLastIndex(part => !isStreamedPart(part)) + 1
+}
+
+/** Index of the step's own part for a channel, or -1 when the step shows none. */
+function stepPartIndex(parts: ChatMessagePart[], type: 'reasoning' | 'text', start: number): number {
+  const index = parts.findLastIndex(part => part.type === type)
+
+  return index >= start ? index : -1
+}
+
+// Coalesce deltas by channel within the step being drawn: one reasoning part above one text
+// part, whatever order the pieces arrive in. A provider can hand back the tail of a thought
+// in the completion frame, after the answer's first words have streamed — that piece belongs
+// to the thought already shown, not to a second block below the sentence it belongs to.
 function appendStreamPart(
   parts: ChatMessagePart[],
   type: 'reasoning' | 'text',
@@ -702,14 +721,35 @@ function appendStreamPart(
 ): { index: number; parts: ChatMessagePart[] } {
   const next = [...parts]
 
+  const start = stepStart(next)
+  const stepPart = stepPartIndex(next, type, start)
+
+  // A step draws its thought above its text — the order its reloaded message has. Text stays
+  // one contiguous part, so the words after the late thought join the words already shown.
+  if (stepPart >= 0) {
+    const part = next[stepPart] as StreamedPart
+
+    // A part that grows again is open again: its seal marked the handoff to the other
+    // channel, not the end of this one.
+    next[stepPart] = { ...part, text: `${part.text}${delta}`, completedAt: undefined } as ChatMessagePart
+
+    return { index: stepPart, parts: next }
+  }
+
+  const STREAM_PART: Record<'reasoning' | 'text', (text: string, timestamp?: number) => ChatMessagePart> = {
+    reasoning: reasoningPart,
+    text: textPart
+  }
+
+  // Words already on screen: the thought belongs above them, in this step.
+  if (type === 'reasoning' && start < next.length) {
+    next.splice(start, 0, STREAM_PART[type](delta, timestamp))
+
+    return { index: start, parts: next }
+  }
+
   const tailIndex = next.length - 1
   const tail = next[tailIndex]
-
-  if (tail?.type === type && tail.completedAt === undefined) {
-    next[tailIndex] = { ...tail, text: `${tail.text}${delta}` } as ChatMessagePart
-
-    return { index: tailIndex, parts: next }
-  }
 
   if (
     timestamp !== undefined &&
@@ -719,11 +759,6 @@ function appendStreamPart(
     next[tailIndex] = { ...tail, completedAt: timestamp } as ChatMessagePart
   }
 
-  const STREAM_PART: Record<'reasoning' | 'text', (text: string, timestamp?: number) => ChatMessagePart> = {
-    reasoning: reasoningPart,
-    text: textPart
-  }
-
   next.push(STREAM_PART[type](delta, timestamp))
 
   return { index: next.length - 1, parts: next }
@@ -731,6 +766,30 @@ function appendStreamPart(
 
 export function appendReasoningPart(parts: ChatMessagePart[], delta: string, timestamp?: number): ChatMessagePart[] {
   return appendStreamPart(parts, 'reasoning', delta, timestamp).parts
+}
+
+/** Replace the reasoning of the step being drawn with one block (`reasoning.available`): the
+ *  block stands in the leading position of that step — above its text, never appended below it.
+ *  An earlier step keeps the thought it already shows: a later step's block must not delete it
+ *  (the reload draws both), and a repeat of the same words in a later step is still that step's
+ *  own block. */
+export function replaceReasoningPart(parts: ChatMessagePart[], text: string, timestamp?: number): ChatMessagePart[] {
+  const start = stepStart(parts)
+  const step = parts.slice(start)
+  const existing = step.filter((part): part is ReasoningPart => part.type === 'reasoning')
+  const only = existing[0]
+
+  // The block already leads this step with that text: a repeated event must not publish a
+  // fresh transcript, or the live view repaints a bubble nothing changed in.
+  if (existing.length === 1 && only.text === text && step[0] === only) {
+    return parts
+  }
+
+  const kept: ChatMessagePart[] = parts.filter((part, index) => index < start || part.type !== 'reasoning')
+
+  kept.splice(start, 0, reasoningPart(text, timestamp))
+
+  return kept
 }
 
 /**

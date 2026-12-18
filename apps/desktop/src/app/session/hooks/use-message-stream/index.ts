@@ -20,6 +20,7 @@ import {
   queuedPromptAwaitsNextTurn,
   reasoningPart,
   renderMediaTags,
+  replaceReasoningPart,
   sealOpenToolParts,
   toolEventOwnerMessageId,
   upsertToolPart,
@@ -333,9 +334,9 @@ export function useMessageStream({
                   ? opts.pending(message)
                   : true
 
-              // A no-op event (e.g. a reasoning replace that lands after answer
-              // text) must not publish a fresh transcript: the live view path
-              // compares rows by reference, so a new wrapper would repaint.
+              // An event that leaves every part where it stands (a repeated reasoning block,
+              // say) must not publish a fresh transcript: the live view path compares rows by
+              // reference, so a new wrapper would repaint.
               const turnUnchanged =
                 patchesSealedBubble ||
                 (state.streamId === streamId && state.sawAssistantPayload && !state.awaitingResponse)
@@ -689,17 +690,8 @@ export function useMessageStream({
 
       mutateStream(
         sessionId,
-        (parts, message) => {
-          if (replace && chatMessageText(message).trim()) {
-            return parts
-          }
-
-          if (replace) {
-            return [...parts.filter(part => part.type !== 'reasoning'), reasoningPart(delta, occurredAt)]
-          }
-
-          return appendReasoningPart(parts, delta, occurredAt)
-        },
+        parts =>
+          replace ? replaceReasoningPart(parts, delta, occurredAt) : appendReasoningPart(parts, delta, occurredAt),
         () => [reasoningPart(delta, occurredAt)],
         {},
         occurredAt

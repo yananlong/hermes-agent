@@ -20,6 +20,7 @@ export {
   reasoningPart,
   reasoningTextFromDetails,
   renderMediaTags,
+  replaceReasoningPart,
   textPart,
   transcriptTipSession
 } from './parts'
