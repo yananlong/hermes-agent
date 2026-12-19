@@ -1332,9 +1332,13 @@ function StripDropCaret({ groupId, stripRef }: { groupId: string; stripRef: RefO
     return null
   }
 
-  // Slot x: the before-tab's left edge, or the last tab's right edge.
+  // Slot x: the before-tab's left edge, or the last stationary tab's right edge.
+  // Drag resolvers mark every tab they exclude from slotBefore, so append uses
+  // the same stationary set as the commit rather than the last DOM tab.
   const tabs = [...strip.querySelectorAll<HTMLElement>('[data-tree-tab]')]
-  const target = stack.before ? tabs.find(el => el.dataset.treeTab === stack.before) : tabs.at(-1)
+  const target = stack.before
+    ? tabs.find(el => el.dataset.treeTab === stack.before)
+    : tabs.filter(el => !el.hasAttribute('data-drag-moving')).at(-1)
 
   if (!target) {
     return null

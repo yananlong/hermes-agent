@@ -247,6 +247,7 @@ export function startDragSession(e: ReactPointerEvent<HTMLElement>, spec: DragSe
   }
 
   const handle = e.currentTarget
+  const movingTab = handle.hasAttribute('data-tree-tab') ? handle : null
   const { pointerId } = e
   const sx = e.clientX
   const sy = e.clientY
@@ -306,6 +307,9 @@ export function startDragSession(e: ReactPointerEvent<HTMLElement>, spec: DragSe
       ghost = createDragGhost(spec.ghost.label)
     }
 
+    // Session-tab resolvers exclude their own handle from slotBefore. Mark it
+    // explicitly so the insertion caret can use the same stationary-tab set.
+    movingTab?.setAttribute('data-drag-moving', '')
     spec.onEngage(x, y)
   }
 
@@ -387,6 +391,7 @@ export function startDragSession(e: ReactPointerEvent<HTMLElement>, spec: DragSe
     }
 
     spec.onEnd?.()
+    movingTab?.removeAttribute('data-drag-moving')
     $dropHint.set(null)
     $treeDragging.set(null)
   }
@@ -493,6 +498,7 @@ export function startPaneDrag(
     }
 
     for (const el of dimmed) {
+      el.setAttribute('data-drag-moving', '')
       el.style.setProperty('opacity', '0.45')
     }
   }
@@ -666,6 +672,7 @@ export function startPaneDrag(
 
     onEnd() {
       for (const el of dimmed) {
+        el.removeAttribute('data-drag-moving')
         el.style.removeProperty('opacity')
       }
 
