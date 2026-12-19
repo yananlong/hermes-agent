@@ -286,7 +286,9 @@ describe('tab-strip insertion caret geometry', () => {
 
   it('places an append caret after the last stationary tab when dragging a trailing multi-tab block', async () => {
     mountTree(['files', 'notes', 'browser'])
-    $tabSelection.set({ anchor: 'notes', groupId: 'tools', ids: new Set(['notes', 'browser']) })
+    act(() => {
+      $tabSelection.set({ anchor: 'notes', groupId: 'tools', ids: new Set(['notes', 'browser']) })
+    })
 
     await dragTab('browser', { x: 1080, y: 20 })
 
