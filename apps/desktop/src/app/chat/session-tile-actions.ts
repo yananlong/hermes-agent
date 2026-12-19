@@ -12,11 +12,16 @@ import type { AppendMessage, ThreadMessage } from '@assistant-ui/react'
 import { isUndeliveredCorrectionRefusal } from '@hermes/shared'
 import { useCallback, useMemo, useRef } from 'react'
 
-import type { ClientSessionState } from '@/app/types'
+import type { ClientSessionState, SessionRedirectResponse } from '@/app/types'
 import type { WorkspaceMode } from '@/contrib/types'
 import { useI18n } from '@/i18n'
-import { type ChatMessage, textPart } from '@/lib/chat-messages'
+import { type ChatMessage, chatMessageText, textPart } from '@/lib/chat-messages'
 import { isSlashCommandText } from '@/lib/chat-runtime'
+import {
+  correctionIsPainted,
+  createCorrectionLedger,
+  markCorrectionPainted
+} from '@/lib/correction-ledger'
 import { slashWithAttachmentsRefusal } from '@/lib/desktop-slash-commands'
 import { triggerHaptic } from '@/lib/haptics'
 import { isGatewayStagedKind } from '@/lib/media-attachments'
@@ -471,6 +476,7 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
       // Deltas arriving during a refused RPC must keep their live bubble.
       mutate(state => {
         const message = {
+          correction: true as const,
           id: messageId,
           role: 'user' as const,
           parts: [textPart(text)],
@@ -479,6 +485,49 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
 
         return { ...state, messages: [...state.messages, message] }
       })
+
+      // The authority fans out the acceptance before its ACK. Whichever arrives first paints;
+      // the shared ticket keeps the other from adding a second row at a different boundary.
+      const claimCorrection = (correctionId: null | string): void => {
+        mutate(state => {
+          const ledger = state.correctionLedger ?? createCorrectionLedger()
+          const row = state.messages.find(message => message.id === messageId)
+          const paintedElsewhere =
+            row !== undefined &&
+            (correctionId
+              ? correctionIsPainted(ledger, correctionId) && row.correctionId !== correctionId
+              : state.messages.some(
+                  message =>
+                    message.id !== messageId &&
+                    message.correction === true &&
+                    chatMessageText(message).trim() === text
+                ))
+
+          markCorrectionPainted(ledger, correctionId)
+
+          if (!row) {
+            return state.correctionLedger === ledger ? state : { ...state, correctionLedger: ledger }
+          }
+
+          if (paintedElsewhere) {
+            return {
+              ...state,
+              correctionLedger: ledger,
+              messages: state.messages.filter(message => message.id !== messageId)
+            }
+          }
+
+          return {
+            ...state,
+            correctionLedger: ledger,
+            messages: state.messages.map(message =>
+              message.id === messageId
+                ? { ...message, correction: true as const, ...(correctionId ? { correctionId } : {}) }
+                : message
+            )
+          }
+        })
+      }
 
       const discardOptimisticMessage = () =>
         mutate(state => ({
@@ -500,7 +549,7 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
           sessionId,
           storedIdRef.current,
           liveId =>
-            requestSessionGateway<{ status?: string }>(mode === 'steer' ? 'session.steer' : 'session.redirect', {
+            requestSessionGateway<SessionRedirectResponse>(mode === 'steer' ? 'session.steer' : 'session.redirect', {
               session_id: liveId,
               text,
               ...(voiceAside && { voice_aside: voiceAside })
@@ -511,10 +560,16 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
           }
         )
 
+        const acceptedCorrectionId =
+          typeof result?.correction_id === 'string' && result.correction_id ? result.correction_id : null
+
         if (result?.status === 'redirected') {
           if (mode === 'interrupt') {
             flushStreamDeltas(sessionId)
+            claimCorrection(acceptedCorrectionId)
             mutate(state => sealAcceptedCorrection(state, messageId))
+          } else {
+            claimCorrection(acceptedCorrectionId)
           }
 
           triggerHaptic('submit')
@@ -527,8 +582,10 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
           // accepted steer joins this one after its running tool.
           if (mode === 'steer') {
             flushStreamDeltas(sessionId)
+            claimCorrection(acceptedCorrectionId)
             mutate(state => sealAcceptedCorrection(state, messageId, { keepRunningTools: true }))
           } else {
+            claimCorrection(acceptedCorrectionId)
             moveOptimisticMessageToEnd()
           }
 
