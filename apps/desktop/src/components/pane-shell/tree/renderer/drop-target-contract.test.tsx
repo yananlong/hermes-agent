@@ -89,6 +89,21 @@ const tab = (zone: string, paneId: string) =>
 
 const sheet = (zone: string) => globalThis.document.querySelector(`[data-tree-group="${zone}"] > .z-40`)
 
+/** Viewport centre of the absolutely positioned caret, including its -50% X transform. */
+function caretCentre(zone: string) {
+  const strip = globalThis.document.querySelector<HTMLElement>(`[data-zone-tabstrip="${zone}"]`)!
+  const caret = strip.querySelector<HTMLElement>('span[aria-hidden].absolute.z-50.w-px')
+
+  expect(caret, 'insertion caret').toBeTruthy()
+
+  const stripRect = strip.getBoundingClientRect()
+  const left = Number.parseFloat(caret!.style.left)
+  const top = Number.parseFloat(caret!.style.top)
+  const height = Number.parseFloat(caret!.style.height)
+
+  return { x: stripRect.left + left, y: stripRect.top + top + height / 2 }
+}
+
 /** Press the pane's tab, cross the drag threshold inside the strip, then land on `to`. */
 async function dragTab(paneId: string, to: { x: number; y: number }) {
   const start = tab('tools', paneId)
@@ -217,5 +232,74 @@ describe('zone drop targets', () => {
 
     expect($dropHint.get()).toBeNull()
     expect(sheet('tools')).toBeNull()
+  })
+})
+
+describe('tab-strip insertion caret geometry', () => {
+  it('keeps an append caret on the last tab when the dragged tab is not last', async () => {
+    mountTree(['files', 'notes', 'browser'])
+
+    await dragTab('files', { x: 1080, y: 20 })
+
+    expect($dropHint.get()).toMatchObject({ groupId: 'tools', stack: { before: null } })
+    const targetRect = tab('tools', 'browser')!.getBoundingClientRect()
+    const expected = { x: targetRect.right, y: targetRect.top + targetRect.height / 2 }
+    const actual = caretCentre('tools')
+
+    expect(
+      actual,
+      `caret centre actual (${actual.x}px, ${actual.y}px), expected (${expected.x}px, ${expected.y}px)`
+    ).toEqual(expected)
+  })
+
+  it('keeps a before caret on the insertion edge chosen by the slot resolver', async () => {
+    mountTree(['files', 'notes', 'browser'])
+
+    await dragTab('files', { x: 1000, y: 20 })
+
+    expect($dropHint.get()).toMatchObject({ groupId: 'tools', stack: { before: 'browser' } })
+    const targetRect = tab('tools', 'browser')!.getBoundingClientRect()
+    const expected = { x: targetRect.left, y: targetRect.top + targetRect.height / 2 }
+    const actual = caretCentre('tools')
+
+    expect(
+      actual,
+      `caret centre actual (${actual.x}px, ${actual.y}px), expected (${expected.x}px, ${expected.y}px)`
+    ).toEqual(expected)
+  })
+
+  it('places an append caret after the last stationary tab when dragging the current last tab', async () => {
+    mountTree(['files', 'notes', 'browser'])
+
+    await dragTab('browser', { x: 1080, y: 20 })
+
+    expect($dropHint.get()).toMatchObject({ groupId: 'tools', stack: { before: null } })
+    const targetRect = tab('tools', 'notes')!.getBoundingClientRect()
+    const expected = { x: targetRect.right, y: targetRect.top + targetRect.height / 2 }
+    const actual = caretCentre('tools')
+
+    expect(
+      actual,
+      `caret centre actual (${actual.x}px, ${actual.y}px), expected (${expected.x}px, ${expected.y}px)`
+    ).toEqual(expected)
+  })
+
+  it('places an append caret after the last stationary tab when dragging a trailing multi-tab block', async () => {
+    mountTree(['files', 'notes', 'browser'])
+    act(() => {
+      $tabSelection.set({ anchor: 'notes', groupId: 'tools', ids: new Set(['notes', 'browser']) })
+    })
+
+    await dragTab('browser', { x: 1080, y: 20 })
+
+    expect($dropHint.get()).toMatchObject({ groupId: 'tools', stack: { before: null } })
+    const targetRect = tab('tools', 'files')!.getBoundingClientRect()
+    const expected = { x: targetRect.right, y: targetRect.top + targetRect.height / 2 }
+    const actual = caretCentre('tools')
+
+    expect(
+      actual,
+      `caret centre actual (${actual.x}px, ${actual.y}px), expected (${expected.x}px, ${expected.y}px)`
+    ).toEqual(expected)
   })
 })
