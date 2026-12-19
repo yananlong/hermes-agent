@@ -283,4 +283,21 @@ describe('tab-strip insertion caret geometry', () => {
       `caret centre actual (${actual.x}px, ${actual.y}px), expected (${expected.x}px, ${expected.y}px)`
     ).toEqual(expected)
   })
+
+  it('places an append caret after the last stationary tab when dragging a trailing multi-tab block', async () => {
+    mountTree(['files', 'notes', 'browser'])
+    $tabSelection.set({ anchor: 'notes', groupId: 'tools', ids: new Set(['notes', 'browser']) })
+
+    await dragTab('browser', { x: 1080, y: 20 })
+
+    expect($dropHint.get()).toMatchObject({ groupId: 'tools', stack: { before: null } })
+    const targetRect = tab('tools', 'files')!.getBoundingClientRect()
+    const expected = { x: targetRect.right, y: targetRect.top + targetRect.height / 2 }
+    const actual = caretCentre('tools')
+
+    expect(
+      actual,
+      `caret centre actual (${actual.x}px, ${actual.y}px), expected (${expected.x}px, ${expected.y}px)`
+    ).toEqual(expected)
+  })
 })
