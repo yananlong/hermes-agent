@@ -457,6 +457,62 @@ describe('steer mid-turn keeps arrival order (user bubble never above prior outp
     expect(rows).toHaveLength(1)
   })
 
+  it('keeps a tile correction visible when its optimistic row disappears before the ACK', async () => {
+    await mountHarness(true)
+    emit({ authority_epoch: 1, execution_generation: 1, payload: {}, session_id: SID, type: 'message.start' })
+
+    const text = 'tile missing-row correction'
+    let accept!: (result: { correction_id: string; status: string }) => void
+    requestGatewayMock.mockImplementationOnce(
+      () => new Promise(resolve => { accept = resolve })
+    )
+    let pending!: Promise<boolean>
+    act(() => { pending = redirect!(text) })
+
+    const optimistic = states.get(SID)!.messages.find(
+      message => message.role === 'user' && message.correction === true && chatMessageText(message) === text
+    )
+    expect(optimistic).toBeDefined()
+
+    // The optimistic row disappeared while the RPC was still in flight.
+    act(() => {
+      const current = states.get(SID)!
+      states.set(SID, {
+        ...current,
+        messages: current.messages.filter(message => message.id !== optimistic!.id)
+      })
+    })
+
+    await act(async () => {
+      accept({ correction_id: 'c-tile-missing', status: 'redirected' })
+      await expect(pending).resolves.toBe(true)
+    })
+
+    emit({
+      authority_epoch: 1,
+      execution_generation: 1,
+      payload: {
+        correction_id: 'c-tile-missing',
+        execution_generation: 1,
+        status: 'accepted',
+        text,
+        verb: 'redirect'
+      },
+      session_id: SID,
+      type: 'correction' as GatewayEvent['type']
+    })
+
+    const rows = states.get(SID)!.messages.filter(
+      message =>
+        message.role === 'user' &&
+        message.correction === true &&
+        message.hidden !== true &&
+        chatMessageText(message) === text
+    )
+    expect(rows).toHaveLength(1)
+    expect(rows[0]?.correctionId).toBe('c-tile-missing')
+  })
+
   it.each([false, true])('a delayed accepted redirect does not move its correction past a new reply (tile=%s)', async tile => {
     await mountHarness(tile)
     emit({ payload: {}, session_id: SID, type: 'message.start' })

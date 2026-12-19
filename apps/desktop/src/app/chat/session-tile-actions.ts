@@ -503,11 +503,11 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
                     chatMessageText(message).trim() === text
                 ))
 
-          markCorrectionPainted(ledger, correctionId)
-
           if (!row) {
-            return state.correctionLedger === ledger ? state : { ...state, correctionLedger: ledger }
+            return state
           }
+
+          markCorrectionPainted(ledger, correctionId)
 
           if (paintedElsewhere) {
             return {
