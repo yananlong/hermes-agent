@@ -380,6 +380,45 @@ describe('steer mid-turn keeps arrival order (user bubble never above prior outp
     }
   })
 
+  it('keeps one row when a tile correction fanout arrives before its ACK', async () => {
+    await mountHarness(true)
+    emit({ authority_epoch: 1, execution_generation: 1, payload: {}, session_id: SID, type: 'message.start' })
+    emit({ payload: { text: 'tile output' }, session_id: SID, type: 'message.delta' })
+    await flushDeltas()
+
+    let accept!: (result: { correction_id: string; status: string }) => void
+    requestGatewayMock.mockImplementationOnce(
+      () => new Promise(resolve => { accept = resolve })
+    )
+    let pending!: Promise<boolean>
+    act(() => { pending = redirect!('tile correction') })
+
+    // The authority fans the acceptance out before answering the submitting RPC.
+    emit({
+      authority_epoch: 1,
+      execution_generation: 1,
+      payload: {
+        correction_id: 'c-tile',
+        execution_generation: 1,
+        status: 'accepted',
+        text: 'tile correction',
+        verb: 'redirect'
+      },
+      session_id: SID,
+      type: 'correction' as GatewayEvent['type']
+    })
+    await act(async () => {
+      accept({ correction_id: 'c-tile', status: 'redirected' })
+      await expect(pending).resolves.toBe(true)
+    })
+
+    const rows = states.get(SID)!.messages.filter(
+      message => message.role === 'user' && chatMessageText(message) === 'tile correction'
+    )
+    expect(rows).toHaveLength(1)
+    expect(rows[0]?.correctionId).toBe('c-tile')
+  })
+
   it.each([false, true])('a delayed accepted redirect does not move its correction past a new reply (tile=%s)', async tile => {
     await mountHarness(tile)
     emit({ payload: {}, session_id: SID, type: 'message.start' })
