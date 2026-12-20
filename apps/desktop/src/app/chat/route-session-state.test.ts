@@ -17,6 +17,19 @@ describe('routeOwnerForPrimarySession', () => {
     ).toEqual({ connectionId: 'remote', profile: 'remote-beta' })
   })
 
+  it('keeps the URL owner when a durable lineage root names the selected tip', () => {
+    const sessions = [{ id: 'tip-2', _lineage_root_id: 'root-1' }]
+
+    expect(
+      routeOwnerForPrimarySession(
+        true,
+        'tip-2',
+        { pathname: '/root-1', search: '?connection=remote&profile=work' },
+        sessions
+      )
+    ).toEqual({ connectionId: 'remote', profile: 'work' })
+  })
+
   it('ignores a tile, another chat, a chatless route, or no owner params', () => {
     const beta = { pathname: '/stored-beta', search: '?profile=beta' }
 

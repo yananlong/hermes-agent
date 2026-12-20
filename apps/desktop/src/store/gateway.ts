@@ -111,6 +111,8 @@ export type SpawnPriority = 'foreground' | 'background'
 export interface GatewayRequestOptions {
   onServed?: (gateway: HermesGateway) => void
   spawnPriority?: SpawnPriority
+  /** Explicit backend profile for an owner-routed RPC on a shared-primary socket. */
+  targetProfile?: string
 }
 
 // ── Secondary (pool) backends ──────────────────────────────────────────────
@@ -982,7 +984,7 @@ export async function requestGatewayForProfile<T>(
   params: Record<string, unknown> = {},
   timeoutMs?: number,
   signal?: AbortSignal,
-  { spawnPriority = 'background', onServed }: GatewayRequestOptions = {}
+  { spawnPriority = 'background', onServed, targetProfile }: GatewayRequestOptions = {}
 ): Promise<T> {
   const route = primaryProfileRoute(normKey(profile)) ?? (await gatewayForProfile(profile, true, spawnPriority))
 
@@ -991,7 +993,7 @@ export async function requestGatewayForProfile<T>(
       throw new Error(`Hermes gateway unavailable for profile "${route.key}"`)
     }
 
-    const routedParams = route.scopeProfile ? { ...params, profile: route.key } : params
+    const routedParams = route.scopeProfile ? { ...params, profile: targetProfile ?? route.key } : params
 
     // Preserve the two-argument call shape for requests without a deadline.
     const result = await (timeoutMs === undefined && signal === undefined
@@ -1044,13 +1046,17 @@ export async function requestGatewayForAgent<T>(
   params: Record<string, unknown> = {},
   timeoutMs?: number,
   signal?: AbortSignal,
-  { spawnPriority = 'background', onServed }: GatewayRequestOptions = {}
+  { spawnPriority = 'background', onServed, targetProfile }: GatewayRequestOptions = {}
 ): Promise<T> {
   const key = normKey(profile)
   const scope = registryBackendScopeKey(connectionId, key)
 
   if (scope === key) {
-    return requestGatewayForProfile<T>(key, method, params, timeoutMs, signal, { spawnPriority, onServed })
+    return requestGatewayForProfile<T>(key, method, params, timeoutMs, signal, {
+      spawnPriority,
+      onServed,
+      targetProfile
+    })
   }
 
   // The exact primary owner already has a socket; different sources/profiles
@@ -1058,7 +1064,11 @@ export async function requestGatewayForAgent<T>(
   if (isPrimaryRegistryRoute(connectionId, key)) {
     traceAgentRoute(scope, 'primary')
 
-    return requestGatewayForProfile<T>(key, method, params, timeoutMs, signal, { spawnPriority, onServed })
+    return requestGatewayForProfile<T>(key, method, params, timeoutMs, signal, {
+      spawnPriority,
+      onServed,
+      targetProfile
+    })
   }
 
   await refreshServedAgent(connectionId, key, spawnPriority)
@@ -1066,7 +1076,12 @@ export async function requestGatewayForAgent<T>(
   if (await probePrimaryRider(connectionId, key, scope, spawnPriority)) {
     traceAgentRoute(scope, 'primary-shared')
 
-    const { gateway, result } = await requestOnPrimaryGateway<T>(method, { ...params, profile: key }, timeoutMs, signal)
+    const { gateway, result } = await requestOnPrimaryGateway<T>(
+      method,
+      { ...params, profile: targetProfile ?? key },
+      timeoutMs,
+      signal
+    )
     g.dialFailures.delete(scope)
     onServed?.(gateway)
 

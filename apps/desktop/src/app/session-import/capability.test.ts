@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { requestGatewayForAgent } from '@/store/gateway'
 import { resetHostCapabilityCache as resetHostCapabilityCacheFromStore } from '@/store/host-capability-cache'
 
+import type * as Api from './api'
 import { type ForeignAgentCapability, type ForeignStatus, foreignStatusRequest } from './api'
 import {
   agentHostCapability,
@@ -14,6 +16,7 @@ import {
   resetHostCapabilityCache
 } from './capability'
 
+vi.mock('@/store/gateway', () => ({ requestGatewayForAgent: vi.fn() }))
 vi.mock('./api', () => ({ foreignStatusRequest: vi.fn() }))
 
 const owner = { connectionId: 'workstation', profile: 'research' }
@@ -45,6 +48,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.mocked(foreignStatusRequest).mockReset()
+  vi.mocked(requestGatewayForAgent).mockReset()
 })
 
 describe('version skew: an older gateway', () => {
@@ -178,6 +182,36 @@ describe('writable continue', () => {
   it('never unlocks an agent the answer does not name', () => {
     expect(isLinkedThreadWritable(ready([row('codex')]), 'claude')).toBe(false)
     expect(continueReason(ready([row('codex')]), 'claude')).toBe('capability_unknown')
+  })
+})
+
+describe('alias wire contract', () => {
+  it('uses the desktop pool key and passes targetProfile as the RPC profile and explicit dispatch option', async () => {
+    const { foreignStatusRequest: actualRequest } = await vi.importActual<typeof Api>('./api')
+    vi.mocked(requestGatewayForAgent).mockResolvedValue({ host: 'studio' } as never)
+
+    await actualRequest({ connectionId: 'remote', profile: 'desktop-alias', targetProfile: 'work' })
+
+    expect(requestGatewayForAgent).toHaveBeenCalledWith(
+      'remote',
+      'desktop-alias',
+      'session.foreign.status',
+      { profile: 'work' },
+      30_000,
+      undefined,
+      { targetProfile: 'work' }
+    )
+  })
+
+  it('separates unsupported-verdict cache entries by targetProfile', async () => {
+    vi.mocked(foreignStatusRequest).mockRejectedValue(methodNotFound())
+    const alias = { connectionId: 'remote', profile: 'desktop-alias', targetProfile: 'work' }
+
+    expect(hostCapabilityScope(alias)).not.toBe(hostCapabilityScope({ ...alias, targetProfile: 'other' }))
+    await readHostCapability(alias)
+    await readHostCapability({ ...alias, targetProfile: 'other' })
+
+    expect(foreignStatusRequest).toHaveBeenCalledTimes(2)
   })
 })
 

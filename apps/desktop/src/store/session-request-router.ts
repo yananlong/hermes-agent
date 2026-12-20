@@ -245,7 +245,7 @@ export function requestForSessionProfile<T>(
   params: Record<string, unknown> = {},
   timeoutMs?: number,
   signal?: AbortSignal,
-  ...options: [Pick<GatewayRequestOptions, 'onServed'>?]
+  ...options: [GatewayRequestOptions?]
 ): Promise<T> {
   if (isRoute(ownerProfile)) {
     const connectionId = ownerProfile.connectionId.trim()
@@ -257,11 +257,15 @@ export function requestForSessionProfile<T>(
     const routedParams = routeParams(ownerProfile, params)
 
     const profile = normKey(ownerProfile.profile)
+    const routedOptions: [GatewayRequestOptions?] =
+      ownerProfile.targetProfile === undefined
+        ? options
+        : [{ ...options[0], targetProfile: ownerProfile.targetProfile }]
 
     return withRoutedTurnLease(connectionId, profile, method, routedParams, () =>
-      !options.length && timeoutMs === undefined && signal === undefined
+      !routedOptions.length && timeoutMs === undefined && signal === undefined
         ? requestGatewayForAgent<T>(connectionId, profile, method, routedParams)
-        : requestGatewayForAgent<T>(connectionId, profile, method, routedParams, timeoutMs, signal, ...options)
+        : requestGatewayForAgent<T>(connectionId, profile, method, routedParams, timeoutMs, signal, ...routedOptions)
     )
   }
 

@@ -37,7 +37,6 @@ import {
   $resumeExhaustedSessionId,
   $sessions,
   getSessionOwnerHint,
-  resolveComposerSessionKey,
   sessionMatchesStoredId
 } from '@/store/session'
 import { $focusedStoredSessionId } from '@/store/session-focus'
@@ -48,7 +47,7 @@ import { $transcriptTailBySessionId, transcriptTailState } from '@/store/transcr
 import type { SessionInfo } from '@/types/hermes'
 
 import { ChatDiscovery } from '../discovery/chat-discovery'
-import { primaryRouteSelectedSessionId, routeSessionId } from '../routes'
+import { routeSessionId } from '../routes'
 import { agentDisplayName, continueReason, isLinkedThreadWritable } from '../session-import/capability'
 import { useHostCapability } from '../session-import/use-host-capability'
 
@@ -72,7 +71,6 @@ import { useComposerScopeMigration } from './hooks/use-composer-scope-migration'
 import { useConversationFileDrop } from './hooks/use-conversation-file-drop'
 import { useClassicIntro } from './landing'
 import { ResumeExhaustedOverlay } from './resume-exhausted-overlay'
-import { routeOwnerForPrimarySession } from './route-session-state'
 import { useRuntimeMessageRepository } from './runtime-repository'
 import { ScrollToBottomButton } from './scroll-to-bottom-button'
 import { useSessionView } from './session-view'
@@ -91,7 +89,8 @@ import {
 } from './transcript-window'
 import { useChatAgentScope } from './use-chat-agent-scope'
 import { useChatBarState } from './use-chat-bar-state'
-import { chatOwnerRoute } from './use-chat-owner'
+import { chatOwnerRoute, useChatExactOwner } from './use-chat-owner'
+import { useRouteChatSession } from './use-route-chat-session'
 import { useTranscriptRetention } from './use-transcript-retention'
 
 interface ChatViewProps extends Omit<React.ComponentProps<'div'>, 'onSubmit'> {
@@ -137,6 +136,8 @@ interface ChatRuntimeBoundaryProps {
   onEdit: (message: AppendMessage) => Promise<void>
   onReload: (parentId: string | null) => Promise<void>
   onThreadMessagesChange: (messages: readonly ThreadMessage[]) => void
+  /** Route-effective stored id; undefined preserves the view's own selection for standalone callers. */
+  routeEffectiveSessionId?: null | string
   /** The owner the primary route names for the chat it mounts (absent: unknown). */
   routeOwner?: null | { connectionId: string; profile: string }
   /** Route points at an unloaded session — render empty until resume swaps in
@@ -212,12 +213,14 @@ export function ChatRuntimeBoundary({
   onEdit,
   onReload,
   onThreadMessagesChange,
+  routeEffectiveSessionId,
   routeOwner,
   suppressMessages
 }: ChatRuntimeBoundaryProps) {
   const view = useSessionView()
   const runtimeId = useStore(view.$runtimeId)
-  const storedId = useStore(view.$storedId)
+  const viewStoredId = useStore(view.$storedId)
+  const storedId = routeEffectiveSessionId === undefined ? viewStoredId : routeEffectiveSessionId
   const connection = useStore($connection)
   const activeProfile = useStore($activeGatewayProfile)
   const connectionId = connection?.connectionId || (connection?.mode === 'local' ? 'local' : '')
@@ -250,7 +253,7 @@ export function ChatRuntimeBoundary({
     scopeKey: JSON.stringify([runtimeId, storedId, tailProfile, connectionId, activeProfile, suppressMessages]),
     storedId,
     scope: tailProfile ?? { connectionId: connectionId || undefined, profile: activeProfile },
-    isCurrent: () => !suppressMessages && view.$storedId.get() === storedId && view.$runtimeId.get() === runtimeId
+    isCurrent: () => !suppressMessages && view.$storedId.get() === viewStoredId && view.$runtimeId.get() === runtimeId
   })
 
   // History is a static display page. The live store continues streaming but
@@ -355,7 +358,7 @@ export function ChatRuntimeBoundary({
         // Stale-response guard: a session switch remounts/re-keys this view;
         // checking the live atoms (not captured props) discards a page that
         // resolves after the user moved on — same pattern as isCurrentResume.
-        isCurrent: () => view.$storedId.get() === storedId && view.$runtimeId.get() === runtimeId,
+        isCurrent: () => view.$storedId.get() === viewStoredId && view.$runtimeId.get() === runtimeId,
         heldMessages: () => view.$messages.get(),
         applyResetPage: page => {
           grew = applyNativeResetPage(page, runtimeId, beforePrepend) || grew
@@ -372,7 +375,7 @@ export function ChatRuntimeBoundary({
       // Do not leave the list waiting for a commit that will never arrive.
       return grew
     },
-    [runtimeId, storedId, tailProfile, tailState?.native?.error, view, history.page, history.revealOlder]
+    [runtimeId, storedId, tailProfile, tailState?.native?.error, view, viewStoredId, history.page, history.revealOlder]
   )
 
   // An open history page carries its own reach: its first prompt is the anchor,
@@ -515,21 +518,27 @@ function applyOlderTranscriptPage(
  */
 function useLinkedChatRow(
   selectedSessionId: string | null,
-  activeSessionId: string | null,
   composerScope: { connectionId?: string | null; profile?: string | null },
-  activeGatewayProfile: string
+  routeOwner: { connectionId: string; profile: string } | undefined
 ) {
   const linkedAgent = useStoreSelector($sessions, rows => {
-    const id = selectedSessionId || activeSessionId
+    const id = selectedSessionId
 
     return linkedForeignAgent(id ? rows.find(session => sessionMatchesStoredId(session, id)) : undefined)
   })
+  const exactOwner = useChatExactOwner(selectedSessionId)
+  const routeConnectionId = routeOwner?.connectionId
+  const routeProfile = routeOwner?.profile
   const linkedCapabilityOwner = useMemo<SessionOwnerRoute | undefined>(() => {
-    const connectionId = composerScope.connectionId
-    const profile = composerScope.profile ?? activeGatewayProfile
+    if (routeConnectionId && routeProfile) {
+      return { connectionId: routeConnectionId, profile: routeProfile }
+    }
+    if (composerScope.connectionId && composerScope.profile) {
+      return { connectionId: composerScope.connectionId, profile: composerScope.profile }
+    }
 
-    return connectionId && profile ? { connectionId, profile } : undefined
-  }, [composerScope.connectionId, composerScope.profile, activeGatewayProfile])
+    return exactOwner
+  }, [composerScope.connectionId, composerScope.profile, exactOwner, routeConnectionId, routeProfile])
   const linkedCapability = useHostCapability(linkedAgent ? linkedCapabilityOwner : undefined)
   const linkedAppendable = Boolean(linkedAgent && isLinkedThreadWritable(linkedCapability, linkedAgent))
 
@@ -652,20 +661,10 @@ const ChatViewContent = memo(function ChatViewContent({
   const lastVisibleIsUser = useStore(view.$lastVisibleIsUser)
   const sessions = useStore($sessions)
   const resumeExhaustedSessionId = useStore($resumeExhaustedSessionId)
-  const linked = useLinkedChatRow(selectedSessionId, activeSessionId, composerScope, activeGatewayProfile)
-  // Durable composer/queue scope (lineage root) so auto-compression tip rotation
-  // does not wipe an in-progress draft or orphan /queue entries. For the
-  // primary view, the route is authoritative over the store selection — the
-  // latter can be momentarily null/stale mid-switch, which used to leak into
-  // the composer's scope key (#59305). A tile has no route, so it always uses
-  // its own selection directly.
-  const queueSessionKey = useMemo(() => {
-    const effectiveSelectedSessionId = isPrimary
-      ? primaryRouteSelectedSessionId(location.pathname, selectedSessionId)
-      : selectedSessionId
-
-    return resolveComposerSessionKey(effectiveSelectedSessionId, sessions)
-  }, [isPrimary, location.pathname, selectedSessionId, sessions])
+  const { effectiveSelectedSessionId, queueSessionKey, routeOwner } = useRouteChatSession(
+    { isPrimary, location, selectedSessionId, sessions }
+  )
+  const linked = useLinkedChatRow(effectiveSelectedSessionId, composerScope, routeOwner)
 
   // When the tip row arrives after compression, migrate any tip-keyed stash onto
   // the durable lineage key before the composer remounts onto that key.
@@ -815,7 +814,8 @@ const ChatViewContent = memo(function ChatViewContent({
         onEdit={onEdit}
         onReload={onReload}
         onThreadMessagesChange={onThreadMessagesChange}
-        routeOwner={routeOwnerForPrimarySession(isPrimary, selectedSessionId, location)}
+        routeEffectiveSessionId={effectiveSelectedSessionId}
+        routeOwner={routeOwner}
         suppressMessages={routeSessionMismatch}
       >
         <div

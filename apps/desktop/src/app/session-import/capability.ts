@@ -50,9 +50,9 @@ export type HostCapability =
  *  Re-exported here because this is the module every caller (and test) already imports. */
 export { resetHostCapabilityCache } from '@/store/host-capability-cache'
 
-/** The scope a capability answer belongs to: one gateway backend serving one profile. */
+/** The scope a capability answer belongs to: one gateway backend, pool profile, and target profile. */
 export function hostCapabilityScope(owner: SessionOwnerRoute): string {
-  return `${owner.connectionId ?? 'local'}\u0000${owner.profile}`
+  return `${owner.connectionId ?? 'local'}\u0000${owner.profile}\u0000${owner.targetProfile ?? ''}`
 }
 
 export async function readHostCapability(
