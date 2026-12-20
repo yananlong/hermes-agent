@@ -3,8 +3,8 @@
 //  - typing `- ` / `* ` / `+ ` at the start of a line opens a bullet (`• `),
 //  - Enter at the end of an item starts the next item (ordered numbers increment),
 //  - Enter on an empty item leaves the list instead of submitting,
-//  - Cmd/Ctrl+Enter sends from prose, Shift+Enter/IME/paste stay untouched,
-//  - `/`, `!` and `@` lines are never treated as lists, and
+//  - Cmd/Ctrl+Enter sends from prose, Shift+Enter uses the controlled list newline,
+//  - IME/paste stay untouched, `/`, `!` and `@` lines are never treated as lists, and
 //  - the sent text is Markdown `- `, never the composer's bullet glyph.
 import { AssistantRuntimeProvider, type ThreadMessageLike, useExternalStoreRuntime } from '@assistant-ui/react'
 import { act, cleanup, fireEvent, render } from '@testing-library/react'
@@ -238,7 +238,7 @@ describe('Enter inside a list', () => {
     expect(onSubmit).not.toHaveBeenCalled()
   })
 
-  it('leaves Shift+Enter as a plain newline', async () => {
+  it('routes Shift+Enter through the controlled list newline', async () => {
     const { editor, onSubmit } = await mount()
 
     await type(editor, '• first')
@@ -257,8 +257,8 @@ describe('Enter inside a list', () => {
     })
     await settle(50)
 
-    expect(event?.defaultPrevented).toBe(false)
-    expect(composerPlainText(editor)).toBe('• first')
+    expect(event?.defaultPrevented).toBe(true)
+    expect(composerPlainText(editor)).toBe('• first\n• ')
     expect(onSubmit).not.toHaveBeenCalled()
   })
 

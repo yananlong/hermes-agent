@@ -548,7 +548,7 @@ export function stashSessionDraft(scope: string | null | undefined, text: string
 
   draftsBySession.delete(key)
 
-  if (text.trim() || attachments.length > 0) {
+  if (text.length > 0 || attachments.length > 0) {
     draftsBySession.set(key, cloneDraft({ attachments, text }))
   } else if (isFreshDraftScope(key)) {
     // The fresh draft was sent or emptied — a restore notice has nothing left

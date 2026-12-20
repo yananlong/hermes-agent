@@ -29,15 +29,18 @@ import type { ClientSessionState } from '@/app/types'
 import { stubThreadEnvironment, stubThreadViewportSize } from '@/components/assistant-ui/test-utils'
 import { Thread } from '@/components/assistant-ui/thread'
 import { TranscriptWindowProvider } from '@/components/assistant-ui/thread/transcript-window'
+import type { HermesConnection } from '@/global'
 import { I18nProvider } from '@/i18n'
 import { type ChatMessage, toChatMessages } from '@/lib/chat-messages'
 import { createClientSessionState } from '@/lib/chat-runtime'
+import { $busyInputConfig } from '@/store/busy-input-mode'
 import {
   $queuedPromptsBySession,
   enqueueQueuedPrompt,
   getQueuedPrompts,
   resetFrozenQueuedTransportsForTests
 } from '@/store/composer-queue'
+import { $connection, setGatewayState, setSessionsLoading } from '@/store/session'
 import type { SessionResumeResult } from '@/types/hermes'
 
 stubThreadEnvironment()
@@ -268,12 +271,20 @@ describe('two attached desktop viewers of one correction', () => {
     window.localStorage.clear()
     $queuedPromptsBySession.set({})
     resetFrozenQueuedTransportsForTests()
+    $connection.set(null)
+    $busyInputConfig.set(null)
+    setGatewayState('open')
+    setSessionsLoading(false)
   })
 
   afterEach(() => {
     cleanup()
     $queuedPromptsBySession.set({})
     resetFrozenQueuedTransportsForTests()
+    $connection.set(null)
+    $busyInputConfig.set(null)
+    setGatewayState('idle')
+    setSessionsLoading(true)
     vi.useRealTimers()
     vi.restoreAllMocks()
   })
@@ -382,30 +393,44 @@ describe('two attached desktop viewers of one correction', () => {
     }
   })
 
-  it('control: real ChatBar empty busy queued Enter emits one steer RPC', async () => {
-    const { submitter } = mountTwoViewers()
+  it.each(['interrupt', 'queue', 'steer', null] as const)(
+    'control: real ChatBar empty busy queued Enter emits one steer RPC (busyInputMode=%s)',
+    async mode => {
+      const connection = {
+        connectionId: 'two-viewer-connection',
+        mode: 'remote',
+        wsUrl: 'wss://keys.example/api/ws'
+      } as HermesConnection
+      $connection.set(connection)
+      $busyInputConfig.set(
+        mode === null
+          ? null
+          : { connection, mode, owner: JSON.stringify([connection.connectionId, 'default']) }
+      )
+      const { submitter } = mountTwoViewers()
 
-    act(() => {
-      enqueueQueuedPrompt(SID, { attachments: [], text: CORRECTION })
-    })
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(50)
-    })
+      act(() => {
+        enqueueQueuedPrompt(SID, { attachments: [], text: CORRECTION })
+      })
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(50)
+      })
 
-    const editor = submitter.editor
-    expect(editor).toBeDefined()
-    await act(async () => {
-      fireEvent.keyDown(editor!, { key: 'Enter', ctrlKey: true })
-      await Promise.resolve()
-      await vi.advanceTimersByTimeAsync(0)
-    })
+      const editor = submitter.editor
+      expect(editor).toBeDefined()
+      await act(async () => {
+        fireEvent.keyDown(editor!, { key: 'Enter', ctrlKey: true })
+        await Promise.resolve()
+        await vi.advanceTimersByTimeAsync(0)
+      })
 
-    expect({
-      redirect: submitter.requests.filter(request => request.method === 'session.redirect').length,
-      steer: submitter.requests.filter(request => request.method === 'session.steer').length
-    }).toEqual({ redirect: 0, steer: 1 })
-    expect(getQueuedPrompts(SID)).toEqual([])
-  })
+      expect({
+        redirect: submitter.requests.filter(request => request.method === 'session.redirect').length,
+        steer: submitter.requests.filter(request => request.method === 'session.steer').length
+      }).toEqual({ redirect: 0, steer: 1 })
+      expect(getQueuedPrompts(SID)).toEqual([])
+    }
+  )
 
   it('control: real ChatBar explicit steer emits one RPC and renders one correction row', async () => {
     const { both, submitter } = mountTwoViewers()

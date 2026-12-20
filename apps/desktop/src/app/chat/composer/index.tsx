@@ -1278,10 +1278,10 @@ export function ChatBar({
       return
     }
 
-    // A bare Enter belongs to the editor: it inserts a newline (including the
-    // existing list-newline behavior) and never sends, steers, queues, drains,
-    // or delivers. Explicit actions use the Cmd/Ctrl shortcuts below.
-    if (event.key === 'Enter' && !event.metaKey && !event.ctrlKey && !event.shiftKey) {
+    // A bare or Shift-only Enter belongs to the editor: it inserts a newline
+    // (including the existing list-newline behavior) and never sends, steers,
+    // queues, drains, or delivers. Explicit actions use the Cmd/Ctrl shortcuts below.
+    if (event.key === 'Enter' && !event.metaKey && !event.ctrlKey) {
       if (inputDisabled || changesBackend(backendTransition)) {
         event.preventDefault()
 

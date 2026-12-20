@@ -333,14 +333,26 @@ describe('real ChatBar keyboard mapping', () => {
     expect(onCancel).not.toHaveBeenCalled()
   })
 
-  it.each([false, true])('control: Shift+Enter inserts a newline without submission (busy=%s)', async busy => {
+  it.each([false, true])('Shift+Enter inserts one controlled newline without submission (busy=%s)', async busy => {
     const { editor, onCancel, onSteer, onSubmit } = mount({ busy })
     await type(editor, 'first line')
 
     const event = await pressKey(editor, { shiftKey: true }, { browserNewline: true })
 
-    expect(event.defaultPrevented).toBe(false)
+    expect(event.defaultPrevented).toBe(true)
     expect(composerPlainText(editor)).toBe('first line\n')
+    expect(onSubmit).not.toHaveBeenCalled()
+    expect(onSteer).not.toHaveBeenCalled()
+    expect(onCancel).not.toHaveBeenCalled()
+  })
+
+  it('Shift+Enter inserts one newline into an empty editor', async () => {
+    const { editor, onCancel, onSteer, onSubmit } = mount()
+
+    const event = await pressKey(editor, { shiftKey: true }, { browserNewline: true })
+
+    expect(event.defaultPrevented).toBe(true)
+    expect(composerPlainText(editor)).toBe('\n')
     expect(onSubmit).not.toHaveBeenCalled()
     expect(onSteer).not.toHaveBeenCalled()
     expect(onCancel).not.toHaveBeenCalled()

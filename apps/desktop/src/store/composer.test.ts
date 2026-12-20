@@ -307,10 +307,13 @@ describe('session drafts', () => {
     expect(persisted['session-a']).toBe('survives reload')
   })
 
-  it('evicts empty drafts instead of leaving stale entries behind', () => {
+  it('evicts truly empty drafts but preserves whitespace-only drafts', () => {
     stashSessionDraft('session-a', 'saved', [])
     stashSessionDraft('session-a', '   ', [])
 
+    expect(takeSessionDraft('session-a')).toEqual({ attachments: [], text: '   ' })
+
+    stashSessionDraft('session-a', '', [])
     expect(takeSessionDraft('session-a')).toEqual({ attachments: [], text: '' })
   })
 
