@@ -7,7 +7,7 @@ import { Button } from '@/components/ui/button'
 import { Codicon } from '@/components/ui/codicon'
 import { useI18n } from '@/i18n'
 import type { CodexSubagentActivity as ActivityData } from '@/lib/codex-subagent-activity'
-import { displayModelName } from '@/lib/model-status-label'
+import { subagentRouteLabel } from '@/lib/subagent-route'
 import { requestForOwnedSession } from '@/store/session-states'
 import { type SubagentPaneOwner, useOwnerStoredSessionId } from '@/store/subagent-pane-owner'
 
@@ -181,9 +181,12 @@ export const CodexSubagentTraceView: FC<{
   const status = currentActivity.kind ? copy.kinds[currentActivity.kind] : copy.unknownKind
 
   const meta = [
-    currentActivity.model ? displayModelName(currentActivity.model) : '',
-    currentActivity.reasoningEffort
-  ].filter(Boolean)
+    subagentRouteLabel(currentActivity.model, currentActivity.reasoningEffort, {
+      model: t.settings.sections.model,
+      effort: t.shell.modelOptions.effort,
+      unknown: t.modelPicker.unknown
+    })
+  ]
 
   const openNestedTrace = (nestedActivity: ActivityData) => {
     const threadId = nestedActivity.agentThreadId

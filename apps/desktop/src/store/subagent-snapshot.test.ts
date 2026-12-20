@@ -35,6 +35,29 @@ it('hydrates last tool activity without claiming it is active and preserves stre
   expect($subagentsBySession.get().other).toBe(other)
 })
 
+it('hydrates resolved route identity from stored rows', () => {
+  const stored = {
+    child_session_id: 'child-tip',
+    delegation_id: 'd-stored',
+    ended_at: 1_700_000_120,
+    goal: 'Finished routed work',
+    model: 'requested-model',
+    route: { provider: 'openai-codex', model: 'resolved-model', reasoning_effort: 'high' },
+    started_at: 1_700_000_000,
+    status: 'completed',
+    subagent_id: 'worker-routed'
+  }
+
+  reconcileSubagentSnapshot('owner', [], [], [stored])
+  expect($subagentsBySession.get().owner[0]).toMatchObject({
+    model: 'resolved-model',
+    provider: 'openai-codex',
+    reasoningEffort: 'high',
+    sessionId: 'child-tip',
+    status: 'completed'
+  })
+})
+
 // The live roster forgets a child the moment it ends, and a renderer reload empties it outright:
 // the `stored` rows of the same answer are all a reopened chat still knows. They have to land
 // terminal AND carry the child's own session id — the handle its panel reads the transcript with.

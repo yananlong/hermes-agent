@@ -18,7 +18,7 @@ logger = logging.getLogger('gateway.session')
 
 
 _SUBAGENT_FIELDS = (
-    'subagent_id', 'parent_id', 'depth', 'goal', 'delegation_id', 'model',
+    'subagent_id', 'parent_id', 'depth', 'goal', 'delegation_id', 'model', 'route',
     'started_at', 'status', 'tool_count', 'last_tool', 'accepting_steer',
 )
 _TAIL_BYTES = 16384

@@ -10,6 +10,7 @@ import { FadeText } from '@/components/ui/fade-text'
 import { GlyphSpinner } from '@/components/ui/glyph-spinner'
 import { type Translations, useI18n } from '@/i18n'
 import { AlertCircle, CheckCircle2 } from '@/lib/icons'
+import { subagentRouteLabel } from '@/lib/subagent-route'
 import { useEnterAnimation } from '@/lib/use-enter-animation'
 import { cn } from '@/lib/utils'
 import { $activeSessionId } from '@/store/session'
@@ -360,7 +361,11 @@ export function SubagentRow({ node, depth = 0, nowMs }: { node: SubagentNode; de
   const fileLines = [...node.filesWritten.map(p => `+ ${p}`), ...node.filesRead.map(p => `· ${p}`)]
 
   const subtitle = [
-    node.model,
+    subagentRouteLabel(node.model, node.reasoningEffort, {
+      model: t.settings.sections.model,
+      effort: t.shell.modelOptions.effort,
+      unknown: t.modelPicker.unknown
+    }),
     fmtDuration(durationSeconds, t.agents),
     node.toolCount ? t.agents.toolsCount(node.toolCount) : '',
     fmtTokens((node.inputTokens ?? 0) + (node.outputTokens ?? 0), t.agents),

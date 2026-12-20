@@ -1,8 +1,10 @@
 import { useStore } from '@nanostores/react'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { atom, computed } from 'nanostores'
+import { MemoryRouter } from 'react-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { ComposerStatusStack } from '@/app/chat/composer/status-stack'
 import { type SessionView, SessionViewProvider } from '@/app/chat/session-view'
 import type { ClientSessionState } from '@/app/types'
 import { PaneVisibleContext } from '@/components/pane-shell/pane-visibility'
@@ -25,6 +27,7 @@ import { closeOverviewPane } from '@/store/overview-pane'
 import { $activeSessionId, $selectedStoredSessionId } from '@/store/session'
 import * as sessionStates from '@/store/session-states'
 import { $shellChoice } from '@/store/shell-variant'
+import { setSubagentDestination } from '@/store/subagent-destination'
 
 import { CodexSubagentActivity } from './codex-subagent-activity'
 import { openCodexSubagentTrace } from './codex-subagent-panel'
@@ -118,6 +121,36 @@ function renderCardBare(args: unknown) {
   )
 }
 
+function renderComposer(args: unknown) {
+  const session = makeView()
+  session.view.$messages = atom<ChatMessage[]>([
+    {
+      id: 'codex-composer-message',
+      role: 'assistant',
+      parts: [
+        {
+          type: 'tool-call',
+          toolCallId: 'call-codex-composer',
+          toolName: 'codex_subagent_activity',
+          args,
+          timestamp: 1_700_000_000
+        }
+      ]
+    } as ChatMessage
+  ])
+
+  return render(
+    <MemoryRouter initialEntries={['/settings']}>
+      <I18nProvider configClient={null} initialLocale="en">
+        <SessionViewProvider value={session.view}>
+          <ToolPanelOutlet />
+          <ComposerStatusStack queue={null} sessionId={PARENT} />
+        </SessionViewProvider>
+      </I18nProvider>
+    </MemoryRouter>
+  )
+}
+
 const clientState = (storedSessionId: null | string): ClientSessionState => ({ storedSessionId }) as ClientSessionState
 
 const codexPane = (threadId: string) => subagentPaneId(`hermes:subagent:codex:${threadId}`)
@@ -142,6 +175,7 @@ const savedLayout = () => {
 
 
 beforeEach(() => {
+  setSubagentDestination('card')
   $shellChoice.set(true)
   $layoutTree.set(split('row', [group(['sessions']), group(['workspace']), group([OVERVIEW, 'files'])]))
   stopOverview = registry.register({
@@ -174,6 +208,66 @@ afterEach(() => {
 })
 
 describe('Codex subagent trace card', () => {
+  it('offers Codex card, side-panel, and both destinations with the card as default', async () => {
+    vi.spyOn(sessionStates, 'requestForOwnedSession').mockResolvedValue({
+      available: true,
+      running: false,
+      reset: false,
+      next_cursor: null,
+      rows: []
+    } as never)
+
+    const view = renderComposer({ kind: 'completed', agent_thread_id: 'child-destination' })
+    const composer = () => view.container.querySelector('[data-slot="composer-codex-subagents"]')
+    expect(composer()?.textContent ?? '').toContain('Open subagent trace')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Side panel' }))
+    expect(composer()?.textContent ?? '').not.toContain('Open subagent trace')
+    fireEvent.click(screen.getByRole('button', { name: 'Open side panel' }))
+    expect(await screen.findByRole('region', { name: /Codex subagent trace/ })).toBeTruthy()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Both' }))
+    expect(composer()?.textContent ?? '').toContain('Open subagent trace')
+  })
+
+  it('shows the real Codex thread model and effort in the card and side panel', async () => {
+    vi.spyOn(sessionStates, 'requestForOwnedSession').mockResolvedValue({
+      available: true,
+      running: false,
+      reset: false,
+      next_cursor: null,
+      rows: []
+    } as never)
+
+    renderCard({
+      kind: 'completed',
+      agent_thread_id: 'child-route',
+      model: 'gpt-6-astra',
+      reasoning_effort: 'high'
+    })
+
+    expect(screen.getByText(/Effort: High/)).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Open subagent trace' }))
+    const panel = await screen.findByRole('region', { name: /Codex subagent trace/ })
+    expect(within(panel).getByText(/Effort: High/)).toBeTruthy()
+  })
+
+  it('fails closed to honest model and effort labels when Codex metadata is missing', async () => {
+    vi.spyOn(sessionStates, 'requestForOwnedSession').mockResolvedValue({
+      available: true,
+      running: false,
+      reset: false,
+      next_cursor: null,
+      rows: []
+    } as never)
+
+    renderCard({ kind: 'completed', agent_thread_id: 'child-missing' })
+    expect(screen.getByText(/Model \(unknown\) · Effort \(unknown\)/)).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Open subagent trace' }))
+    const panel = await screen.findByRole('region', { name: /Codex subagent trace/ })
+    expect(within(panel).getByText(/Model \(unknown\) · Effort \(unknown\)/)).toBeTruthy()
+  })
+
   it('shows Codex lifecycle kinds from activity data rather than the enclosing tool settlement', () => {
     const { rerenderCard } = renderCard({ kind: 'started', status: 'completed', agent_thread_id: 'child-live' })
 

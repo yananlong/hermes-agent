@@ -20511,6 +20511,31 @@
             "default": null,
             "title": "Error"
           },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Model"
+          },
+          "route": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Route"
+          },
           "dispatched_at": {
             "anyOf": [
               {
@@ -49449,6 +49474,19 @@
             "default": null,
             "title": "Model"
           },
+          "route": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Route"
+          },
           "started_at": {
             "anyOf": [
               {
@@ -50013,6 +50051,19 @@
             "default": null,
             "title": "Model"
           },
+          "route": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Route"
+          },
           "tool_count": {
             "anyOf": [
               {
@@ -50495,6 +50546,19 @@
             ],
             "default": null,
             "title": "Model"
+          },
+          "route": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Route"
           },
           "started_at": {
             "anyOf": [

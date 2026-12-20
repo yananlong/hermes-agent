@@ -1,6 +1,9 @@
+import { useStore } from '@nanostores/react'
 import { useState } from 'react'
 
 import { SubagentRow } from '@/app/agents'
+import { openNativeSubagentPanel } from '@/components/assistant-ui/tool/native-subagent-panel'
+import { SubagentDestinationControl } from '@/components/assistant-ui/tool/subagent-destination-control'
 import { ActivityTimerText } from '@/components/chat/activity-timer-text'
 import { StatusRow } from '@/components/chat/status-row'
 import { StatusSection } from '@/components/chat/status-section'
@@ -9,8 +12,10 @@ import { GlyphSpinner } from '@/components/ui/glyph-spinner'
 import { OverflowTip } from '@/components/ui/tooltip'
 import { useViewedInterval } from '@/hooks/use-viewed-interval'
 import { useI18n } from '@/i18n'
+import { subagentRouteLabel } from '@/lib/subagent-route'
 import { useSessionSlice } from '@/lib/use-session-slice'
 import type { SubagentPopoverTask } from '@/store/session-subagent-summary'
+import { $subagentDestination, setSubagentDestination } from '@/store/subagent-destination'
 import { $subagentsBySession, type SubagentProgress } from '@/store/subagents'
 
 import { SubagentControls } from './subagent-controls'
@@ -115,14 +120,34 @@ export function SubagentSection({ defaultCollapsed, seedCount = 0, seedTasks = [
   // Polled here too: the coding row (and its chip) is hidden while the chat's own folder is no checkout.
   const worktrees = useSessionWorktrees(sessionId)
   const live = items.filter(item => item.status === 'running' || item.status === 'queued')
-  const seeds = live.length === 0 && seedCount > 0 ? seedRowModels(sessionId, seedCount, seedTasks) : []
   const [selected, setSelected] = useState<string | null>(null)
   const [drafts, setDrafts] = useState<Record<string, string>>({})
+  const destination = useStore($subagentDestination)
+  const showRoster = destination !== 'card'
+  const seeds =
+    live.length === 0 && seedCount > 0 && (!showRoster || items.length === 0)
+      ? seedRowModels(sessionId, seedCount, seedTasks)
+      : []
   const hasLive = live.length > 0
-  const count = hasLive ? live.length : seedCount
+  const count = showRoster ? Math.max(items.length, seedCount) : hasLive ? live.length : seedCount
+  const panelTarget = items.findLast(item => item.sessionId)
 
   if (count === 0) {
     return null
+  }
+
+  const openPanel = () => {
+    if (!sessionId || !panelTarget?.sessionId) {
+      return
+    }
+    openNativeSubagentPanel({
+      childSessionId: panelTarget.sessionId,
+      goal: panelTarget.goal,
+      model: panelTarget.model,
+      owner: { runtimeId: sessionId, storedSessionId: sessionId },
+      reasoningEffort: panelTarget.reasoningEffort,
+      subagentId: panelTarget.id
+    })
   }
 
   const branchOf = (id: string) => worktrees.findLast(row => row.subagent_id === id && row.branch)?.branch
@@ -134,6 +159,7 @@ export function SubagentSection({ defaultCollapsed, seedCount = 0, seedTasks = [
     id: string
     line: string
     onActivate?: () => void
+    route?: string
     startedAt?: number
     status: 'queued' | 'running'
   }) => (
@@ -170,6 +196,7 @@ export function SubagentSection({ defaultCollapsed, seedCount = 0, seedTasks = [
           <span className="block truncate text-xs text-(--ui-text-primary)">{model.goal}</span>
         </OverflowTip>
         <span className="block truncate text-[0.68rem] text-(--ui-text-tertiary)">{model.line}</span>
+        {model.route && <span className="block truncate text-[0.68rem] text-(--ui-text-tertiary)">{model.route}</span>}
       </span>
     </StatusRow>
   )
@@ -182,6 +209,11 @@ export function SubagentSection({ defaultCollapsed, seedCount = 0, seedTasks = [
       id: item.id,
       line: item.stream.at(-1)?.text || (item.status === 'queued' ? t.agents.queued : t.agents.waitingActivity),
       onActivate: () => setSelected(selected === item.id ? null : item.id),
+      route: subagentRouteLabel(item.model, item.reasoningEffort, {
+        model: t.settings.sections.model,
+        effort: t.shell.modelOptions.effort,
+        unknown: t.modelPicker.unknown
+      }),
       startedAt: item.startedAt,
       status: item.status === 'queued' ? 'queued' : 'running'
     })
@@ -202,6 +234,14 @@ export function SubagentSection({ defaultCollapsed, seedCount = 0, seedTasks = [
   return (
     <div className="composer-no-drag min-w-0" data-slot="composer-subagents">
       <StatusSection
+        accessory={
+          <SubagentDestinationControl
+            destination={destination}
+            onChange={setSubagentDestination}
+            onOpenPanel={openPanel}
+            openDisabled={!panelTarget?.sessionId}
+          />
+        }
         collapsedIndicator={
           <GlyphSpinner
             ariaLabel={
@@ -215,24 +255,38 @@ export function SubagentSection({ defaultCollapsed, seedCount = 0, seedTasks = [
         icon={<Codicon className="text-(--ui-purple)" name="agent" size="0.8rem" />}
         label={t.statusStack.subagents(count)}
       >
-        <div className="max-h-[25vh] overflow-y-auto overscroll-y-auto">
-          {hasLive ? live.map(row) : seeds.map(seedRow)}
-        </div>
-        {detail && sessionId && (
-          <div
-            className="status-subagent-detail max-h-[25vh] overflow-y-auto overscroll-y-auto pr-3 py-2"
-            data-slot="composer-subagent-detail"
-          >
-            <SubagentControls
-              key={`${sessionId}:${detail.id}`}
-              sessionId={sessionId}
-              setText={text => setDrafts(previous => ({ ...previous, [detail.id]: text }))}
-              subagentId={detail.id}
-              text={drafts[detail.id] ?? ''}
-            />
-            <LiveSubagentDetailRow detail={detail} />
-            <SubagentTranscript key={`tail:${sessionId}:${detail.id}`} sessionId={sessionId} subagentId={detail.id} />
-          </div>
+        {destination !== 'panel' && (
+          <>
+            <div className="max-h-[25vh] overflow-y-auto overscroll-y-auto">
+              {showRoster && items.length > 0
+                ? items.map(item =>
+                    item.status === 'running' || item.status === 'queued' ? (
+                      row(item)
+                    ) : (
+                      <SubagentRow key={item.id} node={{ ...item, children: [] }} nowMs={Date.now()} />
+                    )
+                  )
+                : hasLive
+                  ? live.map(row)
+                  : seeds.map(seedRow)}
+            </div>
+            {detail && sessionId && (
+              <div
+                className="status-subagent-detail max-h-[25vh] overflow-y-auto overscroll-y-auto pr-3 py-2"
+                data-slot="composer-subagent-detail"
+              >
+                <SubagentControls
+                  key={`${sessionId}:${detail.id}`}
+                  sessionId={sessionId}
+                  setText={text => setDrafts(previous => ({ ...previous, [detail.id]: text }))}
+                  subagentId={detail.id}
+                  text={drafts[detail.id] ?? ''}
+                />
+                <LiveSubagentDetailRow detail={detail} />
+                <SubagentTranscript key={`tail:${sessionId}:${detail.id}`} sessionId={sessionId} subagentId={detail.id} />
+              </div>
+            )}
+          </>
         )}
       </StatusSection>
     </div>

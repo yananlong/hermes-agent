@@ -11,9 +11,10 @@ import { Codicon } from '@/components/ui/codicon'
 import { FadeText } from '@/components/ui/fade-text'
 import { useI18n } from '@/i18n'
 import { AlertCircle, CheckCircle2, RefreshCw } from '@/lib/icons'
-import { displayModelName } from '@/lib/model-status-label'
+import { subagentRouteLabel } from '@/lib/subagent-route'
 import { useSessionSlice } from '@/lib/use-session-slice'
 import { cn } from '@/lib/utils'
+import { $subagentDestination } from '@/store/subagent-destination'
 import { type SubagentPaneOwner } from '@/store/subagent-pane-owner'
 import { $subagentsBySession } from '@/store/subagents'
 
@@ -81,7 +82,11 @@ function DelegateRowView({ owner, row }: { owner: SubagentPaneOwner; row: Delega
       : copy.statusDone
 
   const meta = [
-    row.model ? displayModelName(row.model) : '',
+    subagentRouteLabel(row.model, row.reasoningEffort, {
+      model: t.settings.sections.model,
+      effort: t.shell.modelOptions.effort,
+      unknown: t.modelPicker.unknown
+    }),
     !live && row.durationSeconds ? formatDurationSeconds(row.durationSeconds) : ''
   ].filter(Boolean)
 
@@ -94,7 +99,9 @@ function DelegateRowView({ owner, row }: { owner: SubagentPaneOwner; row: Delega
         openNativeSubagentPanel({
           childSessionId: sessionId,
           goal: row.goal,
+          model: row.model,
           owner,
+          reasoningEffort: row.reasoningEffort,
           subagentId: row.id
         })
     : undefined
@@ -165,13 +172,14 @@ export const DelegateTool: FC<Pick<ToolPart, 'args' | 'result' | 'toolCallId'>> 
     storedSessionId: transcriptStoredId || selectedStoredId
   }
   const live = useSessionSlice($subagentsBySession, runtimeSessionId)
+  const destination = useStore($subagentDestination)
 
   const rows = useMemo(
     () => mergeDelegateRows(delegateRowsFromCall(args, result, toolCallId), live, toolCallId),
     [args, live, result, toolCallId]
   )
 
-  if (rows.length === 0) {
+  if (rows.length === 0 || destination === 'panel') {
     return null
   }
 

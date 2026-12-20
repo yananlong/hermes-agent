@@ -42,7 +42,8 @@ def _seed(store):
         state=SubagentState.COMPLETED, pinned=False, stop_cause=None, owner_pid=0,
         owner_started_at=None, expires_at=None,
         document={'goal': 'ledger goal', 'model': 'ledger-model', 'outcome': 'completed',
-                  'delegation_id': 'del-1'}), expected=None)
+                  'delegation_id': 'del-1', 'route': {'provider': 'openai-codex', 'model': 'resolved-model',
+                                                       'reasoning_effort': 'high'}}), expected=None)
 
 
 def test_roster_collapses_rotation_and_nests_children_newest_first(owner):
@@ -60,6 +61,7 @@ def test_roster_collapses_rotation_and_nests_children_newest_first(owner):
     assert done['ended_at'] is not None and done['status'] == 'completed'
     # The delegation ledger's record names the goal, model, delegation and outcome.
     assert done['goal'] == 'ledger goal' and done['model'] == 'ledger-model'
+    assert done['route'] == {'provider': 'openai-codex', 'model': 'resolved-model', 'reasoning_effort': 'high'}
     assert done['delegation_id'] == 'del-1' and done['parent_id'] is None and done['depth'] == 0
     nested = next(row for row in rows if row['subagent_id'] == 'sa-nested')
     assert nested['parent_id'] == 'sa-done' and nested['depth'] == 1
@@ -82,6 +84,16 @@ def test_roster_is_bounded_and_empty_where_no_children_are_recorded(owner):
     foreign = stored_child_rows(owner.persistence, 'other-conv')
     assert [row['subagent_id'] for row in foreign] == ['sa-done']
     assert foreign[0]['child_session_id'] == 'kid-foreign'
+
+
+def test_live_roster_row_projects_the_resolved_route():
+    from gateway import session_ancillary
+
+    route = {'provider': 'openai-codex', 'model': 'resolved-model', 'reasoning_effort': 'high'}
+    row = session_ancillary.subagent_row({
+        'subagent_id': 'routed', 'agent': SimpleNamespace(session_id='child'), 'route': route,
+    })
+    assert row['route'] == route
 
 
 @pytest.mark.asyncio

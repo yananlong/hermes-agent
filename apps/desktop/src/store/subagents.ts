@@ -22,6 +22,8 @@ export interface SubagentProgress {
    *  so concurrent/nested batches never merge into one group. */
   delegationId?: string
   model?: string
+  provider?: string
+  reasoningEffort?: string
   status: SubagentStatus
   taskCount: number
   taskIndex: number
@@ -88,8 +90,31 @@ const getSubagentsForSession = (
 
 const isStr = (v: unknown): v is string => typeof v === 'string'
 const str = (v: unknown) => (isStr(v) ? v : '')
+const asRecord = (v: unknown): Record<string, unknown> =>
+  v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {}
 const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : undefined)
 const strList = (v: unknown) => (Array.isArray(v) ? v.filter(isStr) : [])
+
+/** Resolve the child's display identity once, at the event/roster boundary. The nested route is
+ *  authoritative when present; older producers may only carry flat model/effort fields. */
+export function subagentRouteIdentity(payload: SubagentPayload): {
+  model?: string
+  provider?: string
+  reasoningEffort?: string
+} {
+  const route = asRecord(payload.route)
+
+  return {
+    model: str(route.model) || str(payload.model) || undefined,
+    provider: str(route.provider) || str(payload.provider) || undefined,
+    reasoningEffort:
+      str(route.reasoning_effort) ||
+      str(payload.reasoning_effort) ||
+      str(payload.reasoningEffort) ||
+      str(payload.effort) ||
+      undefined
+  }
+}
 
 const asStatus = (v: unknown, terminalEvent = false): SubagentStatus => {
   if (v === 'completed' || v === 'failed' || v === 'interrupted') {
@@ -232,6 +257,7 @@ function toProgress(payload: SubagentPayload, prev: SubagentProgress | undefined
   const stream = streamFromPayload(payload, status, eventType, at).reduce(appendStream, prev?.stream ?? [])
   const filesRead = strList(payload.files_read)
   const filesWritten = strList(payload.files_written)
+  const identity = subagentRouteIdentity(payload)
 
   return {
     id: prev?.id ?? idOf(payload),
@@ -239,7 +265,9 @@ function toProgress(payload: SubagentPayload, prev: SubagentProgress | undefined
     goal: str(payload.goal) || prev?.goal || 'Subagent',
     sessionId: str(payload.child_session_id) || prev?.sessionId,
     delegationId: str(payload.delegation_id) || prev?.delegationId,
-    model: str(payload.model) || prev?.model,
+    model: identity.model || prev?.model,
+    provider: identity.provider || prev?.provider,
+    reasoningEffort: identity.reasoningEffort || prev?.reasoningEffort,
     status,
     taskCount: num(payload.task_count) ?? prev?.taskCount ?? 1,
     taskIndex: num(payload.task_index) ?? prev?.taskIndex ?? 0,

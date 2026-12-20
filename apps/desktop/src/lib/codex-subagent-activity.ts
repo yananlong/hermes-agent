@@ -1,3 +1,5 @@
+import type { ChatMessage } from './chat-messages/types'
+
 export const CODEX_SUBAGENT_ACTIVITY_TOOL = 'codex_subagent_activity'
 
 export type CodexSubagentActivityKind = 'completed' | 'interacted' | 'interrupted' | 'started'
@@ -6,6 +8,7 @@ export interface CodexSubagentActivity {
   agentThreadId?: string
   kind?: CodexSubagentActivityKind
   model?: string
+  provider?: string
   reasoningEffort?: string
 }
 
@@ -65,15 +68,37 @@ export function codexSubagentActivityFromArgs(value: unknown): CodexSubagentActi
       : undefined
 
   const agentThreadId = stringField(record, ['agent_thread_id', 'agentThreadId', 'thread_id', 'threadId'])
-  const model = stringField(record, ['model'], 128)
-  const reasoningEffort = stringField(record, ['reasoning_effort', 'reasoningEffort'], 64)
+  const route = recordOf(record.route) ?? {}
+  const model = stringField(route, ['model'], 128) || stringField(record, ['model'], 128)
+  const provider = stringField(route, ['provider'], 128) || stringField(record, ['provider'], 128)
+  const reasoningEffort =
+    stringField(route, ['reasoning_effort', 'reasoningEffort'], 64) ||
+    stringField(record, ['reasoning_effort', 'reasoningEffort', 'effort'], 64)
 
   return {
     ...(kind ? { kind } : {}),
     ...(agentThreadId ? { agentThreadId } : {}),
     ...(model ? { model } : {}),
+    ...(provider ? { provider } : {}),
     ...(reasoningEffort ? { reasoningEffort } : {})
   }
+}
+
+export interface CodexSubagentActivityRow {
+  activity: CodexSubagentActivity
+  timestamp?: number
+}
+
+export function codexSubagentActivitiesFromMessages(messages: readonly ChatMessage[]): CodexSubagentActivityRow[] {
+  return messages.flatMap(message =>
+    message.parts.flatMap(part => {
+      if (part.type !== 'tool-call' || part.toolName !== CODEX_SUBAGENT_ACTIVITY_TOOL) {
+        return []
+      }
+
+      return [{ activity: codexSubagentActivityFromArgs(part.args), timestamp: part.timestamp }]
+    })
+  )
 }
 
 function legacyActivitySegment(raw: string, index: number): LegacyCodexActivitySegment | null {

@@ -121,6 +121,7 @@ def _child_row(children, nesting, sub, document):
         'goal': goal,
         'delegation_id': _text(document.get('delegation_id')),
         'model': _text(document.get('model')) or _text(tip.model),
+        'route': document.get('route') if isinstance(document.get('route'), dict) else None,
         'started_at': root.started_at,
         'ended_at': tip.ended_at,
         'status': outcome if outcome in _TERMINAL_OUTCOMES else ('completed' if tip.ended_at is not None else 'running'),

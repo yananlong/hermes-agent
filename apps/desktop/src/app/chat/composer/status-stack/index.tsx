@@ -8,6 +8,7 @@ import { useComposerSurfaceId } from '@/app/chat/composer/scope'
 import { useSessionView } from '@/app/chat/session-view'
 import { AGENTS_ROUTE } from '@/app/routes'
 import type { SubmitTextOptions } from '@/app/session/hooks/use-prompt-actions/utils'
+import { CodexSubagentSection } from '@/components/assistant-ui/tool/codex-subagent-activity'
 import { BillingBanner } from '@/components/billing-banner'
 import { composerDockCard } from '@/components/chat/composer-dock'
 import { StatusSection } from '@/components/chat/status-section'
@@ -16,6 +17,7 @@ import { SharedMetricsConsentStrip, useSharedMetricsStripShown } from '@/compone
 import { Codicon } from '@/components/ui/codicon'
 import { GlyphSpinner } from '@/components/ui/glyph-spinner'
 import { type Translations, useI18n } from '@/i18n'
+import { codexSubagentActivitiesFromMessages } from '@/lib/codex-subagent-activity'
 import { todoTree } from '@/lib/todos'
 import { useSessionSlice, useStoreSelector } from '@/lib/use-session-slice'
 import { cn } from '@/lib/utils'
@@ -33,6 +35,8 @@ import { $previewStatusBySession, dismissPreviewArtifact } from '@/store/preview
 import { $sessionControlBySession, refreshSessionControl } from '@/store/session-control'
 import { $sessionSubagentSummaryById } from '@/store/session-subagent-summary'
 import { usePortalShell } from '@/store/shell-variant'
+import { $subagentDestination } from '@/store/subagent-destination'
+import { $subagentsBySession } from '@/store/subagents'
 import { $threadScrolledUpBySession } from '@/store/thread-scroll'
 import { $retainedTodosBySession } from '@/store/todos'
 import { openSessionInNewWindow } from '@/store/windows'
@@ -130,6 +134,10 @@ export function ComposerStatusStack({ onSubmit, queue, sessionId }: ComposerStat
   const navigate = useNavigate()
   const location = useLocation()
   const view = useSessionView()
+  const messages = useStore(view.$messages)
+  const codexActivities = useMemo(() => codexSubagentActivitiesFromMessages(messages), [messages])
+  const destination = useStore($subagentDestination)
+  const subagentsBySession = useStore($subagentsBySession)
   const storedSessionId = useStore(view.$storedId)
   const statusTarget = durableStatusTarget(view.kind, location.pathname, storedSessionId, sessionId)
   const durableId = statusTarget.durableId
@@ -233,6 +241,13 @@ export function ComposerStatusStack({ onSubmit, queue, sessionId }: ComposerStat
 
   const sections: { key: string; node: ReactNode }[] = []
 
+  if (sessionId && codexActivities.length > 0) {
+    sections.push({
+      key: 'codex-subagents',
+      node: <CodexSubagentSection activities={codexActivities} sessionId={sessionId} />
+    })
+  }
+
   // Billing wall sits at the very top of the stack — it's the most important
   // thing above the composer when the account is out of credits. Rendered here
   // (not as a composer-disable) so slash commands stay usable.
@@ -263,6 +278,27 @@ export function ComposerStatusStack({ onSubmit, queue, sessionId }: ComposerStat
     sections.push({
       key: 'session-control',
       node: <SessionControlSections entry={controlEntry} onSubmit={onSubmit} sessionBusy={busy} sessionId={sessionId} />
+    })
+  }
+
+  if (
+    sessionId &&
+    destination !== 'card' &&
+    !groups.some(group => group.type === 'subagent') &&
+    (subagentsBySession[sessionId]?.length ?? 0) > 0
+  ) {
+    sections.push({
+      key: 'subagent',
+      node: (
+        <SeededSubagentSection
+          defaultCollapsed={!tasks.expanded}
+          durableId={durableId}
+          runtimeBelongsToRoute={Boolean(actionSessionId)}
+          seeded={seededSubagents}
+          sessionId={sessionId}
+          summary={subagentSummary}
+        />
+      )
     })
   }
 

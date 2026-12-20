@@ -29,6 +29,32 @@ describe('subagent store', () => {
     expect(item?.summary).toBe('done')
   })
 
+  it('normalizes the resolved route and flat effort at the consumer boundary', () => {
+    upsertSubagent('s1', {
+      goal: 'routed work',
+      status: 'running',
+      subagent_id: 'routed',
+      task_index: 0,
+      model: 'requested-model',
+      reasoning_effort: 'low',
+      route: { provider: 'openai-codex', model: 'resolved-model', reasoning_effort: 'high' }
+    })
+
+    expect(listFor('s1')[0]).toMatchObject({
+      model: 'resolved-model',
+      provider: 'openai-codex',
+      reasoningEffort: 'high'
+    })
+
+    upsertSubagent('s1', {
+      subagent_id: 'routed',
+      task_index: 0,
+      model: 'flat-model',
+      reasoningEffort: 'medium'
+    })
+    expect(listFor('s1')[0]).toMatchObject({ model: 'flat-model', reasoningEffort: 'medium' })
+  })
+
   it('accepts a terminal subagent.complete for an interrupted session, and still drops live progress', () => {
     upsertSubagent('stopped', { goal: 'finishing', status: 'running', subagent_id: 'sa-1', task_index: 0 })
 

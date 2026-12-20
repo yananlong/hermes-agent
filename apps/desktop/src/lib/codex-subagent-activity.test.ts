@@ -20,6 +20,24 @@ describe('Codex subagent activity parsing', () => {
     })
   })
 
+  it('uses the resolved nested route identity before flat requested metadata', () => {
+    expect(
+      codexSubagentActivityFromArgs({
+        agent_thread_id: 'child-route',
+        kind: 'completed',
+        model: 'requested-model',
+        reasoning_effort: 'low',
+        route: { provider: 'openai-codex', model: 'resolved-model', reasoning_effort: 'high' }
+      })
+    ).toEqual({
+      agentThreadId: 'child-route',
+      kind: 'completed',
+      model: 'resolved-model',
+      provider: 'openai-codex',
+      reasoningEffort: 'high'
+    })
+  })
+
   it.each([null, [], 'not json', { kind: 'unknown', agent_thread_id: 42, model: ' ' }])(
     'fails closed on malformed or missing activity fields: %j',
     value => {

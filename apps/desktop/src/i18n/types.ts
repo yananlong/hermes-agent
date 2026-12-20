@@ -3381,6 +3381,11 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
     background: (count: number) => string
     backgroundTask: string
     subagent: string
+    destination: string
+    card: string
+    sidePanel: string
+    both: string
+    openPanel: string
     goalActive: string
     goalBlocked: string
     goalNeedsYou: string

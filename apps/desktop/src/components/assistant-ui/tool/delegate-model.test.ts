@@ -53,6 +53,24 @@ describe('delegateRowsFromCall', () => {
     expect(rows[0]).toMatchObject({ activity: ['found it'], durationSeconds: 12, model: 'anthropic/claude-opus-5' })
   })
 
+  it('takes the resolved route identity from each settled result', () => {
+    const [row] = delegateRowsFromCall(
+      { tasks: [{ goal: 'A' }] },
+      {
+        results: [
+          {
+            status: 'completed',
+            model: 'requested-model',
+            reasoning_effort: 'low',
+            route: { provider: 'openai-codex', model: 'resolved-model', reasoning_effort: 'high' }
+          }
+        ]
+      }
+    )
+
+    expect(row).toMatchObject({ model: 'resolved-model', provider: 'openai-codex', reasoningEffort: 'high' })
+  })
+
   // #73728 / #85492: the delegate tool settles rows with 'ok', 'error' or
   // 'timeout' — anything that is not a success must render as failed instead
   // of hiding behind a green 'completed' check.

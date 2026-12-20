@@ -2851,6 +2851,7 @@ export interface SubagentSnapshot {
   goal?: string | null
   delegation_id?: string | null
   model?: string | null
+  route?: Record<string, unknown> | null
   started_at?: number | null
   status?: SubagentStatus | null
   tool_count?: number | null
@@ -2869,6 +2870,7 @@ export interface StoredSubagentSnapshot {
   goal?: string | null
   delegation_id?: string | null
   model?: string | null
+  route?: Record<string, unknown> | null
   started_at?: number | null
   ended_at?: number | null
   status?: SubagentStatus | null
@@ -2880,6 +2882,8 @@ export interface FailedDelegation {
   status: string
   goal?: string
   error?: string | null
+  model?: string | null
+  route?: Record<string, unknown> | null
   dispatched_at?: number | null
   completed_at?: number | null
 }
@@ -6941,6 +6945,7 @@ export interface SubagentEventPayload {
   delegation_id?: string | null
   depth?: number | null
   model?: string | null
+  route?: Record<string, unknown> | null
   tool_count?: number | null
   toolsets?: string[] | null
   input_tokens?: number | null

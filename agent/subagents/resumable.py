@@ -263,8 +263,10 @@ def _spec(child: Any) -> Optional[dict[str, Any]]:
     if not isinstance(build, dict) or not isinstance(session_id, str) or not session_id:
         return None
     route = build.get("route")
+    from agent.subagents.child_run import _route_report
     return {"goal": build.get("goal"), "context": build.get("context"), "toolsets": build.get("toolsets"),
             "endpoint": list(build.get("endpoint") or ()), "model": getattr(child, "model", None),
+            "route": _route_report(child),
             "session_id": session_id, "route_request": getattr(route, "request", None)}
 
 
@@ -489,6 +491,8 @@ def _stopped(record: dict[str, Any], entry: dict[str, Any], cause: Optional[str]
         record["auto_first_stopped_at"] = record["stopped_at"]
     if isinstance(entry.get("worktree"), dict):
         record["worktree"] = {**(record.get("worktree") or {}), **entry["worktree"]}
+    if isinstance(entry.get("route"), dict):
+        record["route"] = entry["route"]
     record["pin_paths"] = (_pin_paths(record) if pins is None else pins) if state == "resumable" else []
     return record, {"state": state, "pinned": state == "resumable" and bool(record["pin_paths"]),
                     "expires_at": time.time() + ttl * 3600, "stop_cause": cause}

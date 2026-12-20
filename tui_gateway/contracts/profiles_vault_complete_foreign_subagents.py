@@ -997,6 +997,7 @@ class SubagentSnapshot(Result):
     goal: str | None = None
     delegation_id: str | None = None
     model: str | None = None
+    route: dict[str, JsonValue] | None = None
     started_at: float | None = None
     status: SubagentStatus | None = None
     tool_count: int | None = None
@@ -1014,6 +1015,8 @@ class FailedDelegation(Result):
     status: str
     goal: str = ""
     error: str | None = None
+    model: str | None = None
+    route: dict[str, JsonValue] | None = None
     dispatched_at: float | None = None
     completed_at: float | None = None
 
@@ -1031,6 +1034,7 @@ class StoredSubagentSnapshot(Result):
     goal: str | None = None
     delegation_id: str | None = None
     model: str | None = None
+    route: dict[str, JsonValue] | None = None
     started_at: float | None = None
     ended_at: float | None = None
     status: SubagentStatus | None = None

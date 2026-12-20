@@ -513,6 +513,13 @@ def _register_child(
     # polls never rescan prompts or run Path.resolve() while holding the registry lock.
     goal_preview = _preview_goal(goal)
     owner_profile_home = _derive_owner_profile_home(child, parent_agent, owner_session_record)
+    route = _route_report(child)
+    identity_ref = getattr(child, "_progress_identity_ref", None)
+    if isinstance(identity_ref, dict):
+        if route is None:
+            identity_ref.pop("route", None)
+        else:
+            identity_ref["route"] = route
     _register_subagent({
         "subagent_id": _subagent_id,
         "parent_id": _str_or_none(getattr(child, "_parent_subagent_id", None)),
@@ -521,6 +528,7 @@ def _register_child(
         "goal_preview": goal_preview,
         "delegation_id": _str_or_none(getattr(child, "_delegation_id", None)),
         "model": _str_or_none(getattr(child, "model", None)),
+        "route": route,
         "started_at": time.time(), "status": "running", "tool_count": 0, "agent": child,
         # Owning conversation's durable session id (same lineage completion delivery routes by), sourced from the
         # child's stamp so it survives a parent_agent rebuild between dispatch and run; used for list/steer/stop

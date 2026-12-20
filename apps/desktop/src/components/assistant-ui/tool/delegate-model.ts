@@ -1,5 +1,5 @@
 import { firstStringField, normalize } from '@/lib/text'
-import type { SubagentProgress, SubagentStatus } from '@/store/subagents'
+import { type SubagentProgress, subagentRouteIdentity, type SubagentStatus } from '@/store/subagents'
 
 import { numberValue, parseMaybeObject } from './fallback-model'
 
@@ -19,6 +19,8 @@ export interface DelegateRow {
    *  against the subagent store, which stamps the same id on every native child. */
   delegationId?: string
   model?: string
+  provider?: string
+  reasoningEffort?: string
   /** The child's own session id, when it reported one — opens its window. */
   sessionId?: string
   status: DelegateRowStatus
@@ -95,6 +97,7 @@ export function delegateRowsFromCall(args: unknown, result: unknown, toolCallId 
   return titles.map((goal, index) => {
     const entry = finished[index]
     const summary = entry ? field(entry, 'summary') : ''
+    const identity = subagentRouteIdentity(entry ?? {})
 
     return {
       activity: summary ? [summary] : [],
@@ -102,7 +105,9 @@ export function delegateRowsFromCall(args: unknown, result: unknown, toolCallId 
       durationSeconds: entry ? (numberValue(entry.duration_seconds) ?? undefined) : undefined,
       goal,
       id: `${toolCallId}:${index}`,
-      model: entry ? field(entry, 'model') || undefined : undefined,
+      model: identity.model,
+      provider: identity.provider,
+      reasoningEffort: identity.reasoningEffort,
       status: entry ? settledRowStatus(field(entry, 'status')) : idle
     }
   })
@@ -115,6 +120,8 @@ function fromSubagent(live: SubagentProgress, fallbackId: string, fallbackGoal: 
     goal: live.goal || fallbackGoal,
     id: live.id || fallbackId,
     model: live.model,
+    provider: live.provider,
+    reasoningEffort: live.reasoningEffort,
     sessionId: live.sessionId,
     status: live.status
   }

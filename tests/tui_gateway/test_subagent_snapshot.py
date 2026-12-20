@@ -116,6 +116,37 @@ def test_snapshot_projects_only_this_sessions_runtime_records(runtime):
         assert finished.wait(10)
 
 
+def test_snapshot_projects_the_resolved_delegation_route(runtime):
+    from agent.subagents.child_run import _register_child
+    from agent.subagents.registry import _unregister_subagent
+
+    _server, owner, transport, call = runtime
+    child = SimpleNamespace(
+        _subagent_id="routed-child",
+        _delegate_depth=1,
+        _delegate_route={"backend": "advanced-delegation", "label": "deep"},
+        _parent_session_id="ui-owner",
+        model="requested-model",
+        provider="openai-codex",
+        reasoning_config={"enabled": True, "effort": "high"},
+    )
+    _register_child(child, None, "routed task", owner_session_id="ui-owner",
+                    owner_transport=transport, owner_session_record=owner)
+    try:
+        row = call("subagent.list")["result"]["subagents"][0]
+        assert row["model"] == "requested-model"
+        assert row["route"] == {
+            "backend": "advanced-delegation",
+            "label": "deep",
+            "provider": "openai-codex",
+            "model": "requested-model",
+            "reasoning_effort": "high",
+            "service_tier": "normal",
+        }
+    finally:
+        _unregister_subagent("routed-child")
+
+
 def test_live_tail_and_steer_share_exact_owner_and_end_with_child(runtime):
     from run_agent import AIAgent
     from agent.subagents.child_run import _register_child
@@ -380,9 +411,13 @@ def test_list_surfaces_failed_delegations_that_outlived_the_live_roster(runtime)
         bg._persist_dispatch({"delegation_id": did, "session_key": "", "origin_ui_session_id": ui,
                               "parent_session_id": None, "dispatched_at": time.time(), "goal": f"{did} goal"})
         bg._persist_completion({"delegation_id": did, "status": "error", "completed_at": time.time()},
-                               {"status": "error", "error": "interrupted: waiting for model response"})
+                               {"status": "error", "error": "interrupted: waiting for model response",
+                                "model": "resolved-model", "route": {"provider": "openai-codex", "model": "resolved-model",
+                                                                    "reasoning_effort": "high"}})
 
     snapshot = call("subagent.list")["result"]
     assert snapshot["subagents"] == []
     assert [(d["delegation_id"], d["goal"], d["status"]) for d in snapshot["delegations"]] == [
         ("d-mine", "d-mine goal", "error")]
+    assert snapshot["delegations"][0]["model"] == "resolved-model"
+    assert snapshot["delegations"][0]["route"]["reasoning_effort"] == "high"

@@ -1,8 +1,10 @@
 import { useStore } from '@nanostores/react'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { atom, computed } from 'nanostores'
+import { MemoryRouter } from 'react-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { ComposerStatusStack } from '@/app/chat/composer/status-stack'
 import { useSubagentSnapshot } from '@/app/chat/composer/status-stack/use-subagent-snapshot'
 import { type SessionView, SessionViewProvider } from '@/app/chat/session-view'
 import type { ClientSessionState } from '@/app/types'
@@ -23,6 +25,7 @@ import { closeOverviewPane } from '@/store/overview-pane'
 import { $activeSessionId, $selectedStoredSessionId } from '@/store/session'
 import * as sessionStates from '@/store/session-states'
 import { $shellChoice } from '@/store/shell-variant'
+import { setSubagentDestination } from '@/store/subagent-destination'
 import { $subagentsBySession, clearSessionSubagents, upsertSubagent } from '@/store/subagents'
 
 import { DelegateTool } from './delegate'
@@ -112,6 +115,21 @@ function renderCardBare(args: unknown, result: unknown = undefined, toolCallId =
       <ToolPanelOutlet />
       <DelegateTool args={args} result={result} toolCallId={toolCallId} />
     </I18nProvider>
+  )
+}
+
+function renderComposer() {
+  const session = makeView()
+
+  return render(
+    <MemoryRouter initialEntries={['/settings']}>
+      <I18nProvider configClient={null} initialLocale="en">
+        <SessionViewProvider value={session.view}>
+          <ToolPanelOutlet />
+          <ComposerStatusStack queue={null} sessionId={SESSION} />
+        </SessionViewProvider>
+      </I18nProvider>
+    </MemoryRouter>
   )
 }
 
@@ -237,6 +255,54 @@ describe('delegate card animation budget', () => {
 })
 
 
+describe('delegate route identity', () => {
+  const originalAnimate = Element.prototype.animate
+
+  beforeEach(() => {
+    Element.prototype.animate = vi.fn(() => ({ cancel() {} }) as unknown as Animation)
+  })
+
+  afterEach(() => {
+    Element.prototype.animate = originalAnimate
+  })
+
+  it('shows resolved model and effort in the transcript card and native side panel', async () => {
+    vi.spyOn(sessionStates, 'requestForOwnedSession').mockResolvedValue({
+      available: true,
+      text: 'child output',
+      truncated: false
+    } as never)
+    upsertSubagent(SESSION, {
+      child_session_id: CHILD,
+      goal: 'Inspect the delegate card',
+      status: 'completed',
+      subagent_id: 'worker-route',
+      model: 'resolved-model',
+      provider: 'openai-codex',
+      reasoningEffort: 'high'
+    })
+
+    renderCard(
+      { tasks: [{ goal: 'Inspect the delegate card' }] },
+      {
+        results: [
+          {
+            status: 'completed',
+            model: 'requested-model',
+            route: { provider: 'openai-codex', model: 'resolved-model', reasoning_effort: 'high' }
+          }
+        ]
+      },
+      'call-route'
+    )
+
+    expect(screen.getByText('Resolved Model · Effort: High')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Inspect the delegate card' }))
+    const panel = await screen.findByRole('region', { name: 'Inspect the delegate card' })
+    expect(within(panel).getByText(/Resolved Model · Effort: High/)).toBeTruthy()
+  })
+})
+
 describe('delegate card side panel', () => {
   let stopOverview: (() => void) | undefined
   const originalAnimate = Element.prototype.animate
@@ -268,6 +334,85 @@ describe('delegate card side panel', () => {
     $hiddenTreePanes.set(new Set())
     $shellChoice.set(null)
     closeOverviewPane()
+    setSubagentDestination('card')
+  })
+
+  it('offers card, side-panel, and both destinations with the card as default', async () => {
+    vi.spyOn(sessionStates, 'requestForOwnedSession').mockResolvedValue({
+      available: true,
+      text: 'child output',
+      truncated: false
+    } as never)
+    upsertSubagent(SESSION, {
+      child_session_id: CHILD,
+      goal: 'Destination task',
+      status: 'running',
+      subagent_id: 'worker-destination',
+      model: 'resolved-model',
+      reasoningEffort: 'high'
+    })
+
+    const view = renderComposer()
+    fireEvent.click(screen.getByRole('button', { name: /1 Subagent/ }))
+    const composer = () => view.container.querySelector('[data-slot="composer-subagents"]')
+    expect(composer()?.textContent).toContain('Destination task')
+    expect(composer()?.textContent).toContain('Effort: High')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Side panel' }))
+    expect(composer()?.textContent).not.toContain('Destination task')
+    fireEvent.click(screen.getByRole('button', { name: 'Open side panel' }))
+    expect(await screen.findByRole('region', { name: 'Destination task' })).toBeTruthy()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Both' }))
+    expect(composer()?.textContent).toContain('Destination task')
+    fireEvent.click(screen.getByRole('button', { name: 'Open side panel' }))
+    expect(screen.getAllByRole('region', { name: 'Destination task' })).toHaveLength(1)
+  })
+
+  it('keeps a side-panel route for completed native children in panel mode', async () => {
+    setSubagentDestination('panel')
+    upsertSubagent(SESSION, {
+      child_session_id: CHILD,
+      goal: 'Completed destination task',
+      status: 'completed',
+      subagent_id: 'worker-completed-destination'
+    })
+
+    renderComposer()
+    fireEvent.click(screen.getByRole('button', { name: 'Open side panel' }))
+    expect(await screen.findByRole('region', { name: 'Completed destination task' })).toBeTruthy()
+  })
+
+  it('uses the destination preference for the native transcript card', () => {
+    setSubagentDestination('panel')
+    renderCard({ tasks: [{ goal: 'Panel-only transcript' }] }, undefined, 'call-panel-only')
+    expect(screen.queryByRole('button', { name: 'Panel-only transcript' })).toBeNull()
+
+    act(() => setSubagentDestination('both'))
+    expect(screen.getByRole('button', { name: 'Panel-only transcript' })).toBeTruthy()
+  })
+
+  it('keeps resolved route identity in the native panel when the roster row is absent', async () => {
+    vi.spyOn(sessionStates, 'requestForOwnedSession').mockResolvedValue({
+      available: true,
+      text: 'child output',
+      truncated: false
+    } as never)
+
+    renderCardBare({ tasks: [] })
+    act(() =>
+      openNativeSubagentPanel({
+        childSessionId: CHILD,
+        goal: 'Missing roster route',
+        owner: { runtimeId: SESSION, storedSessionId: SESSION },
+        subagentId: 'missing-roster-route',
+        model: 'resolved-model',
+        reasoningEffort: 'high'
+      })
+    )
+
+    const panel = await screen.findByRole('region', { name: /Missing roster route/ })
+    expect(within(panel).getByText(/Resolved Model · Effort: High/)).toBeTruthy()
   })
 
   it('opens a native Hermes child in the side panel and re-fronts the same tab on a second click', async () => {

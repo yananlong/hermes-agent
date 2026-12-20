@@ -9,6 +9,7 @@ import { Button } from '@/components/ui/button'
 import { Codicon } from '@/components/ui/codicon'
 import { useViewedInterval } from '@/hooks/use-viewed-interval'
 import { useI18n } from '@/i18n'
+import { subagentRouteLabel } from '@/lib/subagent-route'
 import { useSessionSlice } from '@/lib/use-session-slice'
 import { type SubagentPaneOwner, useOwnerStoredSessionId } from '@/store/subagent-pane-owner'
 import { $subagentsBySession } from '@/store/subagents'
@@ -33,9 +34,11 @@ export const NativeSubagentView: FC<{
   childSessionId: string
   close: () => void
   goal: string
+  model?: string
   owner: SubagentPaneOwner
+  reasoningEffort?: string
   subagentId: string
-}> = ({ childSessionId, close, goal, owner, subagentId }) => {
+}> = ({ childSessionId, close, goal, model, owner, reasoningEffort, subagentId }) => {
   const { t } = useI18n()
   const headingId = useId()
   const headingRef = useRef<HTMLHeadingElement>(null)
@@ -72,6 +75,18 @@ export const NativeSubagentView: FC<{
           {t.common.close}
         </Button>
       </header>
+      {!item && (
+        <div
+          className="text-xs text-(--ui-text-tertiary)"
+          data-slot="native-subagent-route"
+        >
+          {subagentRouteLabel(model, reasoningEffort, {
+            model: t.settings.sections.model,
+            effort: t.shell.modelOptions.effort,
+            unknown: t.modelPicker.unknown
+          })}
+        </div>
+      )}
       {item && (
         <>
           <SubagentControls
@@ -103,12 +118,16 @@ export const NativeSubagentView: FC<{
 export function openNativeSubagentPanel({
   childSessionId,
   goal,
+  model,
   owner,
+  reasoningEffort,
   subagentId
 }: {
   childSessionId: string
   goal: string
+  model?: string
   owner: SubagentPaneOwner
+  reasoningEffort?: string
   subagentId: string
 }): void {
   openSubagentPane({
@@ -118,7 +137,9 @@ export function openNativeSubagentPanel({
         childSessionId={childSessionId}
         close={close}
         goal={goal}
+        model={model}
         owner={owner}
+        reasoningEffort={reasoningEffort}
         subagentId={subagentId}
       />
     ),

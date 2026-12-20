@@ -5,12 +5,15 @@ import { type FC, useMemo } from 'react'
 
 import { useSessionView } from '@/app/chat/session-view'
 import { TimelineTimestamp } from '@/components/assistant-ui/thread/timeline-timestamp'
+import { SubagentDestinationControl } from '@/components/assistant-ui/tool/subagent-destination-control'
 import { SCAFFOLD_GLYPH_CLASS, SCAFFOLD_LABEL_CLASS, SCAFFOLD_META_CLASS } from '@/components/chat/scaffold-row'
+import { StatusSection } from '@/components/chat/status-section'
 import { Codicon } from '@/components/ui/codicon'
 import { useI18n } from '@/i18n'
-import { codexSubagentActivityFromArgs } from '@/lib/codex-subagent-activity'
-import { displayModelName } from '@/lib/model-status-label'
+import { codexSubagentActivityFromArgs, type CodexSubagentActivityRow } from '@/lib/codex-subagent-activity'
+import { subagentRouteLabel } from '@/lib/subagent-route'
 import { cn } from '@/lib/utils'
+import { $subagentDestination, setSubagentDestination } from '@/store/subagent-destination'
 
 import { codexTraceTitle, openCodexSubagentTrace } from './codex-subagent-panel'
 
@@ -22,12 +25,19 @@ export const CodexSubagentActivity: FC<{ args: unknown; timestamp?: number }> = 
   const transcriptStoredId = useStore(sessionView.$transcriptStoredId)
   const runtimeSessionId = useStore(sessionView.$runtimeId)
   const activity = useMemo(() => codexSubagentActivityFromArgs(args), [args])
+  const destination = useStore($subagentDestination)
   const parentSessionId = storedSessionId || runtimeSessionId
   const canReadTrace = Boolean(parentSessionId && activity.agentThreadId)
 
   const status = activity.kind ? copy.kinds[activity.kind] : copy.unknownKind
 
-  const meta = [activity.model ? displayModelName(activity.model) : '', activity.reasoningEffort].filter(Boolean)
+  const meta = [
+    subagentRouteLabel(activity.model, activity.reasoningEffort, {
+      model: t.settings.sections.model,
+      effort: t.shell.modelOptions.effort,
+      unknown: t.modelPicker.unknown
+    })
+  ]
 
   const label = canReadTrace ? copy.openTrace : copy.traceUnavailable
 
@@ -43,6 +53,10 @@ export const CodexSubagentActivity: FC<{ args: unknown; timestamp?: number }> = 
       owner: { runtimeId: runtimeSessionId, storedSessionId: transcriptStoredId || storedSessionId },
       title: [codexTraceTitle(copy.traceTitle, status), ...meta].filter(Boolean).join(' · ')
     })
+  }
+
+  if (destination === 'panel') {
+    return null
   }
 
   return (
@@ -77,6 +91,79 @@ export const CodexSubagentActivity: FC<{ args: unknown; timestamp?: number }> = 
           <span className={SCAFFOLD_META_CLASS}>{status}</span>
         </div>
       )}
+    </div>
+  )
+}
+
+/** Codex activities are transcript rows, not native child records. Project them into the same
+ *  composer destination shelf so a Codex-only session has an explicit side-panel route too. */
+export function CodexSubagentSection({
+  activities,
+  sessionId
+}: {
+  activities: readonly CodexSubagentActivityRow[]
+  sessionId: string
+}) {
+  const { t } = useI18n()
+  const copy = t.assistant.tool.codexSubagentActivity
+  const sessionView = useSessionView()
+  const storedSessionId = useStore(sessionView.$storedId)
+  const transcriptStoredId = useStore(sessionView.$transcriptStoredId)
+  const runtimeSessionId = useStore(sessionView.$runtimeId)
+  const destination = useStore($subagentDestination)
+  const panelTarget = activities.findLast(row => row.activity.agentThreadId)
+
+  if (activities.length === 0) {
+    return null
+  }
+
+  const openPanel = () => {
+    const activity = panelTarget?.activity
+    const parentSessionId = storedSessionId || runtimeSessionId || sessionId
+    if (!activity?.agentThreadId || !parentSessionId) {
+      return
+    }
+
+    const status = activity.kind ? copy.kinds[activity.kind] : copy.unknownKind
+    const meta = subagentRouteLabel(activity.model, activity.reasoningEffort, {
+      model: t.settings.sections.model,
+      effort: t.shell.modelOptions.effort,
+      unknown: t.modelPicker.unknown
+    })
+    openCodexSubagentTrace({
+      activity: { ...activity, agentThreadId: activity.agentThreadId },
+      owner: { runtimeId: runtimeSessionId || sessionId, storedSessionId: transcriptStoredId || storedSessionId },
+      title: [codexTraceTitle(copy.traceTitle, status), meta].filter(Boolean).join(' · ')
+    })
+  }
+
+  return (
+    <div className="composer-no-drag min-w-0" data-slot="composer-codex-subagents">
+      <StatusSection
+        accessory={
+          <SubagentDestinationControl
+            destination={destination}
+            onChange={setSubagentDestination}
+            onOpenPanel={openPanel}
+            openDisabled={!panelTarget?.activity.agentThreadId}
+          />
+        }
+        defaultCollapsed={false}
+        icon={<Codicon className="text-(--ui-text-tertiary)" name="agent" size="0.8rem" />}
+        label={t.statusStack.subagents(activities.length)}
+      >
+        {destination !== 'panel' && (
+          <div className="max-h-[25vh] overflow-y-auto overscroll-y-auto">
+            {activities.map((row, index) => (
+              <CodexSubagentActivity
+                args={row.activity}
+                key={`${row.activity.agentThreadId ?? 'thread'}:${index}`}
+                timestamp={row.timestamp}
+              />
+            ))}
+          </div>
+        )}
+      </StatusSection>
     </div>
   )
 }

@@ -169,6 +169,64 @@ def test_labelled_route_result_reports_what_the_child_ran_on():
         "reasoning_effort": "none", "service_tier": "normal"}
 
 
+def test_live_completion_relay_carries_the_resolved_route():
+    from agent.subagents.child_run import _register_child
+    from agent.subagents.progress import _build_child_progress_callback
+    from agent.subagents.registry import _unregister_subagent
+
+    parent = _parent()
+    parent._delegate_spinner = None
+    parent.tool_progress_callback = MagicMock()
+    session_ref = {}
+    child = MagicMock()
+    child._subagent_id = "routed-live"
+    child._delegate_depth = 1
+    child._delegate_route = {"backend": "route-fields", "label": "deep"}
+    child._progress_identity_ref = session_ref
+    child._parent_session_id = None
+    child.session_id = "child-live"
+    child.model = "resolved-model"
+    child.provider = "openai-codex"
+    child.reasoning_config = {"enabled": True, "effort": "high"}
+    relay = _build_child_progress_callback(0, "routed task", parent, 1, subagent_id="routed-live",
+                                           model="requested-model", session_ref=session_ref)
+    _register_child(child, parent, "routed task", owner_session_id=None, owner_transport=None, owner_session_record=None)
+    try:
+        assert relay is not None
+        relay("subagent.complete", status="completed")
+        kwargs = parent.tool_progress_callback.call_args.kwargs
+        assert kwargs["route"]["provider"] == "openai-codex"
+        assert kwargs["route"]["model"] == "resolved-model"
+        assert kwargs["route"]["reasoning_effort"] == "high"
+    finally:
+        _unregister_subagent("routed-live")
+
+
+def test_durable_start_spec_keeps_the_resolved_route_for_stored_rosters():
+    from agent.subagents.resumable import _spec
+
+    child = MagicMock()
+    child._delegate_resume = {"goal": "routed", "context": None, "toolsets": [], "endpoint": ("p", "d")}
+    child.session_id = "child-stored"
+    child._delegate_route = {"backend": "route-fields", "label": "deep"}
+    child.model = "resolved-model"
+    child.provider = "openai-codex"
+    child.reasoning_config = {"enabled": True, "effort": "high"}
+
+    spec = _spec(child)
+    assert spec is not None and spec["route"] is not None
+    assert spec["route"]["reasoning_effort"] == "high"
+    assert spec["route"]["model"] == "resolved-model"
+
+
+def test_durable_stop_record_keeps_the_final_resolved_route():
+    from agent.subagents.resumable import _stopped
+
+    route = {"provider": "openai-codex", "model": "resolved-model", "reasoning_effort": "high"}
+    document, _columns = _stopped({}, {"status": "completed", "route": route}, None, cwd=None, pins=[])
+    assert document["route"] == route
+
+
 def test_every_backend_routed_result_names_its_backend_and_the_default_keeps_its_shape():
     """An unlabelled backend route still reports its backend and what ran; the default backend's children leave the
     result entry exactly as before."""
