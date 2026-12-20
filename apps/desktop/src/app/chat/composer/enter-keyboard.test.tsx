@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { HermesConnection } from '@/global'
 import { I18nProvider } from '@/i18n'
 import { $busyInputConfig } from '@/store/busy-input-mode'
-import { mainComposerScope } from '@/store/composer'
+import { clearComposerDraft, clearSessionDraft, mainComposerScope } from '@/store/composer'
 import {
   $queuedPromptsBySession,
   enqueueQueuedPrompt,
@@ -130,6 +130,8 @@ async function pressKey(
 
 beforeEach(() => {
   window.localStorage.clear()
+  clearSessionDraft('stored-keys')
+  clearComposerDraft()
   resetFrozenQueuedTransportsForTests()
   setSessionsLoading(false)
   setGatewayState('open')
@@ -139,6 +141,8 @@ beforeEach(() => {
 afterEach(() => {
   cleanup()
   mainComposerScope.clear()
+  clearSessionDraft('stored-keys')
+  clearComposerDraft()
   clearAllSessionStates()
   clearAllPrompts()
   endReplyPause('stored-keys')
@@ -164,7 +168,7 @@ describe('real ChatBar keyboard mapping', () => {
 
     const event = await pressKey(editor, {}, { browserNewline: true })
 
-    expect(event.defaultPrevented).toBe(false)
+    expect(event.defaultPrevented).toBe(true)
     expect(composerPlainText(editor)).toBe('first line\n')
     expect(onSubmit).not.toHaveBeenCalled()
     expect(onSteer).not.toHaveBeenCalled()
@@ -198,7 +202,7 @@ describe('real ChatBar keyboard mapping', () => {
 
     const event = await pressKey(editor, {}, { browserNewline: true })
 
-    expect(event.defaultPrevented).toBe(false)
+    expect(event.defaultPrevented).toBe(true)
     expect(composerPlainText(editor)).toBe('\n')
     expect(onSubmit).not.toHaveBeenCalled()
     expect(onSteer).not.toHaveBeenCalled()
@@ -224,22 +228,35 @@ describe('real ChatBar keyboard mapping', () => {
     expect(getQueuedPrompts('stored-keys')).toEqual([])
   })
 
-  it('busy explicit Enter delivers the queued draft to the live turn', async () => {
-    const { editor, onCancel, onSteer, onSubmit } = mount({ busy: true })
-    act(() => {
-      enqueueQueuedPrompt('stored-keys', { attachments: [], text: 'already queued' })
-    })
-    onSteer.mockClear()
+  it.each(['interrupt', 'queue', 'steer', null] as const)(
+    'busy explicit Enter delivers the queued draft to the live turn with mode steer (busyInputMode=%s)',
+    async mode => {
+      const connection = {
+        connectionId: 'local-keys',
+        mode: 'remote',
+        wsUrl: 'wss://keys.example/api/ws'
+      } as HermesConnection
+      $connection.set(connection)
+      $busyInputConfig.set(
+        mode === null ? null : { connection, mode, owner: JSON.stringify(['local-keys', 'default']) }
+      )
+      const { editor, onCancel, onSteer, onSubmit } = mount({ busy: true })
+      act(() => {
+        enqueueQueuedPrompt('stored-keys', { attachments: [], text: 'already queued' })
+      })
+      onSteer.mockClear()
 
-    const event = await pressKey(editor, { ctrlKey: true })
+      const event = await pressKey(editor, { ctrlKey: true })
 
-    expect(event.defaultPrevented).toBe(true)
-    await vi.waitFor(() => expect(onSteer).toHaveBeenCalledTimes(1))
-    expect(onSteer.mock.calls[0]?.[0]).toBe('already queued')
-    expect(onSubmit).not.toHaveBeenCalled()
-    expect(onCancel).not.toHaveBeenCalled()
-    expect(getQueuedPrompts('stored-keys')).toEqual([])
-  })
+      expect(event.defaultPrevented).toBe(true)
+      await vi.waitFor(() => expect(onSteer).toHaveBeenCalledTimes(1))
+      expect(onSteer.mock.calls[0]?.[0]).toBe('already queued')
+      expect(onSteer).toHaveBeenCalledWith('already queued', 'steer')
+      expect(onSubmit).not.toHaveBeenCalled()
+      expect(onCancel).not.toHaveBeenCalled()
+      expect(getQueuedPrompts('stored-keys')).toEqual([])
+    }
+  )
 
   it('plain Enter does not execute a slash command', async () => {
     const { editor, onCancel, onSteer, onSubmit } = mount({ busy: true })
@@ -247,7 +264,7 @@ describe('real ChatBar keyboard mapping', () => {
 
     const event = await pressKey(editor, {}, { browserNewline: true })
 
-    expect(event.defaultPrevented).toBe(false)
+    expect(event.defaultPrevented).toBe(true)
     expect(composerPlainText(editor)).toBe('/status\n')
     expect(onSubmit).not.toHaveBeenCalled()
     expect(onSteer).not.toHaveBeenCalled()
@@ -360,6 +377,23 @@ describe('real ChatBar keyboard mapping', () => {
       expect(onSteer).not.toHaveBeenCalled()
       expect(onCancel).not.toHaveBeenCalled()
       expect(getQueuedPrompts('stored-keys')).toEqual([])
+    }
+  )
+
+  it.each([false, true])(
+    'replyPaused queues Cmd/Ctrl+Shift+Enter while busy=false (disabled=%s)',
+    async disabled => {
+      markReplyPaused('stored-keys')
+      const { editor, onCancel, onSteer, onSubmit } = mount({ busy: false, disabled })
+      await type(editor, 'queue this')
+
+      const event = await pressKey(editor, { ctrlKey: true, shiftKey: true })
+
+      expect(event.defaultPrevented).toBe(true)
+      expect(getQueuedPrompts('stored-keys').map(entry => entry.text)).toEqual(['queue this'])
+      expect(onSubmit).not.toHaveBeenCalled()
+      expect(onSteer).not.toHaveBeenCalled()
+      expect(onCancel).not.toHaveBeenCalled()
     }
   )
 

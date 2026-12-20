@@ -247,7 +247,7 @@ function ComposerPrimaryAction({
   }
 
   const label = showStop ? t.composer.stop : sendLabel
-  const shortcutAction = showStop ? 'composer.cancel' : busyAction === 'queue' ? 'composer.queue' : 'composer.send'
+  const shortcutAction = showStop ? 'composer.cancel' : busy && busyAction === 'queue' ? 'composer.queue' : 'composer.send'
 
   return (
     <Tip label={<TipKeybindLabel actionId={shortcutAction} text={label} />} placement="control">

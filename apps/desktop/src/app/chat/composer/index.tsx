@@ -26,6 +26,7 @@ import { triggerHaptic } from '@/lib/haptics'
 import { $touchPointer } from '@/lib/touch-interaction'
 import { useStoreSelector } from '@/lib/use-session-slice'
 import { cn } from '@/lib/utils'
+import { changesBackend } from '@/store/backend-transition'
 import { sessionCompacting } from '@/store/compaction'
 import { newSessionDraftAnnouncedFor } from '@/store/composer'
 import { draftRetry } from '@/store/composer-draft-retry'
@@ -112,6 +113,7 @@ import { RestoredDraftNotice } from './restored-draft-notice'
 import {
   beginComposerComposition,
   insertComposerContentsAtCaret,
+  insertComposerNewline,
   RICH_INPUT_SLOT
 } from './rich-editor'
 import { useComposerScope, useComposerSurfaceId } from './scope'
@@ -1280,10 +1282,26 @@ export function ChatBar({
     // existing list-newline behavior) and never sends, steers, queues, drains,
     // or delivers. Explicit actions use the Cmd/Ctrl shortcuts below.
     if (event.key === 'Enter' && !event.metaKey && !event.ctrlKey && !event.shiftKey) {
+      if (inputDisabled || changesBackend(backendTransition)) {
+        event.preventDefault()
+
+        return
+      }
+
       if (applyComposerListEnter(event.currentTarget, event.repeat, recordUndoPoint)) {
         event.preventDefault()
         flushEditorToDraft(event.currentTarget)
+
+        return
       }
+
+      // Chromium's native paragraph becomes a blank block that the draft
+      // normalizer correctly treats as editing junk. Insert the editor's own
+      // single logical newline instead, then use the normal draft flush.
+      event.preventDefault()
+      recordUndoPoint()
+      insertComposerNewline(event.currentTarget)
+      flushEditorToDraft(event.currentTarget)
 
       return
     }
@@ -1306,7 +1324,7 @@ export function ChatBar({
       const hasLivePayload = editorText.trim().length > 0 || attachments.length > 0
 
       if (event.shiftKey) {
-        if (busy) {
+        if (busy || replyPaused) {
           queueDraft()
         }
 

@@ -411,6 +411,39 @@ export function insertComposerContentsAtCaret(editor: HTMLElement, text: string,
   revealCaret(editor)
 }
 
+/** Insert one logical newline without Chromium's paragraph wrapper. A text
+ *  newline is intentional: the editor uses `white-space: pre-wrap`, and it keeps
+ *  an empty composer from turning its placeholder <br> into extra newlines. */
+export function insertComposerNewline(editor: HTMLElement) {
+  const selection = window.getSelection()
+  const range = selection?.rangeCount ? selection.getRangeAt(0) : null
+  const empty = composerPlainText(editor) === ''
+
+  if (empty) {
+    editor.replaceChildren()
+  }
+
+  const target = !empty && range && editor.contains(range.commonAncestorContainer)
+    ? range
+    : document.createRange()
+
+  if (empty || !range || !editor.contains(range.commonAncestorContainer)) {
+    target.selectNodeContents(editor)
+    target.collapse(!empty ? false : true)
+  } else {
+    target.deleteContents()
+  }
+
+  const newline = document.createTextNode('\n')
+  target.insertNode(newline)
+  target.setStartAfter(newline)
+  target.collapse(true)
+  selection?.removeAllRanges()
+  selection?.addRange(target)
+  markEditorEmptiness(editor)
+  revealCaret(editor)
+}
+
 /** Range covering exactly `length` serialized characters immediately before a
  *  collapsed caret, spanning Chromium's split text nodes. Null when the caret
  *  isn't a collapsed selection in `editor`, or when a chip/<br>/block boundary

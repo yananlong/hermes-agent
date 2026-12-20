@@ -194,6 +194,17 @@ describe('ComposerControls shortcut tooltips', () => {
     await expectShortcutTooltip('Queue message', 'Ctrl+Shift+↵')
   })
 
+  it('labels idle nonempty Send with the send chord even when the derived action is queue', async () => {
+    renderControls({ busy: false, busyAction: 'queue', hasComposerPayload: true })
+
+    fireEvent.pointerMove(screen.getByLabelText('Send'), { pointerType: 'mouse' })
+    const tooltip = await screen.findByRole('tooltip')
+
+    expect(tooltip.textContent).toContain('Send')
+    expect(tooltip.textContent).toContain('Ctrl+↵')
+    expect(tooltip.textContent).not.toContain('Ctrl+Shift+↵')
+  })
+
   it('hides Queue while idle even if the composer has a payload', () => {
     renderControls({ busy: false, busyAction: 'queue', hasComposerPayload: true })
 

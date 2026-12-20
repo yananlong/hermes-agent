@@ -32,6 +32,12 @@ import { TranscriptWindowProvider } from '@/components/assistant-ui/thread/trans
 import { I18nProvider } from '@/i18n'
 import { type ChatMessage, toChatMessages } from '@/lib/chat-messages'
 import { createClientSessionState } from '@/lib/chat-runtime'
+import {
+  $queuedPromptsBySession,
+  enqueueQueuedPrompt,
+  getQueuedPrompts,
+  resetFrozenQueuedTransportsForTests
+} from '@/store/composer-queue'
 import type { SessionResumeResult } from '@/types/hermes'
 
 stubThreadEnvironment()
@@ -260,10 +266,14 @@ describe('two attached desktop viewers of one correction', () => {
   beforeEach(() => {
     vi.useFakeTimers()
     window.localStorage.clear()
+    $queuedPromptsBySession.set({})
+    resetFrozenQueuedTransportsForTests()
   })
 
   afterEach(() => {
     cleanup()
+    $queuedPromptsBySession.set({})
+    resetFrozenQueuedTransportsForTests()
     vi.useRealTimers()
     vi.restoreAllMocks()
   })
@@ -370,6 +380,31 @@ describe('two attached desktop viewers of one correction', () => {
       // Order survives the reconnect: the correction is above the output that followed it.
       expect(text.indexOf(CORRECTION), label).toBeLessThan(text.indexOf(AFTER))
     }
+  })
+
+  it('control: real ChatBar empty busy queued Enter emits one steer RPC', async () => {
+    const { submitter } = mountTwoViewers()
+
+    act(() => {
+      enqueueQueuedPrompt(SID, { attachments: [], text: CORRECTION })
+    })
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(50)
+    })
+
+    const editor = submitter.editor
+    expect(editor).toBeDefined()
+    await act(async () => {
+      fireEvent.keyDown(editor!, { key: 'Enter', ctrlKey: true })
+      await Promise.resolve()
+      await vi.advanceTimersByTimeAsync(0)
+    })
+
+    expect({
+      redirect: submitter.requests.filter(request => request.method === 'session.redirect').length,
+      steer: submitter.requests.filter(request => request.method === 'session.steer').length
+    }).toEqual({ redirect: 0, steer: 1 })
+    expect(getQueuedPrompts(SID)).toEqual([])
   })
 
   it('control: real ChatBar explicit steer emits one RPC and renders one correction row', async () => {
