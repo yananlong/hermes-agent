@@ -102,6 +102,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  window.dispatchEvent(new MouseEvent('pointercancel', { bubbles: true }))
   document.body.innerHTML = ''
   $layoutTree.set(null)
   $selectedStoredSessionId.set(null)
@@ -420,5 +421,48 @@ describe('session tab strip geometry after horizontal scroll', () => {
     } finally {
       window.dispatchEvent(new MouseEvent('pointerup', { bubbles: true, clientX: 1080, clientY: 20 }))
     }
+  })
+
+  it('publishes and commits the live insertion slot after scroll without another pointer move', async () => {
+    const { source, shiftTabsRight } = mountSessionTabStrip()
+    const strip = document.querySelector<HTMLElement>('[data-zone-tabstrip="g1"]')!
+
+    startSessionDrag({ id: 'dragged', profile: 'default', title: 'Dragged chat' }, {
+      button: 0,
+      clientX: 1016,
+      clientY: 20,
+      currentTarget: source,
+      pointerId: 1
+    } as unknown as ReactPointerEvent<HTMLElement>)
+
+    window.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, clientX: 1080, clientY: 20 }))
+    await new Promise(resolve => requestAnimationFrame(resolve))
+    expect($dropHint.get()).toMatchObject({ stack: { before: null } })
+
+    shiftTabsRight(200)
+    strip.dispatchEvent(new Event('scroll'))
+    expect($dropHint.get()).toMatchObject({ stack: { before: 'notes' } })
+
+    window.dispatchEvent(new MouseEvent('pointerup', { bubbles: true, clientX: 1080, clientY: 20 }))
+    expect(openSessionTile).toHaveBeenCalledWith('dragged', 'center', 'workspace', 'notes')
+  })
+
+  it('re-resolves the final pointerup geometry when no move frame is pending', async () => {
+    const { source } = mountSessionTabStrip()
+
+    startSessionDrag({ id: 'dragged', profile: 'default', title: 'Dragged chat' }, {
+      button: 0,
+      clientX: 1016,
+      clientY: 20,
+      currentTarget: source,
+      pointerId: 1
+    } as unknown as ReactPointerEvent<HTMLElement>)
+
+    window.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, clientX: 1080, clientY: 20 }))
+    await new Promise(resolve => requestAnimationFrame(resolve))
+    expect($dropHint.get()).toMatchObject({ stack: { before: null } })
+
+    window.dispatchEvent(new MouseEvent('pointerup', { bubbles: true, clientX: 850, clientY: 20 }))
+    expect(openSessionTile).toHaveBeenCalledWith('dragged', 'center', 'workspace', 'notes')
   })
 })

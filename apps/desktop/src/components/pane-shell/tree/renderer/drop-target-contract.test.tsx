@@ -6,7 +6,7 @@ import { registry } from '@/contrib/registry'
 import { I18nProvider } from '@/i18n'
 import { stubMenuDomApis, stubResizeObserver } from '@/test/jsdom'
 
-import { group, split } from '../model'
+import { findGroup, group, split } from '../model'
 import { $dropHint, $hiddenTreePanes, $layoutTree, $treeDragging } from '../store'
 import { $tabSelection } from '../tab-selection'
 
@@ -331,7 +331,7 @@ describe('tab-strip insertion caret geometry', () => {
     ).toEqual(expected)
   })
 
-  it('keeps the append caret aligned when the strip scrolls without another pointer move', async () => {
+  it('publishes, paints, and commits the live slot after strip scroll without another pointer move', async () => {
     mountTree(['files', 'notes', 'browser'])
     await dragTab('browser', { x: 1080, y: 20 })
     expect($dropHint.get()).toMatchObject({ stack: { before: null } })
@@ -340,14 +340,20 @@ describe('tab-strip insertion caret geometry', () => {
     fireEvent.scroll(globalThis.document.querySelector('[data-zone-tabstrip="tools"] [role="tablist"]')!)
     await flush()
 
+    expect($dropHint.get()).toMatchObject({ stack: { before: 'notes' } })
     const targetRect = tab('tools', 'notes')!.getBoundingClientRect()
-    const expected = { x: targetRect.right, y: targetRect.top + targetRect.height / 2 }
+    const expected = { x: targetRect.left, y: targetRect.top + targetRect.height / 2 }
     const actual = caretCentre('tools')
 
     expect(
       actual,
       `caret centre actual (${actual.x}px, ${actual.y}px), expected (${expected.x}px, ${expected.y}px)`
     ).toEqual(expected)
+
+    fireEvent.pointerUp(window, { clientX: 1080, clientY: 20, pointerId: 1, pointerType: 'mouse' })
+    await flush()
+
+    expect(findGroup($layoutTree.get()!, 'tools')?.panes).toEqual(['files', 'browser', 'notes'])
   })
 })
 
@@ -387,6 +393,7 @@ function mountZoneStripProbe() {
 
   return {
     source,
+    strip,
     shiftTargetRight(distance: number) {
       for (const [id, box] of Object.entries(boxes)) {
         ownRect(globalThis.document.querySelector(`[data-tree-tab="${id}"]`)!, {
@@ -398,6 +405,146 @@ function mountZoneStripProbe() {
     }
   }
 }
+
+function mountDirectReorderProbe() {
+  globalThis.document.body.innerHTML = `
+    <div data-tree-group="source">
+      <div data-zone-tabstrip="source">
+        <div data-tree-tab="files"></div>
+        <div data-tree-tab="notes"></div>
+        <div data-tree-tab="browser"></div>
+      </div>
+    </div>
+  `
+
+  const ownRect = (element: Element, box: Box) => {
+    element.getBoundingClientRect = () => domRect(box)
+  }
+  const strip = globalThis.document.querySelector<HTMLElement>('[data-zone-tabstrip="source"]')!
+  ownRect(strip, { left: 800, top: 0, right: 1100, bottom: 36 })
+
+  const boxes = {
+    files: { left: 808, top: 8, right: 888, bottom: 36 },
+    notes: { left: 892, top: 8, right: 972, bottom: 36 },
+    browser: { left: 976, top: 8, right: 1056, bottom: 36 }
+  }
+  for (const [id, box] of Object.entries(boxes)) {
+    ownRect(globalThis.document.querySelector(`[data-tree-tab="${id}"]`)!, box)
+  }
+
+  $layoutTree.set(group(['files', 'notes', 'browser'], { id: 'source' }))
+
+  return {
+    source: globalThis.document.querySelector<HTMLElement>('[data-tree-tab="browser"]')!,
+    strip,
+    shiftTabsRight(distance: number) {
+      for (const [id, box] of Object.entries(boxes)) {
+        ownRect(globalThis.document.querySelector(`[data-tree-tab="${id}"]`)!, {
+          ...box,
+          left: box.left + distance,
+          right: box.right + distance
+        })
+      }
+    }
+  }
+}
+
+describe('scroll then release publishes and commits live geometry', () => {
+  it('commits a direct generic reorder at the slot resolved after scroll', async () => {
+    const { source, strip, shiftTabsRight } = mountDirectReorderProbe()
+
+    startPaneDrag(
+      'browser',
+      {
+        button: 0,
+        clientX: 1016,
+        clientY: 20,
+        currentTarget: source,
+        pointerId: 1,
+        preventDefault: () => {},
+        stopPropagation: () => {}
+      } as unknown as Parameters<typeof startPaneDrag>[1],
+      undefined,
+      { groupId: 'source', strip }
+    )
+
+    fireEvent.pointerMove(window, { clientX: 1080, clientY: 20, pointerId: 1, pointerType: 'mouse' })
+    await flush()
+    expect($dropHint.get()).toMatchObject({ stack: { before: null } })
+
+    shiftTabsRight(200)
+    strip.dispatchEvent(new Event('scroll'))
+    await flush()
+    expect($dropHint.get()).toMatchObject({ stack: { before: 'notes' } })
+
+    fireEvent.pointerUp(window, { clientX: 1080, clientY: 20, pointerId: 1, pointerType: 'mouse' })
+    expect(findGroup($layoutTree.get()!, 'source')?.panes).toEqual(['files', 'browser', 'notes'])
+  })
+
+  it('commits a direct zone-strip drop at the slot resolved after scroll', async () => {
+    const { source, strip, shiftTargetRight } = mountZoneStripProbe()
+
+    startPaneDrag('files', {
+      button: 0,
+      clientX: 140,
+      clientY: 20,
+      currentTarget: source,
+      pointerId: 1,
+      preventDefault: () => {},
+      stopPropagation: () => {}
+    } as unknown as Parameters<typeof startPaneDrag>[1])
+
+    fireEvent.pointerMove(window, { clientX: 1080, clientY: 20, pointerId: 1, pointerType: 'mouse' })
+    await flush()
+    expect($dropHint.get()).toMatchObject({ stack: { before: null } })
+
+    shiftTargetRight(200)
+    strip.dispatchEvent(new Event('scroll'))
+    await flush()
+    expect($dropHint.get()).toMatchObject({ stack: { before: 'browser' } })
+
+    fireEvent.pointerUp(window, { clientX: 1080, clientY: 20, pointerId: 1, pointerType: 'mouse' })
+    expect(findGroup($layoutTree.get()!, 'target')?.panes).toEqual(['notes', 'files', 'browser'])
+  })
+
+  it('commits a highlighted zone-strip drop at the slot resolved after scroll', async () => {
+    const { source, strip, shiftTargetRight } = mountZoneStripProbe()
+
+    startPaneDrag('files', {
+      button: 0,
+      clientX: 140,
+      clientY: 20,
+      currentTarget: source,
+      pointerId: 1,
+      preventDefault: () => {},
+      stopPropagation: () => {}
+    } as unknown as Parameters<typeof startPaneDrag>[1])
+
+    fireEvent.pointerMove(window, {
+      clientX: 1080,
+      clientY: 20,
+      pointerId: 1,
+      pointerType: 'mouse',
+      shiftKey: true
+    })
+    await flush()
+    expect($dropHint.get()).toMatchObject({ stack: { before: null } })
+
+    shiftTargetRight(200)
+    strip.dispatchEvent(new Event('scroll'))
+    await flush()
+    expect($dropHint.get()).toMatchObject({ stack: { before: 'browser' } })
+
+    fireEvent.pointerUp(window, {
+      clientX: 1080,
+      clientY: 20,
+      pointerId: 1,
+      pointerType: 'mouse',
+      shiftKey: true
+    })
+    expect(findGroup($layoutTree.get()!, 'target')?.panes).toEqual(['notes', 'files', 'browser'])
+  })
+})
 
 describe('generic pane strip geometry after horizontal scroll', () => {
   it('re-resolves a zone strip slot from live tab rectangles', async () => {

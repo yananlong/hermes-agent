@@ -263,6 +263,7 @@ export function startDragSession(e: ReactPointerEvent<HTMLElement>, spec: DragSe
   // rAF-coalesced move processing: the raw handler only records the latest
   // point; all hit testing happens at most once per frame.
   let pending: { x: number; y: number; shift: boolean } | null = null
+  let lastPoint: { x: number; y: number; shift: boolean } | null = null
   let raf = 0
 
   // Cursor writes are per-frame; only touch the style when the value changes.
@@ -344,8 +345,23 @@ export function startDragSession(e: ReactPointerEvent<HTMLElement>, spec: DragSe
     }
   }
 
+  // Scroll does not emit pointermove. Re-resolve at the last pointer position
+  // so the published hint and every resolver's commit state follow live rects.
+  const onScroll = () => {
+    if (!engaged || !lastPoint) {
+      return
+    }
+
+    if (pending) {
+      flushMove()
+    } else {
+      processMove(lastPoint.x, lastPoint.y, lastPoint.shift)
+    }
+  }
+
   const onMove = (ev: PointerEvent) => {
-    pending = { shift: ev.shiftKey, x: ev.clientX, y: ev.clientY }
+    lastPoint = { shift: ev.shiftKey, x: ev.clientX, y: ev.clientY }
+    pending = lastPoint
     raf ||= requestAnimationFrame(flushMove)
   }
 
@@ -381,6 +397,7 @@ export function startDragSession(e: ReactPointerEvent<HTMLElement>, spec: DragSe
     window.removeEventListener('pointerup', onUp, true)
     window.removeEventListener('pointercancel', onCancel, true)
     window.removeEventListener('keydown', onKey, true)
+    window.removeEventListener('scroll', onScroll, true)
 
     if (engaged) {
       suppressDragClick(commit)
@@ -398,7 +415,14 @@ export function startDragSession(e: ReactPointerEvent<HTMLElement>, spec: DragSe
     $treeDragging.set(null)
   }
 
-  const onUp = () => finish(true)
+  const onUp = (ev: PointerEvent) => {
+    if (engaged) {
+      lastPoint = { shift: ev.shiftKey, x: ev.clientX, y: ev.clientY }
+      pending = lastPoint
+    }
+
+    finish(true)
+  }
   const onCancel = () => finish(false)
 
   // Esc aborts the drag — the target selection vanishes and nothing moves,
@@ -417,6 +441,7 @@ export function startDragSession(e: ReactPointerEvent<HTMLElement>, spec: DragSe
   window.addEventListener('pointerup', onUp, true)
   window.addEventListener('pointercancel', onCancel, true)
   window.addEventListener('keydown', onKey, true)
+  window.addEventListener('scroll', onScroll, true)
 }
 
 // ---------------------------------------------------------------------------

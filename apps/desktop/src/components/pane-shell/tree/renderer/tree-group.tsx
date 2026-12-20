@@ -1340,8 +1340,8 @@ function StripDropCaret({ groupId, stripRef }: { groupId: string; stripRef: RefO
       return
     }
 
-    // Scrolling changes viewport rects without changing the published slot.
-    // Re-render so the caret follows the target instead of staying at the old x.
+    // Scrolling changes viewport rects. The drag session republishes the active
+    // slot; this local render also keeps the caret aligned when that slot stays put.
     const onScroll = () => setScrollGeometry(value => value + 1)
     list.addEventListener('scroll', onScroll, { passive: true })
 
