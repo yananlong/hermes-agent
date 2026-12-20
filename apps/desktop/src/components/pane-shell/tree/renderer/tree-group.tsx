@@ -1327,8 +1327,28 @@ function StripDropCaret({ groupId, stripRef }: { groupId: string; stripRef: RefO
   const hint = useStore($dropHint)
   const strip = stripRef.current
   const stack = hint?.groupId === groupId ? hint.stack : undefined
+  const active = stack !== undefined
+  const [, setScrollGeometry] = useState(0)
 
-  if (stack === undefined || !strip) {
+  useEffect(() => {
+    if (!active || !strip) {
+      return
+    }
+
+    const list = strip.querySelector<HTMLElement>('[role="tablist"]')
+    if (!list) {
+      return
+    }
+
+    // Scrolling changes viewport rects without changing the published slot.
+    // Re-render so the caret follows the target instead of staying at the old x.
+    const onScroll = () => setScrollGeometry(value => value + 1)
+    list.addEventListener('scroll', onScroll, { passive: true })
+
+    return () => list.removeEventListener('scroll', onScroll)
+  }, [active, strip])
+
+  if (!active || !strip) {
     return null
   }
 

@@ -10,6 +10,8 @@ import { group, split } from '../model'
 import { $dropHint, $hiddenTreePanes, $layoutTree, $treeDragging } from '../store'
 import { $tabSelection } from '../tab-selection'
 
+import { startPaneDrag } from './drag-session'
+
 import { LayoutTreeRoot } from '.'
 
 /**
@@ -38,6 +40,9 @@ const CHAT: Box = { bottom: 600, left: 0, right: 800, top: 0 }
 const TOOLS: Box = { bottom: 600, left: 800, right: 1100, top: 0 }
 /** The tab strip band of the tool zone (the drag starts inside it). */
 const TOOLS_STRIP: Box = { bottom: 36, left: 800, right: 1100, top: 0 }
+
+// Positive values model horizontal scrolling that moves tab content right.
+let toolsScrollOffset = 0
 
 function domRect(box: Box): DOMRect {
   return {
@@ -141,6 +146,7 @@ beforeAll(() => {
 })
 
 beforeEach(() => {
+  toolsScrollOffset = 0
   $dropHint.set(null)
   $treeDragging.set(null)
   $tabSelection.set(null)
@@ -166,7 +172,9 @@ beforeEach(() => {
     const paneId = this.dataset.treeTab
 
     if (paneId) {
-      return domRect(tabBox(TOOLS, ['files', 'notes', 'browser'].indexOf(paneId)))
+      const box = tabBox(TOOLS, ['files', 'notes', 'browser'].indexOf(paneId))
+
+      return domRect({ ...box, left: box.left + toolsScrollOffset, right: box.right + toolsScrollOffset })
     }
 
     return domRect({ bottom: 0, left: 0, right: 0, top: 0 })
@@ -301,5 +309,154 @@ describe('tab-strip insertion caret geometry', () => {
       actual,
       `caret centre actual (${actual.x}px, ${actual.y}px), expected (${expected.x}px, ${expected.y}px)`
     ).toEqual(expected)
+  })
+
+  it('re-resolves a before caret from live tab geometry after horizontal strip scroll', async () => {
+    mountTree(['files', 'notes', 'browser'])
+    await dragTab('browser', { x: 1080, y: 20 })
+    expect($dropHint.get()).toMatchObject({ stack: { before: null } })
+
+    toolsScrollOffset = 200
+    fireEvent.pointerMove(window, { clientX: 1080, clientY: 20, pointerId: 1, pointerType: 'mouse' })
+    await flush()
+
+    expect($dropHint.get()).toMatchObject({ stack: { before: 'notes' } })
+    const targetRect = tab('tools', 'notes')!.getBoundingClientRect()
+    const expected = { x: targetRect.left, y: targetRect.top + targetRect.height / 2 }
+    const actual = caretCentre('tools')
+
+    expect(
+      actual,
+      `caret centre actual (${actual.x}px, ${actual.y}px), expected (${expected.x}px, ${expected.y}px)`
+    ).toEqual(expected)
+  })
+
+  it('keeps the append caret aligned when the strip scrolls without another pointer move', async () => {
+    mountTree(['files', 'notes', 'browser'])
+    await dragTab('browser', { x: 1080, y: 20 })
+    expect($dropHint.get()).toMatchObject({ stack: { before: null } })
+
+    toolsScrollOffset = 200
+    fireEvent.scroll(globalThis.document.querySelector('[data-zone-tabstrip="tools"] [role="tablist"]')!)
+    await flush()
+
+    const targetRect = tab('tools', 'notes')!.getBoundingClientRect()
+    const expected = { x: targetRect.right, y: targetRect.top + targetRect.height / 2 }
+    const actual = caretCentre('tools')
+
+    expect(
+      actual,
+      `caret centre actual (${actual.x}px, ${actual.y}px), expected (${expected.x}px, ${expected.y}px)`
+    ).toEqual(expected)
+  })
+})
+
+/** A generic pane dragged into another zone's strip, with authored scroll geometry. */
+function mountZoneStripProbe() {
+  globalThis.document.body.innerHTML = `
+    <div data-tree-group="source"><div data-tree-tab="files"></div></div>
+    <div data-tree-group="target">
+      <div data-zone-tabstrip="target">
+        <div data-tree-tab="notes"></div>
+        <div data-tree-tab="browser"></div>
+      </div>
+    </div>
+  `
+
+  const ownRect = (element: Element, box: Box) => {
+    element.getBoundingClientRect = () => domRect(box)
+  }
+  const sourceZone = globalThis.document.querySelector('[data-tree-group="source"]')!
+  const targetZone = globalThis.document.querySelector('[data-tree-group="target"]')!
+  const strip = globalThis.document.querySelector('[data-zone-tabstrip="target"]')!
+  ownRect(sourceZone, { left: 0, top: 0, right: 700, bottom: 800 })
+  ownRect(targetZone, { left: 700, top: 0, right: 1200, bottom: 800 })
+  ownRect(strip, { left: 800, top: 0, right: 1100, bottom: 36 })
+
+  const source = globalThis.document.querySelector<HTMLElement>('[data-tree-tab="files"]')!
+  ownRect(source, { left: 100, top: 8, right: 180, bottom: 36 })
+  const boxes = {
+    notes: { left: 808, top: 8, right: 888, bottom: 36 },
+    browser: { left: 892, top: 8, right: 972, bottom: 36 }
+  }
+  for (const [id, box] of Object.entries(boxes)) {
+    ownRect(globalThis.document.querySelector(`[data-tree-tab="${id}"]`)!, box)
+  }
+
+  $layoutTree.set(split('row', [group(['files'], { id: 'source' }), group(['notes', 'browser'], { id: 'target' })], [1, 1], 'root'))
+
+  return {
+    source,
+    shiftTargetRight(distance: number) {
+      for (const [id, box] of Object.entries(boxes)) {
+        ownRect(globalThis.document.querySelector(`[data-tree-tab="${id}"]`)!, {
+          ...box,
+          left: box.left + distance,
+          right: box.right + distance
+        })
+      }
+    }
+  }
+}
+
+describe('generic pane strip geometry after horizontal scroll', () => {
+  it('re-resolves a zone strip slot from live tab rectangles', async () => {
+    const { source, shiftTargetRight } = mountZoneStripProbe()
+    const move = async (x: number) => {
+      fireEvent.pointerMove(window, { clientX: x, clientY: 20, pointerId: 1, pointerType: 'mouse' })
+      await flush()
+    }
+
+    startPaneDrag('files', {
+      button: 0,
+      clientX: 140,
+      clientY: 20,
+      currentTarget: source,
+      pointerId: 1,
+      preventDefault: () => {},
+      stopPropagation: () => {}
+    } as unknown as Parameters<typeof startPaneDrag>[1])
+
+    try {
+      await move(1080)
+      expect($dropHint.get()).toMatchObject({ stack: { before: null } })
+
+      shiftTargetRight(200)
+      await move(1080)
+
+      expect($dropHint.get()).toMatchObject({ stack: { before: 'browser' } })
+    } finally {
+      fireEvent.pointerCancel(window, { pointerId: 1 })
+    }
+  })
+
+  it('re-resolves a highlighted zone strip slot from live tab rectangles', async () => {
+    const { source, shiftTargetRight } = mountZoneStripProbe()
+    const move = async (x: number) => {
+      fireEvent.pointerMove(window, { clientX: x, clientY: 20, pointerId: 1, pointerType: 'mouse', shiftKey: true })
+      await flush()
+    }
+
+    startPaneDrag('files', {
+      button: 0,
+      clientX: 140,
+      clientY: 20,
+      currentTarget: source,
+      pointerId: 1,
+      preventDefault: () => {},
+      stopPropagation: () => {}
+    } as unknown as Parameters<typeof startPaneDrag>[1])
+
+    try {
+      await move(1080)
+      expect($dropHint.get()).toMatchObject({ stack: { before: null } })
+
+      shiftTargetRight(200)
+      await move(1080)
+
+      expect($dropHint.get()).toMatchObject({ stack: { before: 'browser' } })
+    } finally {
+      fireEvent.pointerCancel(window, { pointerId: 1 })
+    }
   })
 })

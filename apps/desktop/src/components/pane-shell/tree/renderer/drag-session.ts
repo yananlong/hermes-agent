@@ -100,7 +100,7 @@ interface StripSlot {
   mid: number
 }
 
-const stripSlots = (strip: HTMLElement): StripSlot[] =>
+export const stripSlots = (strip: HTMLElement): StripSlot[] =>
   [...strip.querySelectorAll<HTMLElement>('[data-tree-tab]')].map(tab => {
     const r = tab.getBoundingClientRect()
 
@@ -140,6 +140,7 @@ export interface StripSnapshot {
   groupId: string
   rect: ZoneRect
   slots: StripSlot[]
+  element: HTMLElement
 }
 
 export function snapshotStrips(): StripSnapshot[] {
@@ -149,7 +150,8 @@ export function snapshotStrips(): StripSnapshot[] {
     return {
       groupId: el.dataset.zoneTabstrip!,
       rect: { left: r.left, top: r.top, right: r.right, bottom: r.bottom },
-      slots: stripSlots(el)
+      slots: stripSlots(el),
+      element: el
     }
   })
 }
@@ -514,20 +516,15 @@ export function startPaneDrag(
     markSource()
   }
 
-  // The reorder strip's geometry, snapshotted on first use (same fixed-layout
-  // guarantee as the zone snapshots).
-  let reorderSnap: { rect: ZoneRect; slots: StripSlot[] } | null = null
-
+  // Read the strip geometry per move: horizontal scrolling changes tab rects
+  // without restructuring the layout, so a drag-start midpoint snapshot goes stale.
   const reorderStrip = () => {
-    if (!reorderSnap) {
-      const r = reorder!.strip.getBoundingClientRect()
-      reorderSnap = {
-        rect: { left: r.left, top: r.top, right: r.right, bottom: r.bottom },
-        slots: stripSlots(reorder!.strip)
-      }
-    }
+    const r = reorder!.strip.getBoundingClientRect()
 
-    return reorderSnap
+    return {
+      rect: { left: r.left, top: r.top, right: r.right, bottom: r.bottom },
+      slots: stripSlots(reorder!.strip)
+    }
   }
 
   const withinStrip = (x: number, y: number) =>
@@ -572,7 +569,7 @@ export function startPaneDrag(
           groupId: hitStrip.groupId,
           groupIds: [hitStrip.groupId],
           pos: 'center',
-          stack: slotBefore(hitStrip.slots, x, moving)
+          stack: slotBefore(stripSlots(hitStrip.element), x, moving)
         }
       }
 
@@ -610,7 +607,7 @@ export function startPaneDrag(
       const strip =
         groupIds.length === 1 && groupId ? strips.find(s => s.groupId === groupId && rectContains(s.rect, x, y)) : null
 
-      const stack = strip ? slotBefore(strip.slots, x, moving) : undefined
+      const stack = strip ? slotBefore(stripSlots(strip.element), x, moving) : undefined
 
       const pos: DropPosition = stack
         ? 'center'

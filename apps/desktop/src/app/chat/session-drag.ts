@@ -40,6 +40,7 @@ import {
   snapshotStrips,
   snapshotZones,
   startDragSession,
+  stripSlots,
   type StripSnapshot,
   subZonePosition
 } from '@/components/pane-shell/tree/renderer/drag-session'
@@ -309,7 +310,9 @@ export function startSessionDrag(
       if (strip) {
         // Exclude the tile's OWN tab from the slots so re-dropping it in its
         // home strip reorders cleanly (a no-op for a sidebar-row drag).
-        const stack = slotBefore(strip.slots, x, `session-tile:${payload.id}`)
+        // Horizontal scrolling changes tab rects without changing the layout.
+        // Resolve against the live slots, not the drag-start midpoint snapshot.
+        const stack = slotBefore(stripSlots(strip.element), x, `session-tile:${payload.id}`)
         split = { anchor: host.pane, before: stack.before, pos: 'center' }
         link = null
 

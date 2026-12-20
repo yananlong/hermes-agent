@@ -3,7 +3,7 @@ import type { PointerEvent as ReactPointerEvent } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { group } from '@/components/pane-shell/tree/model'
-import { $layoutTree, closeTreePane } from '@/components/pane-shell/tree/store'
+import { $dropHint, $layoutTree, closeTreePane } from '@/components/pane-shell/tree/store'
 import { $pinnedSessionIds } from '@/store/layout'
 import { requestFreshSession } from '@/store/profile'
 import { moveSessionToProject, projectIdForCwd } from '@/store/projects'
@@ -345,5 +345,80 @@ describe('session drop targeting from Pinned back onto a session list', () => {
     dragTo(outside, 100, 300)
 
     expect($pinnedSessionIds.get()).toEqual(['root-1'])
+  })
+})
+
+/** A session tab's own strip, with authored viewport rectangles for a scroll probe. */
+function mountSessionTabStrip() {
+  document.body.innerHTML = `
+    <div data-tree-group="g1">
+      <div data-zone-tabstrip="g1">
+        <div data-tree-tab="files"></div>
+        <div data-tree-tab="notes"></div>
+        <div data-tree-tab="session-tile:dragged"></div>
+      </div>
+      <div data-session-anchor="session-tile:visible" data-composer-target="main"></div>
+    </div>
+  `
+
+  const zoneBox = { left: 0, top: 0, right: 1200, bottom: 800 }
+  const zone = document.querySelector<HTMLElement>('[data-tree-group="g1"]')!
+  const strip = document.querySelector<HTMLElement>('[data-zone-tabstrip="g1"]')!
+  stubRect(zone, zoneBox)
+  stubRect(strip, { left: 800, top: 0, right: 1100, bottom: 36 })
+  stubRect(document.querySelector('[data-session-anchor]')!, zoneBox)
+
+  const boxes = {
+    files: { left: 808, top: 8, right: 888, bottom: 36 },
+    notes: { left: 892, top: 8, right: 972, bottom: 36 },
+    'session-tile:dragged': { left: 976, top: 8, right: 1056, bottom: 36 }
+  }
+  for (const [id, box] of Object.entries(boxes)) {
+    stubRect(document.querySelector(`[data-tree-tab="${id}"]`)!, box)
+  }
+
+  $layoutTree.set(group(['workspace', 'session-tile:visible'], { id: 'g1' }))
+
+  return {
+    source: document.querySelector<HTMLElement>('[data-tree-tab="session-tile:dragged"]')!,
+    shiftTabsRight(distance: number) {
+      for (const [id, box] of Object.entries(boxes)) {
+        stubRect(document.querySelector(`[data-tree-tab="${id}"]`)!, {
+          ...box,
+          left: box.left + distance,
+          right: box.right + distance
+        })
+      }
+    }
+  }
+}
+
+describe('session tab strip geometry after horizontal scroll', () => {
+  it('re-resolves the insertion slot from live tab rectangles', async () => {
+    const { source, shiftTabsRight } = mountSessionTabStrip()
+    const move = async (x: number) => {
+      window.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, clientX: x, clientY: 20 }))
+      await new Promise(resolve => requestAnimationFrame(resolve))
+    }
+
+    startSessionDrag({ id: 'dragged', profile: 'default', title: 'Dragged chat' }, {
+      button: 0,
+      clientX: 1016,
+      clientY: 20,
+      currentTarget: source,
+      pointerId: 1
+    } as unknown as ReactPointerEvent<HTMLElement>)
+
+    try {
+      await move(1080)
+      expect($dropHint.get()).toMatchObject({ stack: { before: null } })
+
+      shiftTabsRight(200)
+      await move(1080)
+
+      expect($dropHint.get()).toMatchObject({ stack: { before: 'notes' } })
+    } finally {
+      window.dispatchEvent(new MouseEvent('pointerup', { bubbles: true, clientX: 1080, clientY: 20 }))
+    }
   })
 })
