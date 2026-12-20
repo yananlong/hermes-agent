@@ -173,6 +173,16 @@ export function slashChipElement(command: string, kind: SlashChipKind, label?: s
   return chip
 }
 
+function createComposerCaret(): HTMLSpanElement {
+  const caret = document.createElement('span')
+  caret.dataset.composerCaret = ''
+  // A trailing <br> alone leaves Chromium typing before the break. This empty
+  // inline box supplies an editable caret without adding serialized text.
+  caret.style.cssText = 'display:inline-block;min-width:1ch;min-height:1em'
+
+  return caret
+}
+
 function appendTextWithBreaks(target: DocumentFragment | HTMLElement, text: string) {
   const lines = text.split('\n')
 
@@ -231,6 +241,9 @@ export function appendComposerContents(
   }
 
   appendTextWithBreaks(target, text.slice(cursor))
+  if (text.endsWith('\n')) {
+    target.append(createComposerCaret())
+  }
 }
 
 export function renderComposerContents(target: HTMLElement, text: string, options?: SlashCommandScanOptions) {
@@ -401,8 +414,13 @@ export function insertComposerContentsAtCaret(editor: HTMLElement, text: string,
 
   if (tail) {
     const caret = document.createRange()
-    caret.setStartAfter(tail)
-    caret.collapse(true)
+    if (tail.nodeType === Node.ELEMENT_NODE && (tail as HTMLElement).hasAttribute('data-composer-caret')) {
+      caret.selectNodeContents(tail)
+      caret.collapse(false)
+    } else {
+      caret.setStartAfter(tail)
+      caret.collapse(true)
+    }
     const selection = hit?.selection ?? window.getSelection()
     selection?.removeAllRanges()
     selection?.addRange(caret)
@@ -411,37 +429,18 @@ export function insertComposerContentsAtCaret(editor: HTMLElement, text: string,
   revealCaret(editor)
 }
 
-/** Insert one logical newline without Chromium's paragraph wrapper. A text
- *  newline is intentional: the editor uses `white-space: pre-wrap`, and it keeps
- *  an empty composer from turning its placeholder <br> into extra newlines. */
+/** Insert one logical newline without Chromium's paragraph wrapper. The inline
+ *  caret box keeps the new line editable in Chromium; the empty box adds no
+ *  serialized text and lets an empty composer retain exactly one newline. */
 export function insertComposerNewline(editor: HTMLElement) {
-  const selection = window.getSelection()
-  const range = selection?.rangeCount ? selection.getRangeAt(0) : null
-  const empty = composerPlainText(editor) === ''
-
-  if (empty) {
+  if (composerPlainText(editor) === '') {
+    // Remove only the empty-editor placeholder; a real newline must not count
+    // that scaffolding <br> as an additional serialized line.
     editor.replaceChildren()
+    placeCaretEnd(editor)
   }
 
-  const target = !empty && range && editor.contains(range.commonAncestorContainer)
-    ? range
-    : document.createRange()
-
-  if (empty || !range || !editor.contains(range.commonAncestorContainer)) {
-    target.selectNodeContents(editor)
-    target.collapse(!empty ? false : true)
-  } else {
-    target.deleteContents()
-  }
-
-  const newline = document.createTextNode('\n')
-  target.insertNode(newline)
-  target.setStartAfter(newline)
-  target.collapse(true)
-  selection?.removeAllRanges()
-  selection?.addRange(target)
-  markEditorEmptiness(editor)
-  revealCaret(editor)
+  insertComposerContentsAtCaret(editor, '\n')
 }
 
 /** Range covering exactly `length` serialized characters immediately before a
@@ -684,8 +683,12 @@ export function placeCaretEnd(element: HTMLElement) {
 
   const range = document.createRange()
   const selection = window.getSelection()
+  const last = element.lastChild
+  const caret = last?.nodeType === Node.ELEMENT_NODE && (last as HTMLElement).hasAttribute('data-composer-caret')
+    ? (last as HTMLElement)
+    : null
 
-  range.selectNodeContents(element)
+  range.selectNodeContents(caret ?? element)
   range.collapse(false)
   selection?.removeAllRanges()
   selection?.addRange(range)
