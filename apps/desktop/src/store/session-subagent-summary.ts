@@ -15,8 +15,14 @@ import { $storedIdByRuntime } from './stored-id-by-runtime'
 import { $subagentsBySession, activeSubagentCount, type SubagentProgress, type SubagentStatus } from './subagents'
 
 export interface SubagentPopoverTask {
+  delegationId?: string
   goal: string
   id: string
+  model?: string
+  provider?: string
+  reasoningEffort?: string
+  /** The child's own stored session id when the source has hydrated it. */
+  sessionId?: string
   startedAt: number
   status: SubagentStatus
 }

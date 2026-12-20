@@ -24,6 +24,8 @@ export interface SubagentProgress {
   model?: string
   provider?: string
   reasoningEffort?: string
+  /** A route object (including one with unknown fields) owns identity for this run. */
+  routeAuthoritative?: boolean
   status: SubagentStatus
   taskCount: number
   taskIndex: number
@@ -90,8 +92,9 @@ const getSubagentsForSession = (
 
 const isStr = (v: unknown): v is string => typeof v === 'string'
 const str = (v: unknown) => (isStr(v) ? v : '')
-const asRecord = (v: unknown): Record<string, unknown> =>
-  v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {}
+const routeRecord = (v: unknown): Record<string, unknown> | null =>
+  v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null
+const asRecord = (v: unknown): Record<string, unknown> => routeRecord(v) ?? {}
 const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : undefined)
 const strList = (v: unknown) => (Array.isArray(v) ? v.filter(isStr) : [])
 
@@ -102,16 +105,16 @@ export function subagentRouteIdentity(payload: SubagentPayload): {
   provider?: string
   reasoningEffort?: string
 } {
-  const route = asRecord(payload.route)
+  const route = routeRecord(payload.route)
+  const source = route ?? payload
 
   return {
-    model: str(route.model) || str(payload.model) || undefined,
-    provider: str(route.provider) || str(payload.provider) || undefined,
+    model: str(source.model) || undefined,
+    provider: str(source.provider) || undefined,
     reasoningEffort:
-      str(route.reasoning_effort) ||
-      str(payload.reasoning_effort) ||
-      str(payload.reasoningEffort) ||
-      str(payload.effort) ||
+      str(source.reasoning_effort) ||
+      str(source.reasoningEffort) ||
+      (!route ? str(payload.effort) : '') ||
       undefined
   }
 }
@@ -250,6 +253,37 @@ const withReasoning = (prev: SubagentProgress | undefined, eventType: string, te
   }
 }
 
+interface ProgressRouteIdentity {
+  authoritative: boolean
+  model?: string
+  provider?: string
+  reasoningEffort?: string
+}
+
+function progressRouteIdentity(payload: SubagentPayload, prev: SubagentProgress | undefined): ProgressRouteIdentity {
+  const route = routeRecord(payload.route)
+  const identity = subagentRouteIdentity(payload)
+
+  if (route) {
+    return { ...identity, authoritative: true }
+  }
+  if (prev?.routeAuthoritative) {
+    return {
+      model: prev.model,
+      provider: prev.provider,
+      reasoningEffort: prev.reasoningEffort,
+      authoritative: true
+    }
+  }
+
+  return {
+    model: identity.model ?? prev?.model,
+    provider: identity.provider ?? prev?.provider,
+    reasoningEffort: identity.reasoningEffort ?? prev?.reasoningEffort,
+    authoritative: false
+  }
+}
+
 function toProgress(payload: SubagentPayload, prev: SubagentProgress | undefined, eventType = ''): SubagentProgress {
   const at = Date.now()
   const status = asStatus(payload.status, eventType === 'subagent.complete')
@@ -257,7 +291,7 @@ function toProgress(payload: SubagentPayload, prev: SubagentProgress | undefined
   const stream = streamFromPayload(payload, status, eventType, at).reduce(appendStream, prev?.stream ?? [])
   const filesRead = strList(payload.files_read)
   const filesWritten = strList(payload.files_written)
-  const identity = subagentRouteIdentity(payload)
+  const identity = progressRouteIdentity(payload, prev)
 
   return {
     id: prev?.id ?? idOf(payload),
@@ -265,9 +299,10 @@ function toProgress(payload: SubagentPayload, prev: SubagentProgress | undefined
     goal: str(payload.goal) || prev?.goal || 'Subagent',
     sessionId: str(payload.child_session_id) || prev?.sessionId,
     delegationId: str(payload.delegation_id) || prev?.delegationId,
-    model: identity.model || prev?.model,
-    provider: identity.provider || prev?.provider,
-    reasoningEffort: identity.reasoningEffort || prev?.reasoningEffort,
+    model: identity.model,
+    provider: identity.provider,
+    reasoningEffort: identity.reasoningEffort,
+    routeAuthoritative: identity.authoritative || undefined,
     status,
     taskCount: num(payload.task_count) ?? prev?.taskCount ?? 1,
     taskIndex: num(payload.task_index) ?? prev?.taskIndex ?? 0,
@@ -302,6 +337,25 @@ function storedProgress(payload: SubagentPayload): SubagentProgress {
   return projected
 }
 
+function enrichTerminalIdentity(prev: SubagentProgress, payload: SubagentPayload): SubagentProgress {
+  if (!routeRecord(payload.route)) {
+    return prev
+  }
+
+  const identity = subagentRouteIdentity(payload)
+  const enriched = {
+    ...prev,
+    delegationId: str(payload.delegation_id) || prev.delegationId,
+    model: identity.model,
+    provider: identity.provider,
+    reasoningEffort: identity.reasoningEffort,
+    routeAuthoritative: true,
+    sessionId: str(payload.child_session_id) || prev.sessionId
+  }
+
+  return JSON.stringify(prev) === JSON.stringify(enriched) ? prev : enriched
+}
+
 /** Merge the roster's live children into `next` without replacing stream history. */
 function mergeRosterChildren(
   next: SubagentProgress[],
@@ -311,7 +365,7 @@ function mergeRosterChildren(
   for (const payload of children) {
     const id = str(payload.subagent_id)
 
-    if (!id || retired?.has(id)) {
+    if (!id) {
       continue
     }
 
@@ -319,6 +373,10 @@ function mergeRosterChildren(
     const prev = next[index]
 
     if (prev && TERMINAL.has(prev.status)) {
+      next[index] = enrichTerminalIdentity(prev, payload)
+      continue
+    }
+    if (retired?.has(id)) {
       continue
     }
 
@@ -352,7 +410,20 @@ function mergeStoredChildren(
   for (const payload of stored) {
     const id = str(payload.subagent_id)
 
-    if (!id || ids.has(id) || retired?.has(id) || next.some(item => item.id === id)) {
+    if (!id) {
+      continue
+    }
+
+    const index = next.findIndex(item => item.id === id)
+    if (index >= 0) {
+      const prev = next[index]
+      if (TERMINAL.has(prev.status)) {
+        next[index] = enrichTerminalIdentity(prev, payload)
+      }
+      continue
+    }
+
+    if (ids.has(id) || retired?.has(id)) {
       continue
     }
 

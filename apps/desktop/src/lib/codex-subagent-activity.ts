@@ -68,12 +68,13 @@ export function codexSubagentActivityFromArgs(value: unknown): CodexSubagentActi
       : undefined
 
   const agentThreadId = stringField(record, ['agent_thread_id', 'agentThreadId', 'thread_id', 'threadId'])
-  const route = recordOf(record.route) ?? {}
-  const model = stringField(route, ['model'], 128) || stringField(record, ['model'], 128)
-  const provider = stringField(route, ['provider'], 128) || stringField(record, ['provider'], 128)
+  const route = recordOf(record.route)
+  const source = route ?? record
+  const model = stringField(source, ['model'], 128)
+  const provider = stringField(source, ['provider'], 128)
   const reasoningEffort =
-    stringField(route, ['reasoning_effort', 'reasoningEffort'], 64) ||
-    stringField(record, ['reasoning_effort', 'reasoningEffort', 'effort'], 64)
+    stringField(source, ['reasoning_effort', 'reasoningEffort'], 64) ||
+    (!route ? stringField(record, ['effort'], 64) : undefined)
 
   return {
     ...(kind ? { kind } : {}),
@@ -89,16 +90,94 @@ export interface CodexSubagentActivityRow {
   timestamp?: number
 }
 
+function activityRecord(value: unknown): Record<string, unknown> | null {
+  if (typeof value === 'string') {
+    try {
+      value = JSON.parse(value)
+    } catch {
+      return null
+    }
+  }
+
+  return recordOf(value)
+}
+
+function hasRouteObject(value: unknown): boolean {
+  const record = activityRecord(value)
+
+  return record !== null && recordOf(record.route) !== null
+}
+
+function mergeCodexActivity(
+  previous: CodexSubagentActivity,
+  current: CodexSubagentActivity,
+  routePresent: boolean,
+  previousRouteAuthoritative: boolean
+): CodexSubagentActivity {
+  if (routePresent) {
+    return current
+  }
+  if (previousRouteAuthoritative) {
+    return {
+      ...current,
+      model: previous.model,
+      provider: previous.provider,
+      reasoningEffort: previous.reasoningEffort
+    }
+  }
+
+  return {
+    ...current,
+    model: current.model ?? previous.model,
+    provider: current.provider ?? previous.provider,
+    reasoningEffort: current.reasoningEffort ?? previous.reasoningEffort
+  }
+}
+
 export function codexSubagentActivitiesFromMessages(messages: readonly ChatMessage[]): CodexSubagentActivityRow[] {
-  return messages.flatMap(message =>
-    message.parts.flatMap(part => {
+  const rows: CodexSubagentActivityRow[] = []
+  const byThread = new Map<string, { index: number; routeAuthoritative: boolean }>()
+
+  for (const message of messages) {
+    if (message.hidden || message.interim) {
+      continue
+    }
+
+    for (const part of message.parts) {
       if (part.type !== 'tool-call' || part.toolName !== CODEX_SUBAGENT_ACTIVITY_TOOL) {
-        return []
+        continue
       }
 
-      return [{ activity: codexSubagentActivityFromArgs(part.args), timestamp: part.timestamp }]
-    })
-  )
+      const activity = codexSubagentActivityFromArgs(part.args)
+      const current: CodexSubagentActivityRow = { activity, timestamp: part.timestamp }
+      const threadId = activity.agentThreadId
+      if (!threadId) {
+        rows.push(current)
+        continue
+      }
+
+      const routePresent = hasRouteObject(part.args)
+      const previous = byThread.get(threadId)
+      if (!previous) {
+        byThread.set(threadId, { index: rows.length, routeAuthoritative: routePresent })
+        rows.push(current)
+        continue
+      }
+
+      rows[previous.index] = {
+        ...current,
+        activity: mergeCodexActivity(
+          rows[previous.index]!.activity,
+          activity,
+          routePresent,
+          previous.routeAuthoritative
+        )
+      }
+      byThread.set(threadId, { ...previous, routeAuthoritative: previous.routeAuthoritative || routePresent })
+    }
+  }
+
+  return rows
 }
 
 function legacyActivitySegment(raw: string, index: number): LegacyCodexActivitySegment | null {

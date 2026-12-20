@@ -566,6 +566,61 @@ class TestSubagentActivityProjection:
         assert assistant["display_metadata"]["codex_native"] is True
         assert tool["display_metadata"]["codex_native"] is True
 
+    def test_activity_preserves_genuine_nested_route_and_provider_metadata(self) -> None:
+        secret = "«redacted:ghp_…»"
+        item = {
+            "type": "subAgentActivity", "id": "activity-route", "kind": "completed",
+            "agentThreadId": "019e1a94-352b-71e1-b214-e5c67c9ec190",
+            "model": "requested-model", "provider": "requested-provider", "reasoningEffort": "low",
+            "route": {
+                "backend": "advanced-delegation", "label": "deep", "provider": "resolved-provider",
+                "model": "resolved-model", "reasoning_effort": None, "api_key": secret,
+            },
+        }
+        assistant, _tool = CodexEventProjector().project(
+            {"method": "item/completed", "params": {"item": item}}
+        ).messages
+        args = json.loads(assistant["tool_calls"][0]["function"]["arguments"])
+
+        assert args["provider"] == "requested-provider"
+        assert args["route"] == {
+            "backend": "advanced-delegation", "label": "deep", "provider": "resolved-provider",
+            "model": "resolved-model", "reasoning_effort": None,
+        }
+        assert secret not in json.dumps(assistant)
+
+    def test_activity_does_not_invent_a_route_for_flat_thread_metadata(self) -> None:
+        item = {
+            "type": "subAgentActivity", "id": "activity-flat", "kind": "started",
+            "agentThreadId": "019e1a94-352b-71e1-b214-e5c67c9ec190",
+            "model": "requested-model", "provider": "requested-provider",
+        }
+        assistant, _tool = CodexEventProjector().project(
+            {"method": "item/completed", "params": {"item": item}}
+        ).messages
+        args = json.loads(assistant["tool_calls"][0]["function"]["arguments"])
+
+        assert args["provider"] == "requested-provider"
+        assert "route" not in args
+
+    def test_activity_route_metadata_is_bounded_and_drops_private_fields(self) -> None:
+        item = {
+            "type": "subAgentActivity", "id": "activity-route-bounds", "kind": "started",
+            "agentThreadId": "019e1a94-352b-71e1-b214-e5c67c9ec190",
+            "route": {
+                "provider": "resolved-provider", "model": "m" * 70_000,
+                "reasoning_effort": "r" * 200, "private": "«redacted:ghp_…»",
+            },
+        }
+        assistant, _tool = CodexEventProjector().project(
+            {"method": "item/completed", "params": {"item": item}}
+        ).messages
+        args = json.loads(assistant["tool_calls"][0]["function"]["arguments"])
+
+        assert args["route"] == {"provider": "resolved-provider"}
+        assert len(json.dumps(args)) <= 64 * 1024
+        assert "«redacted:ghp_…»" not in json.dumps(assistant)
+
     def test_activity_sanitizes_local_paths_and_redacts_fields(self) -> None:
         item = {
             "type": "subAgentActivity", "id": "activity-2", "kind": "interacted",

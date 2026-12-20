@@ -1,3 +1,4 @@
+import type { ChatMessage } from '@/lib/chat-messages/types'
 import { firstStringField, normalize } from '@/lib/text'
 import { type SubagentProgress, subagentRouteIdentity, type SubagentStatus } from '@/store/subagents'
 
@@ -23,6 +24,8 @@ export interface DelegateRow {
   reasoningEffort?: string
   /** The child's own session id, when it reported one — opens its window. */
   sessionId?: string
+  /** Native subagent id used by live controls; fallback rows may only have a tool-call id. */
+  subagentId?: string
   status: DelegateRowStatus
 }
 
@@ -108,12 +111,16 @@ export function delegateRowsFromCall(args: unknown, result: unknown, toolCallId 
       model: identity.model,
       provider: identity.provider,
       reasoningEffort: identity.reasoningEffort,
+      sessionId: entry
+        ? field(entry, 'child_session_id') || field(entry, 'childSessionId') || field(entry, 'session_id') || undefined
+        : undefined,
+      subagentId: entry ? field(entry, 'subagent_id') || undefined : undefined,
       status: entry ? settledRowStatus(field(entry, 'status')) : idle
     }
   })
 }
 
-function fromSubagent(live: SubagentProgress, fallbackId: string, fallbackGoal: string): DelegateRow {
+export function delegateRowFromSubagent(live: SubagentProgress, fallbackId: string, fallbackGoal: string): DelegateRow {
   return {
     activity: live.stream.map(entry => entry.text).filter(Boolean),
     durationSeconds: live.durationSeconds,
@@ -123,6 +130,7 @@ function fromSubagent(live: SubagentProgress, fallbackId: string, fallbackGoal: 
     provider: live.provider,
     reasoningEffort: live.reasoningEffort,
     sessionId: live.sessionId,
+    subagentId: live.id,
     status: live.status
   }
 }
@@ -202,8 +210,25 @@ export function mergeDelegateRows(
     const matched =
       byGoal[index] ?? (sameShape ? claim(c => ours(row, c) && c.taskIndex === index) : undefined)
 
-    return matched ? fromSubagent(matched, row.id, row.goal) : row
+    return matched ? delegateRowFromSubagent(matched, row.id, row.goal) : row
   })
+}
+
+export function delegateRowsFromMessages(
+  messages: readonly ChatMessage[],
+  live: readonly SubagentProgress[]
+): DelegateRow[] {
+  const rows = messages.flatMap(message =>
+    message.parts.flatMap(part => {
+      if (part.type !== 'tool-call' || part.toolName !== 'delegate_task') {
+        return []
+      }
+
+      return mergeDelegateRows(delegateRowsFromCall(part.args, part.result, part.toolCallId), live, part.toolCallId)
+    })
+  )
+
+  return [...new Map(rows.map(row => [row.id, row])).values()]
 }
 
 export const isDelegateRowLive = (status: DelegateRowStatus): boolean => status === 'running' || status === 'queued'

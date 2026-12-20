@@ -10,6 +10,10 @@ import { SCAFFOLD_GLYPH_CLASS, SCAFFOLD_LABEL_CLASS, SCAFFOLD_META_CLASS } from 
 import { StatusSection } from '@/components/chat/status-section'
 import { Codicon } from '@/components/ui/codicon'
 import { useI18n } from '@/i18n'
+import {
+  useCodexComposerActivity,
+  useCodexTranscriptActivityHidden
+} from '@/lib/codex-activity-visibility'
 import { codexSubagentActivityFromArgs, type CodexSubagentActivityRow } from '@/lib/codex-subagent-activity'
 import { subagentRouteLabel } from '@/lib/subagent-route'
 import { cn } from '@/lib/utils'
@@ -17,7 +21,11 @@ import { $subagentDestination, setSubagentDestination } from '@/store/subagent-d
 
 import { codexTraceTitle, openCodexSubagentTrace } from './codex-subagent-panel'
 
-export const CodexSubagentActivity: FC<{ args: unknown; timestamp?: number }> = ({ args, timestamp }) => {
+export const CodexSubagentActivity: FC<{ args: unknown; composer?: boolean; timestamp?: number }> = ({
+  args,
+  composer = false,
+  timestamp
+}) => {
   const { t } = useI18n()
   const copy = t.assistant.tool.codexSubagentActivity
   const sessionView = useSessionView()
@@ -26,6 +34,7 @@ export const CodexSubagentActivity: FC<{ args: unknown; timestamp?: number }> = 
   const runtimeSessionId = useStore(sessionView.$runtimeId)
   const activity = useMemo(() => codexSubagentActivityFromArgs(args), [args])
   const destination = useStore($subagentDestination)
+  const hiddenByComposer = useCodexTranscriptActivityHidden(runtimeSessionId)
   const parentSessionId = storedSessionId || runtimeSessionId
   const canReadTrace = Boolean(parentSessionId && activity.agentThreadId)
 
@@ -55,7 +64,7 @@ export const CodexSubagentActivity: FC<{ args: unknown; timestamp?: number }> = 
     })
   }
 
-  if (destination === 'panel') {
+  if (destination === 'panel' || (hiddenByComposer && !composer)) {
     return null
   }
 
@@ -111,30 +120,36 @@ export function CodexSubagentSection({
   const transcriptStoredId = useStore(sessionView.$transcriptStoredId)
   const runtimeSessionId = useStore(sessionView.$runtimeId)
   const destination = useStore($subagentDestination)
-  const panelTarget = activities.findLast(row => row.activity.agentThreadId)
+  useCodexComposerActivity(sessionId, activities.length > 0)
+  const hasPanelTarget = activities.some(row => row.activity.agentThreadId)
 
   if (activities.length === 0) {
     return null
   }
 
   const openPanel = () => {
-    const activity = panelTarget?.activity
     const parentSessionId = storedSessionId || runtimeSessionId || sessionId
-    if (!activity?.agentThreadId || !parentSessionId) {
+    if (!parentSessionId) {
       return
     }
 
-    const status = activity.kind ? copy.kinds[activity.kind] : copy.unknownKind
-    const meta = subagentRouteLabel(activity.model, activity.reasoningEffort, {
-      model: t.settings.sections.model,
-      effort: t.shell.modelOptions.effort,
-      unknown: t.modelPicker.unknown
-    })
-    openCodexSubagentTrace({
-      activity: { ...activity, agentThreadId: activity.agentThreadId },
-      owner: { runtimeId: runtimeSessionId || sessionId, storedSessionId: transcriptStoredId || storedSessionId },
-      title: [codexTraceTitle(copy.traceTitle, status), meta].filter(Boolean).join(' · ')
-    })
+    for (const row of activities) {
+      const activity = row.activity
+      if (!activity.agentThreadId) {
+        continue
+      }
+      const status = activity.kind ? copy.kinds[activity.kind] : copy.unknownKind
+      const meta = subagentRouteLabel(activity.model, activity.reasoningEffort, {
+        model: t.settings.sections.model,
+        effort: t.shell.modelOptions.effort,
+        unknown: t.modelPicker.unknown
+      })
+      openCodexSubagentTrace({
+        activity: { ...activity, agentThreadId: activity.agentThreadId },
+        owner: { runtimeId: runtimeSessionId || sessionId, storedSessionId: transcriptStoredId || storedSessionId },
+        title: [codexTraceTitle(copy.traceTitle, status), meta].filter(Boolean).join(' · ')
+      })
+    }
   }
 
   return (
@@ -145,7 +160,7 @@ export function CodexSubagentSection({
             destination={destination}
             onChange={setSubagentDestination}
             onOpenPanel={openPanel}
-            openDisabled={!panelTarget?.activity.agentThreadId}
+            openDisabled={!hasPanelTarget}
           />
         }
         defaultCollapsed={false}
@@ -157,6 +172,7 @@ export function CodexSubagentSection({
             {activities.map((row, index) => (
               <CodexSubagentActivity
                 args={row.activity}
+                composer
                 key={`${row.activity.agentThreadId ?? 'thread'}:${index}`}
                 timestamp={row.timestamp}
               />

@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest'
 
-import { codexSubagentActivityFromArgs, splitLegacyCodexSubagentActivity } from './codex-subagent-activity'
+import type { ChatMessage } from './chat-messages/types'
+import {
+  CODEX_SUBAGENT_ACTIVITY_TOOL,
+  codexSubagentActivitiesFromMessages,
+  codexSubagentActivityFromArgs,
+  splitLegacyCodexSubagentActivity
+} from './codex-subagent-activity'
 
 describe('Codex subagent activity parsing', () => {
   it('keeps the child trace target and readable lifecycle metadata without promoting private fields', () => {
@@ -36,6 +42,59 @@ describe('Codex subagent activity parsing', () => {
       provider: 'openai-codex',
       reasoningEffort: 'high'
     })
+  })
+
+  it('keeps null nested route fields unknown instead of requesting metadata', () => {
+    expect(
+      codexSubagentActivityFromArgs({
+        agent_thread_id: 'child-unknown-route',
+        kind: 'completed',
+        model: 'requested-model',
+        provider: 'requested-provider',
+        reasoning_effort: 'low',
+        route: { model: null, provider: null, reasoning_effort: null }
+      })
+    ).toEqual({
+      agentThreadId: 'child-unknown-route',
+      kind: 'completed'
+    })
+  })
+
+  it('collapses lifecycle history to the latest row per thread and excludes hidden or interim messages', () => {
+    const part = (args: unknown) => ({
+      type: 'tool-call' as const,
+      toolName: CODEX_SUBAGENT_ACTIVITY_TOOL,
+      args
+    })
+    const messages = [
+      {
+        id: 'visible',
+        role: 'assistant',
+        parts: [
+          part({ kind: 'started', agent_thread_id: 'thread-a', model: 'model-a' }),
+          part({ kind: 'interacted', agent_thread_id: 'thread-a', model: 'model-b' }),
+          part({ kind: 'completed', agent_thread_id: 'thread-a', model: 'model-c' }),
+          part({ kind: 'started', agent_thread_id: 'thread-b' })
+        ]
+      },
+      {
+        id: 'hidden',
+        role: 'assistant',
+        hidden: true,
+        parts: [part({ kind: 'completed', agent_thread_id: 'thread-hidden' })]
+      },
+      {
+        id: 'interim',
+        role: 'assistant',
+        interim: true,
+        parts: [part({ kind: 'completed', agent_thread_id: 'thread-interim' })]
+      }
+    ] as ChatMessage[]
+
+    expect(codexSubagentActivitiesFromMessages(messages).map(row => row.activity)).toEqual([
+      { agentThreadId: 'thread-a', kind: 'completed', model: 'model-c' },
+      { agentThreadId: 'thread-b', kind: 'started' }
+    ])
   })
 
   it.each([null, [], 'not json', { kind: 'unknown', agent_thread_id: 42, model: ' ' }])(

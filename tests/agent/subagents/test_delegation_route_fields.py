@@ -8,6 +8,8 @@ Tier behaviour ported from #140614 (per-task speed tiers, unsupportedpastels).
 
 import json
 import threading
+import time
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -252,3 +254,95 @@ def test_an_inherited_fast_tier_is_reported_as_what_ran():
     entry = _build_result_entry(child, {"final_response": "ok", "completed": True}, 0, 1.0,
                                 _SchemaOutcome(None, None, [], 0))
     assert entry["route"]["service_tier"] == "fast"
+
+
+@pytest.mark.parametrize("failure", [False, True], ids=["completion", "failure"])
+def test_final_fallback_identity_reaches_live_and_stored_projections(failure):
+    from agent.subagents.child_run import (
+        _ChildRun,
+        _SchemaOutcome,
+        _build_result_entry,
+        _fabricated_entry,
+        _register_child,
+        _route_report,
+    )
+    from agent.subagents.progress import _build_child_progress_callback
+    from agent.subagents.registry import _unregister_subagent, list_active_subagents
+
+    parent = SimpleNamespace(
+        _delegate_spinner=None,
+        _active_children=[],
+        _active_children_lock=threading.Lock(),
+        session_id="parent-session",
+        tool_progress_callback=MagicMock(),
+    )
+    session_ref = {}
+    child = SimpleNamespace(
+        _subagent_id="fallback-child",
+        _delegate_depth=1,
+        _delegate_route={"backend": "route-fields", "label": "initial"},
+        _parent_session_id=None,
+        _progress_identity_ref=session_ref,
+        session_id="child-session",
+        model="model-a",
+        provider="provider-a",
+        reasoning_config={"enabled": True, "effort": "low"},
+        service_tier=None,
+        request_overrides={},
+    )
+    _register_child(child, parent, "fallback task", owner_session_id=None, owner_transport=None, owner_session_record=None)
+    relay = _build_child_progress_callback(
+        0,
+        "fallback task",
+        parent,
+        1,
+        subagent_id="fallback-child",
+        model="requested-model",
+        session_ref=session_ref,
+    )
+    run = _ChildRun(child, parent, 0, "fallback task", "fallback-child", relay)
+    run.child_task_id = "fallback-child-task"
+    run.wall_start = time.time()
+
+    try:
+        initial = next(row for row in list_active_subagents() if row["subagent_id"] == "fallback-child")
+        assert initial["model"] == "model-a"
+        assert initial["route"]["model"] == "model-a"
+
+        child.provider = "provider-b"
+        child.model = "model-b"
+        child.reasoning_config = {"enabled": True, "effort": "high"}
+        child._fallback_activated = True
+        if failure:
+            entry = _fabricated_entry(0, "error", "boom", child, 1.0)
+            run.finish_failed(entry, None, preview="boom", summary="boom", status="failed")
+        else:
+            result = {"final_response": "done", "completed": True}
+            entry = _build_result_entry(child, result, 0, 1.0, _SchemaOutcome(None, None, [], 0))
+            run.emit_complete(result, entry, 1.0)
+        run.settle(entry)
+
+        kwargs = parent.tool_progress_callback.call_args.kwargs
+        live = next(row for row in list_active_subagents() if row["subagent_id"] == "fallback-child")
+        final_entry = run.final_entry
+        assert final_entry is not None
+        assert {
+            "completion_model": kwargs.get("model"),
+            "completion_route": (kwargs.get("route") or {}).get("model"),
+            "live_model": live.get("model"),
+            "live_route": (live.get("route") or {}).get("model"),
+            "progress_route": (session_ref.get("route") or {}).get("model"),
+            "stored_model": final_entry.get("model"),
+            "stored_route": (final_entry.get("route") or {}).get("model"),
+        } == {
+            "completion_model": "model-b",
+            "completion_route": "model-b",
+            "live_model": "model-b",
+            "live_route": "model-b",
+            "progress_route": "model-b",
+            "stored_model": "model-b",
+            "stored_route": "model-b",
+        }
+        assert _route_report(child)["model"] == "model-b"
+    finally:
+        _unregister_subagent("fallback-child")

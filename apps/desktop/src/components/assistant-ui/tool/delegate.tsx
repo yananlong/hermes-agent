@@ -7,6 +7,7 @@ import { useSessionView } from '@/app/chat/session-view'
 import { useElapsedSeconds } from '@/components/chat/activity-timer'
 import { ActivityTimerText } from '@/components/chat/activity-timer-text'
 import { SCAFFOLD_GLYPH_CLASS, SCAFFOLD_LABEL_CLASS, SCAFFOLD_META_CLASS } from '@/components/chat/scaffold-row'
+import { Button } from '@/components/ui/button'
 import { Codicon } from '@/components/ui/codicon'
 import { FadeText } from '@/components/ui/fade-text'
 import { useI18n } from '@/i18n'
@@ -28,6 +29,7 @@ import {
 import { formatDurationSeconds, type ToolPart } from './fallback-model'
 import { openNativeSubagentPanel } from './native-subagent-panel'
 import { ToolRunTicker } from './run-ticker'
+import { openSubagentPane } from './subagent-panel'
 
 // Activity lines kept mounted behind the visible one. Enough for the reel to
 // read as motion, few enough that a chatty child doesn't hold a hundred rows
@@ -102,7 +104,7 @@ function DelegateRowView({ owner, row }: { owner: SubagentPaneOwner; row: Delega
           model: row.model,
           owner,
           reasoningEffort: row.reasoningEffort,
-          subagentId: row.id
+          subagentId: row.subagentId ?? row.id
         })
     : undefined
 
@@ -147,6 +149,61 @@ function DelegateRowView({ owner, row }: { owner: SubagentPaneOwner; row: Delega
       )}
     </div>
   )
+}
+
+/** All rows from one delegation in a single explicit side-panel destination. */
+export const DelegateRowsPanel: FC<{
+  close: () => void
+  owner: SubagentPaneOwner
+  rows: readonly DelegateRow[]
+  title: string
+}> = ({ close, owner, rows, title }) => {
+  const { t } = useI18n()
+
+  return (
+    <section
+      aria-label={title}
+      className="grid min-h-0 content-start gap-3 overflow-y-auto p-3 text-left"
+      data-delegate-panel=""
+    >
+      <header className="flex items-center justify-between gap-2">
+        <h2 className="text-sm font-semibold">{title}</h2>
+        <Button onClick={close} size="xs" type="button" variant="secondary">
+          {t.common.close}
+        </Button>
+      </header>
+      <div className="grid gap-2">
+        {rows.map(row => (
+          <div aria-label={row.goal} key={row.id} role="region">
+            <DelegateRowView owner={owner} row={row} />
+          </div>
+        ))}
+      </div>
+    </section>
+  )
+}
+
+export function openDelegateSubagentPanel({
+  owner,
+  rows,
+  title
+}: {
+  owner: SubagentPaneOwner
+  rows: readonly DelegateRow[]
+  title: string
+}): void {
+  if (rows.length === 0) {
+    return
+  }
+
+  const ownerId = owner.runtimeId || owner.storedSessionId || 'unknown'
+  const delegationId = rows[0]?.delegationId || rows[0]?.id || 'delegation'
+  openSubagentPane({
+    id: `hermes:subagent:delegate:${ownerId}:${delegationId}`,
+    render: close => <DelegateRowsPanel close={close} owner={owner} rows={rows} title={title} />,
+    tabLead: () => <Codicon name="agent" size="0.8125rem" />,
+    title
+  })
 }
 
 /**

@@ -10,6 +10,7 @@ import { resetDurableStatusCache } from '@/store/composer-status-durable'
 import { $liveWorkRoster, setLiveWorkRosterRoutes, setLiveWorkRosterSource } from '@/store/live-work-roster'
 import { setSelectedStoredSessionId, setSessions } from '@/store/session'
 import { $sessionStates } from '@/store/session-states'
+import { setSubagentDestination } from '@/store/subagent-destination'
 import { $subagentsBySession, upsertSubagent } from '@/store/subagents'
 import { $todosBySession } from '@/store/todos'
 
@@ -53,6 +54,7 @@ beforeEach(() => {
   $backgroundStatusBySession.set({})
   $sessionStates.set({})
   $subagentsBySession.set({})
+  setSubagentDestination('card')
   $todosBySession.set({})
   setSessions([])
   $liveWorkRoster.set({})
@@ -67,6 +69,7 @@ afterEach(() => {
   $backgroundStatusBySession.set({})
   $sessionStates.set({})
   $subagentsBySession.set({})
+  setSubagentDestination('card')
   $todosBySession.set({})
   setSessions([])
   $liveWorkRoster.set({})

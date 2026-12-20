@@ -124,11 +124,51 @@ def _route_report(child: Any) -> Optional[dict[str, Any]]:
             "service_tier": service_tier_word(_tier_in_effect(child)),
             **({"fallback_activated": True} if getattr(child, "_fallback_activated", False) is True else {})}
 
+def _entry_route_identity(child: Any, entry: dict[str, Any]) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+    """Return the final route and its model without inventing flat metadata for a routed child."""
+    if "route" in entry:
+        raw_route = entry.get("route")
+        route = raw_route if isinstance(raw_route, dict) else None
+    else:
+        route = _route_report(child)
+    model = route.get("model") if route is not None else entry.get("model") or getattr(child, "model", None)
+    return route, _str_or_none(model)
+
+
+def _publish_final_identity(run: Any, entry: dict[str, Any]) -> dict[str, Any]:
+    """Refresh the live registry and shared relay identity from the settled result entry."""
+    route, model = _entry_route_identity(run.child, entry)
+    identity_ref = getattr(run.child, "_progress_identity_ref", None)
+    if isinstance(identity_ref, dict):
+        if route is None:
+            identity_ref.pop("route", None)
+        else:
+            identity_ref["route"] = route
+        # Presence, including None, suppresses the relay's requested flat model.
+        identity_ref["model"] = model
+
+    from agent.subagents import registry
+    with registry._active_subagents_lock:
+        record = registry._active_subagents.get(run.subagent_id)
+        if record is not None:
+            record["model"] = model
+            if route is None:
+                record.pop("route", None)
+            else:
+                record["route"] = route
+
+    relay = run.child_progress_cb
+    if hasattr(relay, "model"):
+        relay.model = model
+    return {"model": model, "route": route}
+
+
 def _fabricated_entry(idx: int, status: str, error: str, child: Any, duration: float = 0) -> dict[str, Any]:
     """Result entry for a child that raised, never finished, or was abandoned."""
     entry = {
         "task_index": idx, "status": status, "summary": None, "error": error, "api_calls": 0,
         "duration_seconds": duration, "_child_role": getattr(child, "_delegate_role", None),
+        "model": _str_or_none(getattr(child, "model", None)),
     }
     route = _route_report(child)
     if route is not None:
@@ -1022,10 +1062,12 @@ class _ChildRun:
     ) -> dict[str, Any]:
         """Shared tail of every failure path: emit ``subagent.complete`` (``status`` defaults to the entry's), note
         the steer text that won the race with the failure, report the worktree."""
+        identity = _publish_final_identity(self, entry)
         _safe_progress(
             self.child_progress_cb, "subagent.complete", preview=redact_child_text(preview, force=False), status=status or entry["status"],
             duration_seconds=entry["duration_seconds"],
             summary=redact_child_text(summary, force=False) if summary is not None else None,
+            **identity,
         )
         _append_missed_steer(entry, late_steer)
         return self.attach_worktree(entry)
@@ -1278,6 +1320,7 @@ class _ChildRun:
         child = self.child
         # Parent copy + live progress: honour security.redact_secrets=false (persistence boundaries force).
         entry.update(redact_child_result(entry, getattr(child, "_delegate_output_schema", None), force=False))
+        identity = _publish_final_identity(self, entry)
         summary = entry["summary"]
         _files_read: list = []
         with _quiet(None):
@@ -1297,6 +1340,7 @@ class _ChildRun:
             "files_read": _files_read,
             "files_written": sorted({p for tid, paths in _files_written_map.items() if tid == self.child_task_id for p in paths})[:40],
             "output_tail": _extract_output_tail(result, max_entries=8, max_chars=600),
+            **identity,
         }
         if entry.get("failure_reason"):
             # Classified verdict rides the event so every surface glosses the failure the same way.

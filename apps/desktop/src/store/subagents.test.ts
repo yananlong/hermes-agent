@@ -10,6 +10,7 @@ import {
   pruneDelegateFallbackSubagents,
   pruneFinishedSessionSubagents,
   reconcileSubagentSnapshot,
+  subagentRouteIdentity,
   subagentsForPanel,
   upsertSubagent
 } from './subagents'
@@ -52,7 +53,61 @@ describe('subagent store', () => {
       model: 'flat-model',
       reasoningEffort: 'medium'
     })
-    expect(listFor('s1')[0]).toMatchObject({ model: 'flat-model', reasoningEffort: 'medium' })
+    expect(listFor('s1')[0]).toMatchObject({ model: 'resolved-model', reasoningEffort: 'high' })
+  })
+
+  it('keeps null route fields unknown and never resurrects flat or previous metadata', () => {
+    expect(
+      subagentRouteIdentity({
+        model: 'requested-model',
+        provider: 'requested-provider',
+        reasoning_effort: 'low',
+        route: { model: null, provider: null, reasoning_effort: null }
+      })
+    ).toEqual({})
+
+    upsertSubagent('s1', {
+      goal: 'unknown route',
+      status: 'running',
+      subagent_id: 'unknown-route',
+      task_index: 0,
+      model: 'requested-model',
+      provider: 'requested-provider',
+      reasoning_effort: 'low',
+      route: { model: null, provider: null, reasoning_effort: null }
+    })
+    expect(listFor('s1')[0]?.model).toBeUndefined()
+    expect(listFor('s1')[0]?.provider).toBeUndefined()
+    expect(listFor('s1')[0]?.reasoningEffort).toBeUndefined()
+
+    upsertSubagent('s1', {
+      subagent_id: 'unknown-route',
+      task_index: 0,
+      model: 'later-flat-model',
+      provider: 'later-flat-provider',
+      reasoningEffort: 'medium'
+    })
+    expect(listFor('s1')[0]?.model).toBeUndefined()
+    expect(listFor('s1')[0]?.provider).toBeUndefined()
+    expect(listFor('s1')[0]?.reasoningEffort).toBeUndefined()
+  })
+
+  it('uses flat identity only when no route object exists', () => {
+    upsertSubagent('s1', {
+      goal: 'flat work',
+      status: 'running',
+      subagent_id: 'flat',
+      task_index: 0,
+      model: 'flat-model',
+      provider: 'flat-provider',
+      reasoningEffort: 'medium'
+    })
+
+    expect(listFor('s1')[0]).toMatchObject({
+      model: 'flat-model',
+      provider: 'flat-provider',
+      reasoningEffort: 'medium'
+    })
   })
 
   it('accepts a terminal subagent.complete for an interrupted session, and still drops live progress', () => {

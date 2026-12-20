@@ -53,15 +53,20 @@ function ToolPanelOutlet() {
   return <ContribRender key={pane.id} render={pane.render} />
 }
 
-function makeView(runtime: null | string = SESSION) {
+function makeView(
+  runtime: null | string = SESSION,
+  messages: ChatMessage[] = [],
+  storedId: null | string = null,
+  transcriptStoredId: null | string = null
+) {
   const $runtimeId = atom<null | string>(runtime)
 
   const view: SessionView = {
     kind: 'primary',
     $runtimeId,
-    $storedId: atom<null | string>(null),
-    $transcriptStoredId: atom<null | string>(null),
-    $messages: atom<ChatMessage[]>([]),
+    $storedId: atom<null | string>(storedId),
+    $transcriptStoredId: atom<null | string>(transcriptStoredId),
+    $messages: atom<ChatMessage[]>(messages),
     $busy: atom(false),
     $awaitingResponse: atom(false),
     $messagesEmpty: atom(true),
@@ -118,8 +123,12 @@ function renderCardBare(args: unknown, result: unknown = undefined, toolCallId =
   )
 }
 
-function renderComposer() {
-  const session = makeView()
+function renderComposer(
+  messages: ChatMessage[] = [],
+  storedId: null | string = null,
+  transcriptStoredId: null | string = null
+) {
+  const session = makeView(SESSION, messages, storedId, transcriptStoredId)
 
   return render(
     <MemoryRouter initialEntries={['/settings']}>
@@ -134,6 +143,22 @@ function renderComposer() {
 }
 
 const clientState = (storedSessionId: null | string): ClientSessionState => ({ storedSessionId }) as ClientSessionState
+
+function delegateMessage(goal: string, result: unknown, toolCallId = 'call-result-only'): ChatMessage {
+  return {
+    id: `message-${toolCallId}`,
+    role: 'assistant',
+    parts: [
+      {
+        type: 'tool-call',
+        toolName: 'delegate_task',
+        toolCallId,
+        args: { tasks: [{ goal }] },
+        result
+      }
+    ]
+  } as ChatMessage
+}
 
 const nativePane = (childSessionId: string) => subagentPaneId(`hermes:subagent:native:${childSessionId}`)
 
@@ -369,6 +394,45 @@ describe('delegate card side panel', () => {
     expect(screen.getAllByRole('region', { name: 'Destination task' })).toHaveLength(1)
   })
 
+  it.each([
+    { destination: 'card' as const, inline: true },
+    { destination: 'panel' as const, inline: false },
+    { destination: 'both' as const, inline: true }
+  ])('shows the resolved native route on the $destination surface', async ({ destination, inline }) => {
+    vi.spyOn(sessionStates, 'requestForOwnedSession').mockImplementation((async (
+      _sessionId: string,
+      _request: unknown,
+      method: string
+    ) => {
+      if (method === 'subagent.tail') {
+        return { available: true, text: '', truncated: false }
+      }
+      return { found: true, rows: [] }
+    }) as never)
+    setSubagentDestination(destination)
+    upsertSubagent(SESSION, {
+      child_session_id: CHILD,
+      goal: 'Native route task',
+      model: 'requested-model',
+      route: { provider: 'openai-codex', model: 'resolved-model', reasoning_effort: 'high' },
+      status: 'running',
+      subagent_id: 'worker-native-route'
+    })
+    const view = renderComposer()
+    const composer = () => view.container.querySelector('[data-slot="composer-subagents"]')
+
+    if (inline) {
+      fireEvent.click(screen.getByRole('button', { name: /1 Subagent/ }))
+      expect(composer()?.textContent ?? '').toContain('Resolved Model · Effort: High')
+    }
+    fireEvent.click(screen.getByRole('button', { name: 'Open side panel' }))
+    const panel = await screen.findByRole('region', { name: 'Native route task' })
+    expect(within(panel).getByText(/Resolved Model · Effort: High/)).toBeTruthy()
+    if (inline) {
+      expect(composer()?.textContent ?? '').toContain('Resolved Model · Effort: High')
+    }
+  })
+
   it('keeps a side-panel route for completed native children in panel mode', async () => {
     setSubagentDestination('panel')
     upsertSubagent(SESSION, {
@@ -381,6 +445,210 @@ describe('delegate card side panel', () => {
     renderComposer()
     fireEvent.click(screen.getByRole('button', { name: 'Open side panel' }))
     expect(await screen.findByRole('region', { name: 'Completed destination task' })).toBeTruthy()
+  })
+
+  it('keeps result-only delegate rows available in panel mode with their native identity', async () => {
+    const request = vi.spyOn(sessionStates, 'requestForOwnedSession').mockResolvedValue({
+      available: true,
+      text: 'result child output',
+      truncated: false
+    } as never)
+    setSubagentDestination('panel')
+    renderComposer([
+      delegateMessage('Result only task', {
+        results: [
+          {
+            status: 'completed',
+            summary: 'done',
+            child_session_id: CHILD,
+            subagent_id: 'worker-result-only'
+          }
+        ]
+      })
+    ])
+
+    fireEvent.click(screen.getByRole('button', { name: 'Open side panel' }))
+    const panel = await screen.findByRole('region', { name: 'Result only task' })
+    fireEvent.click(within(panel).getByRole('button', { name: 'Result only task' }))
+
+    expect(await screen.findByText('result child output')).toBeTruthy()
+    expect(request).toHaveBeenCalledWith(
+      SESSION,
+      expect.any(Function),
+      'subagent.tail',
+      expect.objectContaining({ subagent_id: 'worker-result-only' })
+    )
+  })
+
+  it('keeps every child in a multi-child delegation accessible from the panel opener', async () => {
+    vi.spyOn(sessionStates, 'requestForOwnedSession').mockImplementation((async (
+      _sessionId: string,
+      _request: unknown,
+      method: string
+    ) => {
+      if (method === 'subagent.tail') {
+        return { available: false, text: '', truncated: false }
+      }
+      return { found: true, rows: [] }
+    }) as never)
+    setSubagentDestination('panel')
+    upsertSubagent(SESSION, {
+      child_session_id: 'child-a',
+      goal: 'Child A',
+      status: 'completed',
+      subagent_id: 'worker-a'
+    })
+    upsertSubagent(SESSION, {
+      child_session_id: 'child-b',
+      goal: 'Child B',
+      status: 'completed',
+      subagent_id: 'worker-b'
+    })
+
+    renderComposer()
+    fireEvent.click(screen.getByRole('button', { name: 'Open side panel' }))
+
+    expect(await screen.findByRole('region', { name: 'Child B' })).toBeTruthy()
+    expect(screen.getByRole('region', { name: 'Child A' })).toBeTruthy()
+  })
+
+  it('keeps result-only route identity accessible in both mode', async () => {
+    vi.spyOn(sessionStates, 'requestForOwnedSession').mockResolvedValue({ found: true, rows: [] } as never)
+    setSubagentDestination('both')
+    renderComposer([
+      delegateMessage('Result-only routed task', {
+        results: [
+          {
+            status: 'completed',
+            child_session_id: CHILD,
+            subagent_id: 'worker-result-route',
+            model: 'requested-model',
+            route: { provider: 'openai-codex', model: 'resolved-model', reasoning_effort: 'high' }
+          }
+        ]
+      })
+    ])
+
+    fireEvent.click(screen.getByRole('button', { name: 'Open side panel' }))
+    const panel = await screen.findByRole('region', { name: 'Result-only routed task' })
+    expect(within(panel).getByText(/Resolved Model · Effort: High/)).toBeTruthy()
+  })
+
+  it('keeps every child and route accessible in both mode', async () => {
+    vi.spyOn(sessionStates, 'requestForOwnedSession').mockResolvedValue({ found: true, rows: [] } as never)
+    setSubagentDestination('both')
+    for (const [id, child, model] of [
+      ['worker-a', 'child-a', 'model-a'],
+      ['worker-b', 'child-b', 'model-b']
+    ] as const) {
+      upsertSubagent(SESSION, {
+        child_session_id: child,
+        goal: `Child ${id === 'worker-a' ? 'A' : 'B'}`,
+        model,
+        route: { provider: 'openai-codex', model, reasoning_effort: 'high' },
+        status: 'completed',
+        subagent_id: id
+      })
+    }
+    renderComposer()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Open side panel' }))
+    const childA = await screen.findByRole('region', { name: 'Child A' })
+    const childB = screen.getByRole('region', { name: 'Child B' })
+    expect(within(childA).getByText(/Model A · Effort: High/)).toBeTruthy()
+    expect(within(childB).getByText(/Model B · Effort: High/)).toBeTruthy()
+  })
+
+  it('uses the durable composer owner id through compression and a missing live slice', async () => {
+    const request = vi.spyOn(sessionStates, 'requestForOwnedSession').mockImplementation((async (
+      _sessionId: string,
+      _request: unknown,
+      method: string
+    ) => {
+      if (method === 'subagent.tail') {
+        return { available: false, text: '', truncated: false }
+      }
+      return { found: true, rows: [{ role: 'assistant', text: 'stored owner answer' }] }
+    }) as never)
+    setSubagentDestination('panel')
+    upsertSubagent(SESSION, {
+      child_session_id: CHILD,
+      goal: 'Owned finished work',
+      status: 'completed',
+      subagent_id: 'worker-owner'
+    })
+    $activeSessionId.set(SESSION)
+    renderComposer([], 'stored-fallback', 'transcript-stored')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Open side panel' }))
+    expect(await screen.findByRole('region', { name: 'Owned finished work' })).toBeTruthy()
+    await waitFor(() =>
+      expect(request).toHaveBeenCalledWith(
+        'transcript-stored',
+        expect.any(Function),
+        'session.transcript',
+        expect.objectContaining({ session_id: CHILD }),
+        30_000
+      )
+    )
+
+    act(() => {
+      clearSessionSubagents(SESSION)
+      sessionStates.$sessionStates.set({ [SESSION]: clientState('stored-after-compression') })
+    })
+    await waitFor(() =>
+      expect(request).toHaveBeenCalledWith(
+        'stored-after-compression',
+        expect.any(Function),
+        'session.transcript',
+        expect.objectContaining({ session_id: CHILD }),
+        30_000
+      )
+    )
+    const parents = request.mock.calls
+      .filter(call => call[2] === 'session.transcript')
+      .map(call => call[0])
+    expect(parents).not.toContain(SESSION)
+  })
+
+  it('uses the stored id fallback for a result-only child with no live slice', async () => {
+    const request = vi.spyOn(sessionStates, 'requestForOwnedSession').mockImplementation((async (
+      _sessionId: string,
+      _request: unknown,
+      method: string
+    ) => {
+      if (method === 'subagent.tail') {
+        return { available: false, text: '', truncated: false }
+      }
+      return { found: true, rows: [{ role: 'assistant', text: 'stored fallback answer' }] }
+    }) as never)
+    setSubagentDestination('panel')
+    renderComposer(
+      [
+        delegateMessage('Stored fallback task', {
+          results: [{ status: 'completed', child_session_id: CHILD, subagent_id: 'worker-result-only' }]
+        })
+      ],
+      'stored-fallback',
+      null
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'Open side panel' }))
+    const panel = await screen.findByRole('region', { name: 'Stored fallback task' })
+    fireEvent.click(within(panel).getByRole('button', { name: 'Stored fallback task' }))
+
+    await waitFor(() =>
+      expect(request).toHaveBeenCalledWith(
+        'stored-fallback',
+        expect.any(Function),
+        'session.transcript',
+        expect.objectContaining({ session_id: CHILD }),
+        30_000
+      )
+    )
+    expect(request.mock.calls.filter(call => call[2] === 'session.transcript').map(call => call[0])).not.toContain(
+      SESSION
+    )
   })
 
   it('uses the destination preference for the native transcript card', () => {

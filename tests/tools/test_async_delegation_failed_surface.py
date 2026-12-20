@@ -42,6 +42,30 @@ def test_a_failed_single_delegation_is_listed_for_its_session():
         "completed_at": pytest.approx(time.time(), abs=30)}]
 
 
+def test_a_failed_task_with_an_unknown_route_does_not_inherit_requested_model():
+    _delegation(
+        "d-route-unknown",
+        status="error",
+        goal="audit route",
+        model="requested-model",
+        result={
+            "status": "error",
+            "results": [
+                {
+                    "task_index": 0,
+                    "status": "error",
+                    "error": "boom",
+                    "route": {"provider": "openai-codex", "model": None, "reasoning_effort": None},
+                }
+            ],
+        },
+    )
+
+    [row] = ad.failed_delegations_for_session("ui-1")
+    assert row["model"] is None
+    assert row["route"] == {"provider": "openai-codex", "model": None, "reasoning_effort": None}
+
+
 def test_a_batch_that_completed_still_surfaces_its_failed_task():
     # A split unit stores the whole call's goals (dispatch_async_delegation_batch) and its own task indexes.
     _delegation("d-batch", status="completed", is_batch=True, task_indexes=[3, 4],

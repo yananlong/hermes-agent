@@ -113,3 +113,78 @@ it('lands stored children as terminal openable rows and never over a live row', 
   reconcileSubagentSnapshot('owner', [], [], [stored])
   expect($subagentsBySession.get().owner).toEqual([])
 })
+
+it('enriches terminal identity from a roster row without changing terminal status', () => {
+  upsertSubagent(
+    'owner',
+    {
+      goal: 'Finished routed work',
+      model: 'requested-model',
+      status: 'completed',
+      subagent_id: 'worker-terminal-roster'
+    },
+    true,
+    'subagent.complete'
+  )
+
+  reconcileSubagentSnapshot('owner', [
+    {
+      goal: 'Finished routed work',
+      model: 'requested-model',
+      route: { provider: 'openai-codex', model: 'resolved-model', reasoning_effort: 'high' },
+      status: 'running',
+      subagent_id: 'worker-terminal-roster'
+    }
+  ])
+
+  expect($subagentsBySession.get().owner[0]).toMatchObject({
+    model: 'resolved-model',
+    provider: 'openai-codex',
+    reasoningEffort: 'high',
+    status: 'completed'
+  })
+})
+
+it('enriches an existing terminal row from a later stored route without resurrecting retired work', () => {
+  upsertSubagent(
+    'owner',
+    {
+      child_session_id: 'child-tip',
+      goal: 'Finished routed work',
+      model: 'requested-model',
+      status: 'completed',
+      subagent_id: 'worker-terminal'
+    },
+    true,
+    'subagent.complete'
+  )
+
+  const stored = {
+    child_session_id: 'child-tip',
+    ended_at: 1_700_000_120,
+    goal: 'Finished routed work',
+    model: 'requested-model',
+    route: { provider: 'openai-codex', model: 'resolved-model', reasoning_effort: 'high' },
+    started_at: 1_700_000_000,
+    status: 'completed',
+    subagent_id: 'worker-terminal'
+  }
+  reconcileSubagentSnapshot('owner', [], [], [stored])
+
+  const enriched = $subagentsBySession.get().owner
+  expect(enriched).toHaveLength(1)
+  expect(enriched[0]).toMatchObject({
+    model: 'resolved-model',
+    provider: 'openai-codex',
+    reasoningEffort: 'high',
+    sessionId: 'child-tip',
+    status: 'completed'
+  })
+
+  reconcileSubagentSnapshot('owner', [], [], [stored])
+  expect($subagentsBySession.get().owner).toBe(enriched)
+
+  pruneFinishedSessionSubagents('owner')
+  reconcileSubagentSnapshot('owner', [], [], [stored])
+  expect($subagentsBySession.get().owner).toEqual([])
+})

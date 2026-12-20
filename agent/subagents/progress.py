@@ -371,9 +371,15 @@ class _ChildProgressRelay:
             kw["toolsets"] = list(self.toolsets)
         # child_session_id / delegation_id are filled into the shared ref once
         # the child exists, so every relayed event lets UIs open its session.
-        for src, dst in (("session_id", "child_session_id"), ("delegation_id", "delegation_id"), ("route", "route")):
+        for src, dst in (("session_id", "child_session_id"), ("delegation_id", "delegation_id")):
             if self.session_ref.get(src):
-                kw[dst] = str(self.session_ref[src]) if src != "route" else self.session_ref[src]
+                kw[dst] = str(self.session_ref[src])
+        if "route" in self.session_ref and self.session_ref["route"] is not None:
+            kw["route"] = self.session_ref["route"]
+        if "model" in self.session_ref:
+            # A settled route can have an unknown model; preserve that unknown
+            # instead of resurrecting the requested flat model.
+            kw["model"] = self.session_ref["model"]
         kw["tool_count"] = self.tool_count
         return kw
 

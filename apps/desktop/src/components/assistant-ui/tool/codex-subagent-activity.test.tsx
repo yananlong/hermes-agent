@@ -22,6 +22,7 @@ import { ContribRender } from '@/contrib/react/boundary'
 import { $registryVersion, registry } from '@/contrib/registry'
 import { I18nProvider } from '@/i18n/context'
 import type { ChatMessage } from '@/lib/chat-messages'
+import { codexSubagentActivitiesFromMessages } from '@/lib/codex-subagent-activity'
 import { openPluginWorkspace } from '@/sdk/open-workspace'
 import { closeOverviewPane } from '@/store/overview-pane'
 import { $activeSessionId, $selectedStoredSessionId } from '@/store/session'
@@ -29,7 +30,7 @@ import * as sessionStates from '@/store/session-states'
 import { $shellChoice } from '@/store/shell-variant'
 import { setSubagentDestination } from '@/store/subagent-destination'
 
-import { CodexSubagentActivity } from './codex-subagent-activity'
+import { CodexSubagentActivity, CodexSubagentSection } from './codex-subagent-activity'
 import { openCodexSubagentTrace } from './codex-subagent-panel'
 import { subagentPaneId } from './subagent-panel'
 
@@ -121,23 +122,25 @@ function renderCardBare(args: unknown) {
   )
 }
 
-function renderComposer(args: unknown) {
+function renderComposer(args: unknown, messages?: ChatMessage[]) {
   const session = makeView()
-  session.view.$messages = atom<ChatMessage[]>([
-    {
-      id: 'codex-composer-message',
-      role: 'assistant',
-      parts: [
-        {
-          type: 'tool-call',
-          toolCallId: 'call-codex-composer',
-          toolName: 'codex_subagent_activity',
-          args,
-          timestamp: 1_700_000_000
-        }
-      ]
-    } as ChatMessage
-  ])
+  session.view.$messages = atom<ChatMessage[]>(
+    messages ?? [
+      {
+        id: 'codex-composer-message',
+        role: 'assistant',
+        parts: [
+          {
+            type: 'tool-call',
+            toolCallId: 'call-codex-composer',
+            toolName: 'codex_subagent_activity',
+            args,
+            timestamp: 1_700_000_000
+          }
+        ]
+      } as ChatMessage
+    ]
+  )
 
   return render(
     <MemoryRouter initialEntries={['/settings']}>
@@ -148,6 +151,35 @@ function renderComposer(args: unknown) {
         </SessionViewProvider>
       </I18nProvider>
     </MemoryRouter>
+  )
+}
+
+function renderCardAndComposer() {
+  const session = makeView()
+  const args = {
+    kind: 'completed',
+    agent_thread_id: 'child-route',
+    model: 'resolved-model',
+    reasoning_effort: 'high'
+  }
+  const activities = codexSubagentActivitiesFromMessages([
+    {
+      id: 'codex-card-and-composer',
+      role: 'assistant',
+      parts: [{ type: 'tool-call', toolName: 'codex_subagent_activity', args }]
+    } as ChatMessage
+  ])
+
+  return render(
+    <I18nProvider configClient={null} initialLocale="en">
+      <SessionViewProvider value={session.view}>
+        <PaneVisibleContext.Provider value={true}>
+          <ToolPanelOutlet />
+          <CodexSubagentActivity args={args} timestamp={1_700_000_000} />
+          <CodexSubagentSection activities={activities} sessionId={PARENT} />
+        </PaneVisibleContext.Provider>
+      </SessionViewProvider>
+    </I18nProvider>
   )
 }
 
@@ -228,6 +260,104 @@ describe('Codex subagent trace card', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Both' }))
     expect(composer()?.textContent ?? '').toContain('Open subagent trace')
+  })
+
+  it.each([
+    { destination: 'card' as const, inline: true },
+    { destination: 'panel' as const, inline: false },
+    { destination: 'both' as const, inline: true }
+  ])('shows the resolved Codex route on the $destination surface', async ({ destination, inline }) => {
+    vi.spyOn(sessionStates, 'requestForOwnedSession').mockResolvedValue({
+      available: true,
+      running: false,
+      reset: false,
+      next_cursor: null,
+      rows: []
+    } as never)
+    setSubagentDestination(destination)
+    const view = renderComposer({
+      kind: 'completed',
+      agent_thread_id: 'child-route-composer',
+      model: 'requested-model',
+      route: { provider: 'openai-codex', model: 'resolved-model', reasoning_effort: 'high' }
+    })
+    const composer = () => view.container.querySelector('[data-slot="composer-codex-subagents"]')
+
+    if (inline) {
+      expect(composer()?.textContent ?? '').toContain('Resolved Model · Effort: High')
+    }
+    fireEvent.click(screen.getByRole('button', { name: 'Open side panel' }))
+    const panel = await screen.findByRole('region', { name: /Codex subagent trace/ })
+    expect(within(panel).getByText(/Resolved Model · Effort: High/)).toBeTruthy()
+    if (inline) {
+      expect(composer()?.textContent ?? '').toContain('Resolved Model · Effort: High')
+    }
+  })
+
+  it('opens every current Codex thread from the panel opener', async () => {
+    vi.spyOn(sessionStates, 'requestForOwnedSession').mockResolvedValue({
+      available: true,
+      running: false,
+      reset: false,
+      next_cursor: null,
+      rows: []
+    } as never)
+    const part = (args: unknown) => ({
+      type: 'tool-call' as const,
+      toolCallId: `call-${args}`,
+      toolName: 'codex_subagent_activity',
+      args
+    })
+    const messages = [
+      {
+        id: 'codex-multiple-threads',
+        role: 'assistant',
+        parts: [
+          part({ kind: 'started', agent_thread_id: 'thread-a' }),
+          part({ kind: 'completed', agent_thread_id: 'thread-a' }),
+          part({ kind: 'started', agent_thread_id: 'thread-b' })
+        ]
+      }
+    ] as ChatMessage[]
+    setSubagentDestination('panel')
+    renderComposer(undefined, messages)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Open side panel' }))
+
+    expect(await screen.findByRole('region', { name: /Codex subagent trace · Started/ })).toBeTruthy()
+    expect(screen.getByRole('region', { name: /Codex subagent trace · Completed/ })).toBeTruthy()
+  })
+
+  it('counts current Codex rows instead of lifecycle parts', () => {
+    const part = (args: unknown) => ({
+      type: 'tool-call' as const,
+      toolCallId: `call-${args}`,
+      toolName: 'codex_subagent_activity',
+      args
+    })
+    const messages = [
+      {
+        id: 'codex-lifecycle-message',
+        role: 'assistant',
+        parts: [
+          part({ kind: 'started', agent_thread_id: 'thread-a' }),
+          part({ kind: 'completed', agent_thread_id: 'thread-a' }),
+          part({ kind: 'started', agent_thread_id: 'thread-b' })
+        ]
+      }
+    ] as ChatMessage[]
+
+    renderComposer(undefined, messages)
+
+    expect(screen.getByRole('button', { name: /2 Subagents/ })).toBeTruthy()
+    expect(screen.getAllByRole('button', { name: 'Open subagent trace' })).toHaveLength(2)
+  })
+
+  it('keeps one current card when the composer and transcript are both mounted', () => {
+    const { container } = renderCardAndComposer()
+
+    expect(container.querySelectorAll('[data-codex-subagent-activity]')).toHaveLength(1)
+    expect(screen.getAllByRole('button', { name: 'Open subagent trace' })).toHaveLength(1)
   })
 
   it('shows the real Codex thread model and effort in the card and side panel', async () => {

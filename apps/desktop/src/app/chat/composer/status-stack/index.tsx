@@ -8,17 +8,12 @@ import { useComposerSurfaceId } from '@/app/chat/composer/scope'
 import { useSessionView } from '@/app/chat/session-view'
 import { AGENTS_ROUTE } from '@/app/routes'
 import type { SubmitTextOptions } from '@/app/session/hooks/use-prompt-actions/utils'
-import { CodexSubagentSection } from '@/components/assistant-ui/tool/codex-subagent-activity'
-import { BillingBanner } from '@/components/billing-banner'
+import { delegateRowsFromMessages } from '@/components/assistant-ui/tool/delegate-model'
 import { composerDockCard } from '@/components/chat/composer-dock'
-import { StatusSection } from '@/components/chat/status-section'
-import { FreeTierNoticeStrip, useFreeTierNoticeOwner } from '@/components/free-tier/notice-strip'
-import { SharedMetricsConsentStrip, useSharedMetricsStripShown } from '@/components/shared-metrics/consent-strip'
-import { Codicon } from '@/components/ui/codicon'
-import { GlyphSpinner } from '@/components/ui/glyph-spinner'
-import { type Translations, useI18n } from '@/i18n'
+import { useFreeTierNoticeOwner } from '@/components/free-tier/notice-strip'
+import { useSharedMetricsStripShown } from '@/components/shared-metrics/consent-strip'
+import { useI18n } from '@/i18n'
 import { codexSubagentActivitiesFromMessages } from '@/lib/codex-subagent-activity'
-import { todoTree } from '@/lib/todos'
 import { useSessionSlice, useStoreSelector } from '@/lib/use-session-slice'
 import { cn } from '@/lib/utils'
 import { $billingBlock } from '@/store/billing-block'
@@ -45,11 +40,9 @@ import { useAnimationsDisabled } from '../portal/portal-placeholder'
 
 import { buildVisibleGroups, durableStatusTarget, useDurableStatusItems } from './durable-status'
 import { PreviewStatusRow } from './preview-row'
-import { SessionControlSections } from './session-control'
 import { useSessionValue } from './session-control-utils'
-import { StatusItemRow } from './status-row'
-import { SeededSubagentSection } from './subagent-section'
-import { insertTasksLine, useSimpleTasks } from './tasks-running-line'
+import { buildStatusSections } from './status-sections'
+import { useSimpleTasks } from './tasks-running-line'
 import { useBackgroundProcessSync } from './use-background-process-sync'
 import { useSubagentSnapshot } from './use-subagent-snapshot'
 
@@ -57,15 +50,6 @@ import { useSubagentSnapshot } from './use-subagent-snapshot'
 // we tie it to a live background process rather than persisting dismissals or
 // letting dead URLs pile up. File previews (a real on-disk artifact) stand alone.
 const isLocalhostPreview = (target: string): boolean => /\b(?:localhost|127\.0\.0\.1|0\.0\.0\.0)\b/i.test(target)
-
-// Real codicons per group (no sparkles): a checklist for todos, the agent glyph
-// for subagents, a background process glyph for background tasks.
-const GROUP_ICON: Record<StatusGroup['type'], string> = {
-  goal: 'target',
-  todo: 'checklist',
-  subagent: 'agent',
-  background: 'server-process'
-}
 
 // Goals and todos are the plan the user is following; subagents and background
 // processes are how Hermes is executing it. Simple mode shows the plan only.
@@ -75,29 +59,6 @@ const GROUP_TIER: Record<StatusGroup['type'], Tiered> = {
   subagent: { tier: 'advanced' },
   background: { tier: 'advanced' }
 }
-
-const groupLabel = (group: StatusGroup, s: Translations['statusStack']) => {
-  if (group.type === 'goal') {
-    const status = group.items[0]?.goalStatus
-
-    return status === 'paused'
-      ? s.goalPaused
-      : status === 'waiting'
-        ? s.goalWaiting
-        : status === 'done'
-          ? s.goalDone
-          : s.goalActive
-  }
-
-  if (group.type === 'todo') {
-    return s.todos(group.items.filter(i => i.todoStatus === 'completed').length, group.items.length)
-  }
-
-  return group.type === 'subagent' ? s.subagents(group.items.length) : s.background(group.items.length)
-}
-
-const hasRunningTodo = (group: StatusGroup) =>
-  group.type === 'todo' && group.items.some(item => item.todoStatus === 'in_progress' && item.state === 'running')
 
 /** The redesign's tray motion (HADESK-465): it grows up out of the composer in 340ms and folds
  *  back in 260ms, the fade always the shorter of the two, on a curve with no overshoot. */
@@ -138,7 +99,12 @@ export function ComposerStatusStack({ onSubmit, queue, sessionId }: ComposerStat
   const codexActivities = useMemo(() => codexSubagentActivitiesFromMessages(messages), [messages])
   const destination = useStore($subagentDestination)
   const subagentsBySession = useStore($subagentsBySession)
+  const delegateRows = useMemo(
+    () => delegateRowsFromMessages(messages, sessionId ? (subagentsBySession[sessionId] ?? []) : []),
+    [messages, sessionId, subagentsBySession]
+  )
   const storedSessionId = useStore(view.$storedId)
+  const transcriptStoredId = useStore(view.$transcriptStoredId)
   const statusTarget = durableStatusTarget(view.kind, location.pathname, storedSessionId, sessionId)
   const durableId = statusTarget.durableId
   const interfaceMode = useStore($interfaceMode)
@@ -239,162 +205,34 @@ export function ComposerStatusStack({ onSubmit, queue, sessionId }: ComposerStat
         ))
       : []
 
-  const sections: { key: string; node: ReactNode }[] = []
-
-  if (sessionId && codexActivities.length > 0) {
-    sections.push({
-      key: 'codex-subagents',
-      node: <CodexSubagentSection activities={codexActivities} sessionId={sessionId} />
-    })
-  }
-
-  // Billing wall sits at the very top of the stack — it's the most important
-  // thing above the composer when the account is out of credits. Rendered here
-  // (not as a composer-disable) so slash commands stay usable.
-  if (billing && sessionId && billing.sessionId === sessionId) {
-    sections.push({ key: 'billing', node: <BillingBanner sessionId={sessionId} /> })
-  }
-
-  // Below the billing wall (a blocker outranks an offer), above everything the
-  // session itself is doing. The strip retires itself the moment any of its
-  // actions acks the notice.
-  if (freeTierNotice) {
-    sections.push({ key: 'free-tier', node: <FreeTierNoticeStrip /> })
-  }
-
-  if (sharedMetricsOffer) {
-    sections.push({ key: 'shared-metrics', node: <SharedMetricsConsentStrip /> })
-  }
-
-  const hasControlContent = Boolean(
-    controlEntry &&
-    (controlEntry.error ||
-      controlEntry.snapshot?.goal ||
-      controlEntry.snapshot?.loop ||
-      controlEntry.snapshot?.heartbeat)
-  )
-
-  if (sessionId && controlEntry && hasControlContent) {
-    sections.push({
-      key: 'session-control',
-      node: <SessionControlSections entry={controlEntry} onSubmit={onSubmit} sessionBusy={busy} sessionId={sessionId} />
-    })
-  }
-
-  if (
-    sessionId &&
-    destination !== 'card' &&
-    !groups.some(group => group.type === 'subagent') &&
-    (subagentsBySession[sessionId]?.length ?? 0) > 0
-  ) {
-    sections.push({
-      key: 'subagent',
-      node: (
-        <SeededSubagentSection
-          defaultCollapsed={!tasks.expanded}
-          durableId={durableId}
-          runtimeBelongsToRoute={Boolean(actionSessionId)}
-          seeded={seededSubagents}
-          sessionId={sessionId}
-          summary={subagentSummary}
-        />
-      )
-    })
-  }
-
-  for (const group of groups) {
-    if (group.type === 'subagent') {
-      sections.push({
-        key: group.type,
-        node: (
-          <SeededSubagentSection
-            defaultCollapsed={!tasks.expanded}
-            durableId={durableId}
-            runtimeBelongsToRoute={Boolean(actionSessionId)}
-            seeded={seededSubagents}
-            sessionId={sessionId}
-            summary={subagentSummary}
-          />
-        )
-      })
-
-      continue
-    }
-
-    sections.push({
-      key: group.type,
-      node: (
-        <StatusSection
-          collapsedIndicator={
-            hasRunningTodo(group) ? (
-              <GlyphSpinner
-                ariaLabel={t.statusStack.running}
-                className="text-[0.8rem] leading-none text-muted-foreground/80"
-                spinner="braille"
-              />
-            ) : undefined
-          }
-          defaultCollapsed={tasks.groupCollapsed(group.type)}
-          icon={<Codicon className="text-muted-foreground/70" name={GROUP_ICON[group.type]} size="0.8rem" />}
-          label={groupLabel(group, t.statusStack)}
-        >
-          {group.items.map(item => (
-            <StatusItemRow
-              interactive={Boolean(actionSessionId)}
-              item={item}
-              key={item.id}
-              onDismiss={onDismissStatus}
-              onOpen={() => openSubagent(item)}
-              onStop={onStopStatus}
-            />
-          ))}
-        </StatusSection>
-      )
-    })
-  }
-
-  insertTasksLine(sections, tasks)
-
-  // A settled snapshot is reviewable but never re-enters the live progress
-  // feed. Only show this disclosure once the live Todo section has retired.
-  if (!busy && retainedTodos.length > 0 && !groups.some(group => group.type === 'todo')) {
-    const done = retainedTodos.filter(todo => todo.status === 'completed').length
-    sections.push({
-      key: 'retained-todo',
-      node: (
-        <StatusSection
-          defaultCollapsed
-          icon={<Codicon className="text-muted-foreground/70" name="checklist" size="0.8rem" />}
-          label={t.statusStack.previousTodos(done, retainedTodos.length)}
-        >
-          {todoTree(retainedTodos).map(([todo, depth]) => (
-            <StatusItemRow
-              historical
-              item={{
-                depth,
-                id: `retained-todo:${todo.id}`,
-                state: 'done',
-                title: todo.content,
-                todoStatus: todo.status,
-                type: 'todo'
-              }}
-              key={todo.id}
-            />
-          ))}
-        </StatusSection>
-      )
-    })
-  }
-
-  if (queue) {
-    sections.push({ key: 'queue', node: queue })
-  }
-
-  // Artifact links stay visible at the bottom, nearest the composer, even when
-  // the queue or background group expands.
-  if (previewRows.length > 0) {
-    sections.push({ key: 'preview', node: <div className="status-artifacts">{previewRows}</div> })
-  }
+  const sections = buildStatusSections({
+    actionSessionId,
+    billing,
+    busy,
+    codexActivities,
+    controlEntry,
+    delegateRows,
+    destination,
+    durableId,
+    freeTierNotice,
+    groups,
+    onDismissStatus,
+    onStopStatus,
+    onSubmit,
+    openSubagent,
+    previewRows,
+    queue,
+    retainedTodos,
+    seededSubagents,
+    sessionId,
+    sharedMetricsOffer,
+    storedSessionId,
+    subagentSummary,
+    subagentsBySession,
+    tasks,
+    t,
+    transcriptStoredId
+  })
 
   // Micro actions are the TOP-MOST thing in the whole overlay lane — above the
   // status card, above the billing wall, above everything. They're the only

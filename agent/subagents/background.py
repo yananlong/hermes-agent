@@ -713,14 +713,19 @@ def failed_delegations_for_session(
             raw_index = entry.get("task_index")
             index = raw_index if isinstance(raw_index, int) and not isinstance(raw_index, bool) else 0
             error = entry.get("error") or result.get("error")
-            failed.append({
+            route_value = entry.get("route")
+            route: Optional[dict[str, Any]] = route_value if isinstance(route_value, dict) else None
+            failed_row = {
                 "delegation_id": delegation_id, "task_index": index, "status": status,
                 # ``goals`` is the whole call's list (split units store it too); task_index indexes it.
                 "goal": str((goals[index] if 0 <= index < len(goals) else goals[0]) or ""),
                 "error": str(error) if error else None,
-                "model": entry.get("model") or task.get("model"),
-                "route": entry.get("route") if isinstance(entry.get("route"), dict) else None,
-                "dispatched_at": dispatched_at, "completed_at": completed_at})
+                "dispatched_at": dispatched_at, "completed_at": completed_at}
+            model = route.get("model") if route is not None else entry.get("model") or task.get("model")
+            if model is not None or route is not None:
+                failed_row["model"] = model
+                failed_row["route"] = route
+            failed.append(failed_row)
     return failed[:limit]
 
 
