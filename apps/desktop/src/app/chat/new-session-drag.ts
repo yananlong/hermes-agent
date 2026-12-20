@@ -28,6 +28,7 @@ import {
   snapshotStrips,
   snapshotZones,
   startDragSession,
+  stripSlots,
   type StripSnapshot,
   subZonePosition
 } from '@/components/pane-shell/tree/renderer/drag-session'
@@ -171,7 +172,7 @@ export function startNewSessionDrag(
       const strip = strips.find(s => s.groupId === zone.id && rectContains(s.rect, x, y))
 
       if (strip) {
-        const stack = slotBefore(strip.slots, x)
+        const stack = slotBefore(stripSlots(strip.element), x)
         placement = {
           anchor: host.pane,
           before: stack.before,
@@ -289,7 +290,7 @@ export function startNewProjectDrag(
       const strip = strips.find(s => s.groupId === zone.id && rectContains(s.rect, x, y))
 
       if (strip) {
-        const stack = slotBefore(strip.slots, x)
+        const stack = slotBefore(stripSlots(strip.element), x)
         placement = { anchor: host.pane, before: stack.before, dir: 'center' }
 
         return { groupId: zone.id, groupIds: [zone.id], kind: 'group', pos: 'center', stack }

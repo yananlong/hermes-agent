@@ -31,8 +31,13 @@ vi.mock('@/components/pane-shell/tree/renderer/drag-session', () => ({
   rectContains: (rect: { bottom: number; left: number; right: number; top: number }, x: number, y: number) =>
     x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom,
   slotBefore,
+  stripSlots: () => [{ id: 'workspace', mid: 400 }],
   snapshotStrips: () => [
-    { groupId: 'g1', rect: { bottom: 40, left: 0, right: 800, top: 0 }, slots: [{ id: 'workspace', mid: 400 }] }
+    {
+      groupId: 'g1',
+      rect: { bottom: 40, left: 0, right: 800, top: 0 },
+      element: document.createElement('div')
+    }
   ],
   snapshotZones: () => [{ id: 'g1', rect: { bottom: 600, left: 0, right: 800, top: 0 } }],
   startDragSession: (_e: unknown, spec: Record<string, any>) => {

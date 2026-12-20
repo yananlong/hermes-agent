@@ -19,13 +19,13 @@
  * stacks at the divider's slot; elsewhere the radial position picks
  * center/edge.
  *
- * PERFORMANCE CONTRACT: the layout never restructures mid-drag, so every
- * rect a resolver needs is snapshotted once at drag start (zones AND tab
- * strips) and each pointermove is pure math against those caches — no
- * elementsFromPoint, no getBoundingClientRect, no style writes unless a
- * value actually changed. Moves are coalesced to one hit-test per animation
- * frame, with the pending move flushed synchronously on release so the drop
- * commits at the exact final position.
+ * PERFORMANCE CONTRACT: the layout never restructures mid-drag, so zone and
+ * strip containment snapshots replace per-move elementsFromPoint hit tests.
+ * Tab midpoints are read from the live strip elements at resolution time:
+ * horizontal scrolling changes them without restructuring the layout. Moves
+ * are coalesced to one hit-test per animation frame, with the pending move
+ * flushed synchronously on release so the drop commits at the exact final
+ * position.
  */
 
 import type { PointerEvent as ReactPointerEvent } from 'react'
@@ -139,7 +139,6 @@ export function slotBefore(
 export interface StripSnapshot {
   groupId: string
   rect: ZoneRect
-  slots: StripSlot[]
   element: HTMLElement
 }
 
@@ -150,7 +149,6 @@ export function snapshotStrips(): StripSnapshot[] {
     return {
       groupId: el.dataset.zoneTabstrip!,
       rect: { left: r.left, top: r.top, right: r.right, bottom: r.bottom },
-      slots: stripSlots(el),
       element: el
     }
   })
@@ -196,7 +194,7 @@ export interface DragSessionSpec {
   /** Movement crossed the drag threshold: snapshot geometry, set the drag
    *  store(s), dim/mark the source. Runs once. */
   onEngage(x: number, y: number): void
-  /** Per-frame target resolution — pure math against drag-start snapshots.
+  /** Per-frame target resolution — stable snapshots plus live tab geometry.
    *  Returns the hint to publish; `null` = deny area (no-drop cursor, a
    *  release commits nothing). */
   resolveMove(x: number, y: number, shift: boolean): DropHint | null
@@ -256,6 +254,7 @@ export function startDragSession(e: ReactPointerEvent<HTMLElement>, spec: DragSe
   const restoreCursor = document.body.style.cursor
   const restoreSelect = document.body.style.userSelect
   let engaged = false
+  let active = true
   let releaseEscapeLayer: (() => void) | null = null
   let releaseGuests: (() => void) | null = null
   let ghost: DragGhost | null = null
@@ -317,6 +316,10 @@ export function startDragSession(e: ReactPointerEvent<HTMLElement>, spec: DragSe
   }
 
   const processMove = (x: number, y: number, shift: boolean) => {
+    if (!active) {
+      return
+    }
+
     if (!engaged) {
       if (Math.hypot(x - sx, y - sy) < DRAG_THRESHOLD_PX) {
         return
@@ -336,7 +339,19 @@ export function startDragSession(e: ReactPointerEvent<HTMLElement>, spec: DragSe
   }
 
   const flushMove = () => {
-    raf = 0
+    // A manual flush (scroll or release) must cancel the callback it just
+    // consumed; otherwise that callback can remain queued after a newer move
+    // has scheduled another frame.
+    if (raf) {
+      cancelAnimationFrame(raf)
+      raf = 0
+    }
+
+    if (!active) {
+      pending = null
+
+      return
+    }
 
     if (pending) {
       const { shift, x, y } = pending
@@ -348,7 +363,7 @@ export function startDragSession(e: ReactPointerEvent<HTMLElement>, spec: DragSe
   // Scroll does not emit pointermove. Re-resolve at the last pointer position
   // so the published hint and every resolver's commit state follow live rects.
   const onScroll = () => {
-    if (!engaged || !lastPoint) {
+    if (!active || !engaged || !lastPoint) {
       return
     }
 
@@ -360,15 +375,18 @@ export function startDragSession(e: ReactPointerEvent<HTMLElement>, spec: DragSe
   }
 
   const onMove = (ev: PointerEvent) => {
+    if (!active) {
+      return
+    }
+
     lastPoint = { shift: ev.shiftKey, x: ev.clientX, y: ev.clientY }
     pending = lastPoint
     raf ||= requestAnimationFrame(flushMove)
   }
 
   const finish = (commit: boolean) => {
-    if (raf) {
-      cancelAnimationFrame(raf)
-      raf = 0
+    if (!active) {
+      return
     }
 
     // The drop must land at the FINAL pointer position, not the last painted
@@ -376,6 +394,16 @@ export function startDragSession(e: ReactPointerEvent<HTMLElement>, spec: DragSe
     // (Esc / pointercancel) skips it: everything is discarded anyway.
     if (commit) {
       flushMove()
+    }
+
+    // Invalidate both pending work and every already-dequeued callback before
+    // teardown. Cancellation alone cannot stop a callback already in flight.
+    active = false
+    pending = null
+    lastPoint = null
+    if (raf) {
+      cancelAnimationFrame(raf)
+      raf = 0
     }
 
     document.body.style.cursor = restoreCursor
@@ -416,6 +444,10 @@ export function startDragSession(e: ReactPointerEvent<HTMLElement>, spec: DragSe
   }
 
   const onUp = (ev: PointerEvent) => {
+    if (!active) {
+      return
+    }
+
     if (engaged) {
       lastPoint = { shift: ev.shiftKey, x: ev.clientX, y: ev.clientY }
       pending = lastPoint
@@ -430,6 +462,10 @@ export function startDragSession(e: ReactPointerEvent<HTMLElement>, spec: DragSe
   // it doesn't also close a pane/overlay behind the drag (the escape layer
   // covers contract-following handlers; the stop covers the rest).
   const onKey = (ev: KeyboardEvent) => {
+    if (!active) {
+      return
+    }
+
     if (ev.key === 'Escape') {
       ev.preventDefault()
       ev.stopPropagation()
