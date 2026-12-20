@@ -145,7 +145,7 @@ describe('ComposerControls shortcut tooltips', () => {
   it('labels busy Send with the effective configured action', async () => {
     renderControls({ busy: true, busyAction: 'steer' })
 
-    await expectShortcutTooltip('Steer the current run', '↵')
+    await expectShortcutTooltip('Steer the current run', 'Ctrl+↵')
   })
 
   // A reply paused for its continuation holds a send in the queue, even while the
@@ -165,7 +165,7 @@ describe('ComposerControls shortcut tooltips', () => {
   it('shows Stop only when the composer is empty mid-turn', async () => {
     renderControls({ busy: true, busyAction: 'stop', canSubmit: true, hasComposerPayload: false })
 
-    await expectShortcutTooltip('Stop', '↵')
+    await expectShortcutTooltip('Stop', 'Esc')
   })
 
   it('answers a waiting classic setup card with Send and offers no Queue', () => {
@@ -182,10 +182,16 @@ describe('ComposerControls shortcut tooltips', () => {
     expect(screen.getByLabelText('Stop').hasAttribute('disabled')).toBe(false)
   })
 
-  it('shows Ctrl+Enter for Queue as the secondary mid-turn action', async () => {
+  it('shows Ctrl+Shift+Enter for Queue as the secondary mid-turn action', async () => {
     renderControls({ busy: true, busyAction: 'interrupt' })
 
-    await expectShortcutTooltip('Queue message', 'Ctrl+↵')
+    await expectShortcutTooltip('Queue message', 'Ctrl+Shift+↵')
+  })
+
+  it('shows Ctrl+Shift+Enter for the primary busy queue action', async () => {
+    renderControls({ busy: true, busyAction: 'queue' })
+
+    await expectShortcutTooltip('Queue message', 'Ctrl+Shift+↵')
   })
 
   it('hides Queue while idle even if the composer has a payload', () => {

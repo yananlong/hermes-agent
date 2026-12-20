@@ -78,6 +78,15 @@ describe('KEYBIND_ACTIONS', () => {
 
   // jsdom never reports a Mac platform, so this is the Windows/Linux default.
   // Don't fake the host OS — assert the chord this runtime actually ships.
+  it('maps composer Enter, modified send/steer, and modified queue shortcuts', () => {
+    const shortcuts = Object.fromEntries(KEYBIND_READONLY.map(entry => [entry.id, entry.keys]))
+
+    expect(shortcuts['composer.newline']).toEqual(['enter', 'shift+enter'])
+    expect(shortcuts['composer.send']).toEqual(['mod+enter'])
+    expect(shortcuts['composer.steer']).toEqual(['mod+enter'])
+    expect(shortcuts['composer.queue']).toEqual(['mod+shift+enter'])
+  })
+
   it('ships a voice chord that does not claim the sidebar chord or any other shipped combo', () => {
     const voice = defaultBindings()['composer.voice'].map(canonicalizeCombo)
 

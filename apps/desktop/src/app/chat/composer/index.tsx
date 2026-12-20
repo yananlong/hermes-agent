@@ -1123,13 +1123,18 @@ export function ChatBar({
       // commits the full `/cmd arg` chip. Space/Enter resolve the pick so a
       // leftover highlight does not replace a typed command; Tab still takes
       // the highlight.
-      const accept = acceptsTriggerCompletion({
-        activeExplicit: triggerActiveExplicit,
-        freeTextArgStage: slashFreeTextArgStage,
-        key: event.key,
-        kind: trigger.kind,
-        query: trigger.query
-      })
+      // Bare Enter belongs to the editor, even while a completion is open.
+      // A modified Enter only takes an explicitly arrowed row; otherwise it
+      // continues to the send/steer/queue mapping below with the typed text.
+      const accept =
+        acceptsTriggerCompletion({
+          activeExplicit: triggerActiveExplicit,
+          freeTextArgStage: slashFreeTextArgStage,
+          key: event.key,
+          kind: trigger.kind,
+          query: trigger.query
+        }) &&
+        (event.key !== 'Enter' || ((event.metaKey || event.ctrlKey) && triggerActiveExplicit))
 
       if (accept) {
         const itemTexts = triggerItems.map(item => {
@@ -1271,49 +1276,39 @@ export function ChatBar({
       return
     }
 
-    // Cmd/Ctrl+Enter queues a follow-up while a turn runs. Plain Enter steers
-    // a text-only draft, so both live-turn actions stay reachable by keyboard.
-    if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && !event.shiftKey) {
-      event.preventDefault()
-
-      if (busy && !disabled) {
-        // As with plain Enter, source the just-typed content from the DOM so a
-        // fast keypress cannot queue a stale draft.
-        const editorText = liveComposerDraft(editorRef.current, draftRef.current)
-
-        if (editorText !== draftRef.current) {
-          draftRef.current = editorText
-          setComposerText(editorText)
-        }
-
-        queueDraft()
+    // A bare Enter belongs to the editor: it inserts a newline (including the
+    // existing list-newline behavior) and never sends, steers, queues, drains,
+    // or delivers. Explicit actions use the Cmd/Ctrl shortcuts below.
+    if (event.key === 'Enter' && !event.metaKey && !event.ctrlKey && !event.shiftKey) {
+      if (applyComposerListEnter(event.currentTarget, event.repeat, recordUndoPoint)) {
+        event.preventDefault()
+        flushEditorToDraft(event.currentTarget)
       }
 
       return
     }
 
-    if (event.key === 'Enter' && !event.shiftKey) {
+    // Cmd/Ctrl+Enter sends a normal idle draft and explicitly steers a busy one.
+    // Cmd/Ctrl+Shift+Enter queues while busy and is an idle no-op.
+    if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
       event.preventDefault()
-
-      // Decide from the DOM, not React state. `hasComposerPayload` is derived
-      // from the AUI composer state, which lags the latest keystroke by a
-      // render, so on fast typing / IME the just-typed text isn't in state yet.
-      // Without the live read, a real message typed while prompts are queued
-      // would drain the queue instead of sending. submitDraft() re-syncs and
-      // sends the live editor text.
-      const editorText = liveComposerDraft(editorRef.current, draftRef.current)
-      const hasLivePayload = editorText.trim().length > 0 || attachments.length > 0
 
       if (isEnterBlocked(sessionLoading, disabled, replyPaused)) {
         return
       }
 
-      // Enter inside a list item edits the list instead of sending: it opens
-      // the next item (same marker, numbered lists increment) or leaves an
-      // empty one. Cmd/Ctrl+Enter still queues, and the Send button still
-      // sends while the caret is in a list — the Codex composer's rule.
-      if (applyComposerListEnter(event.currentTarget, event.repeat, recordUndoPoint)) {
-        flushEditorToDraft(event.currentTarget)
+      const editorText = liveComposerDraft(editorRef.current, draftRef.current)
+      if (editorText !== draftRef.current) {
+        draftRef.current = editorText
+        setComposerText(editorText)
+      }
+
+      const hasLivePayload = editorText.trim().length > 0 || attachments.length > 0
+
+      if (event.shiftKey) {
+        if (busy) {
+          queueDraft()
+        }
 
         return
       }
@@ -1324,18 +1319,8 @@ export function ChatBar({
         return
       }
 
-      // Empty Enter while busy. With prompts queued this is the double-send:
-      // the first Enter put the words in the queue, a second delivers them
-      // now — steered into the live turn when a steer can carry them, else
-      // promote + interrupt + drain on settle — mirroring the idle empty-Enter
-      // drain above. With nothing queued it stays a no-op — interrupting is
-      // explicit (Stop/Esc), never a stray Enter after sending. Gate on the live
-      // DOM payload (not the render-lagged composer state) so a message typed
-      // fast / via IME while busy still reaches submitDraft() and gets queued
-      // instead of being mistaken for an empty Enter.
       if (busy && !hasLivePayload) {
         const head = queuedPrompts.find(entry => entry.id !== queueEdit?.entryId)
-
         if (head) {
           void deliverQueuedNow(head.id)
         }
@@ -1343,7 +1328,11 @@ export function ChatBar({
         return
       }
 
-      submitDraft()
+      if (busy) {
+        submitDraft({ steer: true })
+      } else {
+        submitDraft()
+      }
 
       return
     }

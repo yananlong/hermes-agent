@@ -4314,7 +4314,7 @@ export const deOverrides = {
       'composer.mention': 'Dateien, Ordner, URLs, git referenzieren',
       'composer.slash': 'Slash-Befehlspalette',
       'composer.help': 'diese Schnellhilfe (Löschen zum Schließen)',
-      'composer.sendNewline': 'senden · Shift+Enter für neue Zeile',
+      'composer.sendNewline': 'neue Zeile · Senden/Steuern · +Shift für Warteschlange',
       'composer.sendQueued': 'nächsten eingereihten Turn senden',
       'keybinds.openPanel': 'alle Tastaturkürzel',
       'composer.cancel': 'Popover schließen · Lauf abbrechen',

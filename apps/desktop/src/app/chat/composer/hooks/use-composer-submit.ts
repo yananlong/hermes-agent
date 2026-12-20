@@ -424,7 +424,12 @@ export function useComposerSubmit({
   }
 
   // Returns false when the submit was refused and must not refocus the input.
-  const submitWhileBusy = (text: string, payloadPresent: boolean, blockingPrompt: boolean) => {
+  const submitWhileBusy = (
+    text: string,
+    payloadPresent: boolean,
+    blockingPrompt: boolean,
+    explicitSteer = false
+  ) => {
     // Slash commands should execute immediately even while the agent is
     // busy — they're client-side operations (/yolo, /skin, /new, /help,
     // etc.) or self-contained gateway RPCs (/status, /compress).  onSubmit
@@ -465,7 +470,9 @@ export function useComposerSubmit({
       // already ended, steerDraft re-queues so nothing is lost. Compaction is
       // the gateway's call: it answers `queued` under the compression lock.
       // Unloaded policy (null) must not turn an intended queue into an interrupt.
-      if (busyInputMode === 'queue') {
+      if (explicitSteer) {
+        steerDraft('steer')
+      } else if (busyInputMode === 'queue') {
         queueCurrentDraft()
       } else if (busyInputMode !== null) {
         steerDraft(busyInputMode)
@@ -617,7 +624,10 @@ export function useComposerSubmit({
     return composerMarkdownText(pathifyRefs(draftRef.current))
   }
 
-  const submitDraft = () => {
+  // `options.steer` is the explicit Cmd/Ctrl+Enter busy gesture. It overrides
+  // only backend busy-input policy; the existing guards still choose queue for
+  // attachments, blocking prompts, paused continuations, and slash commands.
+  const submitDraft = (options: { steer?: boolean } = {}) => {
     if (sessionLoading || (disabled && !replyPaused)) {
       return
     }
@@ -669,7 +679,7 @@ export function useComposerSubmit({
     if (queueEdit) {
       exitQueuedEdit('save')
     } else if (busy) {
-      if (!submitWhileBusy(text, payloadPresent, blockingPrompt)) {
+      if (!submitWhileBusy(text, payloadPresent, blockingPrompt, options.steer === true)) {
         return
       }
     } else if (!payloadPresent && queuedPrompts.length > 0) {

@@ -3,7 +3,7 @@
 //  - typing `- ` / `* ` / `+ ` at the start of a line opens a bullet (`• `),
 //  - Enter at the end of an item starts the next item (ordered numbers increment),
 //  - Enter on an empty item leaves the list instead of submitting,
-//  - Enter still sends outside a list, Shift+Enter/IME/paste stay untouched,
+//  - Cmd/Ctrl+Enter sends from prose, Shift+Enter/IME/paste stay untouched,
 //  - `/`, `!` and `@` lines are never treated as lists, and
 //  - the sent text is Markdown `- `, never the composer's bullet glyph.
 import { AssistantRuntimeProvider, type ThreadMessageLike, useExternalStoreRuntime } from '@assistant-ui/react'
@@ -197,7 +197,7 @@ describe('Enter inside a list', () => {
     expect(onSubmit).not.toHaveBeenCalled()
   })
 
-  it('leaves an empty item without submitting, and Enter then sends from prose', async () => {
+  it('leaves an empty item without submitting, and Cmd/Ctrl+Enter then sends from prose', async () => {
     const { editor, onSubmit } = await mount()
 
     await type(editor, '• first\n• ')
@@ -206,7 +206,7 @@ describe('Enter inside a list', () => {
     expect(composerPlainText(editor)).toBe('• first\n')
     expect(onSubmit).not.toHaveBeenCalled()
 
-    await pressEnter(editor)
+    await pressKey(editor, 'Enter', { ctrlKey: true })
 
     expect(onSubmit).toHaveBeenCalledTimes(1)
     expect(onSubmit.mock.calls[0]?.[0]).toBe('- first\n')
@@ -273,7 +273,7 @@ describe('Enter inside a list', () => {
   })
 })
 
-describe('Enter outside a list still sends', () => {
+describe('Cmd/Ctrl+Enter outside a list still sends', () => {
   it.each([
     ['hello world', 'hello world'],
     ['/model sonnet', '/model sonnet'],
@@ -283,7 +283,7 @@ describe('Enter outside a list still sends', () => {
     const { editor, onSubmit } = await mount()
 
     await type(editor, text)
-    await pressEnter(editor)
+    await pressKey(editor, 'Enter', { ctrlKey: true })
 
     expect(onSubmit).toHaveBeenCalledTimes(1)
     expect(onSubmit.mock.calls[0]?.[0]).toBe(sent)

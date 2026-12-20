@@ -191,6 +191,7 @@ export function ComposerControls({
       ) : null}
       <ComposerPrimaryAction
         busy={busy}
+        busyAction={busyAction}
         canSubmit={canSubmit}
         disabled={disabled}
         hasComposerPayload={hasComposerPayload}
@@ -213,6 +214,7 @@ export function ComposerControls({
 
 interface ComposerPrimaryActionProps {
   busy: boolean
+  busyAction: 'interrupt' | 'steer' | 'queue' | 'stop'
   canSubmit: boolean
   disabled: boolean
   hasComposerPayload: boolean
@@ -225,6 +227,7 @@ interface ComposerPrimaryActionProps {
 /** Empty classic drafts start voice; an active turn stops only with no payload. */
 function ComposerPrimaryAction({
   busy,
+  busyAction,
   canSubmit,
   disabled,
   hasComposerPayload,
@@ -244,9 +247,10 @@ function ComposerPrimaryAction({
   }
 
   const label = showStop ? t.composer.stop : sendLabel
+  const shortcutAction = showStop ? 'composer.cancel' : busyAction === 'queue' ? 'composer.queue' : 'composer.send'
 
   return (
-    <Tip label={<TipKeybindLabel actionId="composer.send" text={label} />} placement="control">
+    <Tip label={<TipKeybindLabel actionId={shortcutAction} text={label} />} placement="control">
       <Button
         aria-label={label}
         className={redesigned ? 'composer-send-label' : PRIMARY_ICON_BTN}

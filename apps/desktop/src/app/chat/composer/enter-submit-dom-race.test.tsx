@@ -7,8 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 // matches multiple nodes.
 afterEach(cleanup)
 
-// Faithful mirror of index.tsx's Enter wiring (handleEditorKeyDown's Enter
-// branch + submitDraft), driven through REAL DOM keydown events on a
+// Faithful mirror of index.tsx's explicit Enter wiring (handleEditorKeyDown's modifier branch + submitDraft), driven through REAL DOM keydown events on a
 // contentEditable.
 //
 // Regression repro for #39630: pressing Enter right after typing (fast typing /
@@ -28,6 +27,7 @@ function Harness({
   queued = [],
   onSubmit,
   onQueue,
+  onSteer,
   onCancel,
   onDrain,
   onSendNow
@@ -37,6 +37,7 @@ function Harness({
   queued?: readonly string[]
   onSubmit: (text: string) => void
   onQueue: (text: string) => void
+  onSteer?: (text: string, mode: 'steer') => void
   onCancel: () => void
   onDrain: () => void
   onSendNow?: (id: string) => void
@@ -76,7 +77,11 @@ function Harness({
 
     if (busy) {
       if (payloadPresent) {
-        onQueue(text)
+        if (onSteer) {
+          onSteer(text, 'steer')
+        } else {
+          onQueue(text)
+        }
       } else {
         onCancel()
       }
@@ -90,16 +95,32 @@ function Harness({
   const handleKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
     // PageUp/PageDown: no text-editing purpose in the single-line editor —
     // swallow the default so the browser cannot scroll the nearest ancestor
-    // (which breaks the desktop pane layout, #49978). The routed transcript
-    // page-scroll lives in the global keybind, not here.
+    // (which breaks the chat layout in the desktop pane tree — #49978).
     if (event.key === 'PageUp' || event.key === 'PageDown') {
       event.preventDefault()
 
       return
     }
 
-    if (event.key === 'Enter' && !event.shiftKey) {
+    // Bare Enter belongs to the editor. Explicit actions use Cmd/Ctrl+Enter;
+    // Cmd/Ctrl+Shift+Enter is the queue gesture.
+    if (event.key === 'Enter' && !event.metaKey && !event.ctrlKey && !event.shiftKey) {
+      return
+    }
+
+    if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
       event.preventDefault()
+
+      if (event.shiftKey) {
+        if (busy && !disabled) {
+          const editorText = editorRef.current ? composerPlainText(editorRef.current) : draftRef.current
+          if (editorText.trim()) {
+            onQueue(editorText)
+          }
+        }
+
+        return
+      }
 
       const editorText = editorRef.current ? composerPlainText(editorRef.current) : draftRef.current
       const hasLivePayload = editorText.trim().length > 0 || attachments.length > 0
@@ -145,7 +166,7 @@ function Harness({
 }
 
 describe('composer Enter submit — live DOM vs stale composer state (#39630)', () => {
-  it('sends the just-typed text on Enter even when composer state has not synced', async () => {
+  it('sends the just-typed text on explicit Enter even when composer state has not synced', async () => {
     const onSubmit = vi.fn()
 
     const { getByTestId } = render(
@@ -158,13 +179,13 @@ describe('composer Enter submit — live DOM vs stale composer state (#39630)', 
     // state is still empty (the exact stale-state race).
     await act(async () => {
       editor.textContent = 'hello world'
-      fireEvent.keyDown(editor, { key: 'Enter' })
+      fireEvent.keyDown(editor, { key: 'Enter', ctrlKey: true })
     })
 
     expect(onSubmit).toHaveBeenCalledWith('hello world')
   })
 
-  it('queues a fast-typed message while busy instead of draining the queue or cancelling', async () => {
+  it('queues a fast-typed message on explicit Shift+Enter while busy instead of draining or cancelling', async () => {
     const onQueue = vi.fn()
     const onDrain = vi.fn()
     const onCancel = vi.fn()
@@ -177,7 +198,7 @@ describe('composer Enter submit — live DOM vs stale composer state (#39630)', 
 
     await act(async () => {
       editor.textContent = 'urgent follow-up'
-      fireEvent.keyDown(editor, { key: 'Enter' })
+      fireEvent.keyDown(editor, { key: 'Enter', ctrlKey: true, shiftKey: true })
     })
 
     expect(onQueue).toHaveBeenCalledWith('urgent follow-up')
@@ -208,7 +229,7 @@ describe('composer Enter submit — live DOM vs stale composer state (#39630)', 
     expect(onSendNow).not.toHaveBeenCalled()
   })
 
-  it('double-send: an empty Enter while busy with a queued turn sends that turn now', async () => {
+  it('double-send: an empty explicit Enter while busy with a queued turn sends that turn now', async () => {
     const onCancel = vi.fn()
     const onSendNow = vi.fn()
 
@@ -228,7 +249,7 @@ describe('composer Enter submit — live DOM vs stale composer state (#39630)', 
 
     await act(async () => {
       editor.textContent = ''
-      fireEvent.keyDown(editor, { key: 'Enter' })
+      fireEvent.keyDown(editor, { key: 'Enter', ctrlKey: true })
     })
 
     // Head of the queue, and NOT a bare cancel — send-now promotes + interrupts.
@@ -236,7 +257,7 @@ describe('composer Enter submit — live DOM vs stale composer state (#39630)', 
     expect(onCancel).not.toHaveBeenCalled()
   })
 
-  it('drains the next queued prompt on Enter when idle with a truly empty editor', async () => {
+  it('drains the next queued prompt on explicit Enter when idle with a truly empty editor', async () => {
     const onDrain = vi.fn()
     const onSubmit = vi.fn()
 
@@ -248,14 +269,14 @@ describe('composer Enter submit — live DOM vs stale composer state (#39630)', 
 
     await act(async () => {
       editor.textContent = ''
-      fireEvent.keyDown(editor, { key: 'Enter' })
+      fireEvent.keyDown(editor, { key: 'Enter', ctrlKey: true })
     })
 
     expect(onDrain).toHaveBeenCalledTimes(1)
     expect(onSubmit).not.toHaveBeenCalled()
   })
 
-  it('keeps reconnect drafts editable but blocks Enter submit until the gateway returns', async () => {
+  it('keeps reconnect drafts editable but blocks explicit Enter submit until the gateway returns', async () => {
     const onSubmit = vi.fn()
     const onDrain = vi.fn()
 
@@ -275,7 +296,7 @@ describe('composer Enter submit — live DOM vs stale composer state (#39630)', 
     await act(async () => {
       editor.textContent = 'draft while reconnecting'
       fireEvent.input(editor)
-      fireEvent.keyDown(editor, { key: 'Enter' })
+      fireEvent.keyDown(editor, { key: 'Enter', ctrlKey: true })
     })
 
     expect(editor.textContent).toBe('draft while reconnecting')

@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
 // A profile whose backend is away on purpose (a plugin starting, stopping or restarting it:
 // store/backend-transition.ts) must not take a message on the backend that is about to go away.
-//  - Starting / stopping: the profile moves to another backend. Nothing is sent or queued: Enter
-//    and Send do nothing, Send is off, the message stays in the composer, and when the move is
+//  - Starting / stopping: the profile moves to another backend. Nothing is sent or queued: keyboard
+//    submit and Send do nothing, Send is off, the message stays in the composer, and when the move is
 //    done the composer works again with the message still there. Nothing goes by itself.
 //  - Restarting: the same backend and its sessions come back. A message waits in the chat's
 //    local queue (the queued row, not a thread row), also while the connection is down, and goes
@@ -144,16 +144,23 @@ async function type(editor: HTMLElement, text: string) {
   await settle(50)
 }
 
-async function pressEnter(editor: HTMLElement) {
+async function pressEnter(editor: HTMLElement, init: Record<string, unknown> = { ctrlKey: true }) {
   await act(async () => {
-    fireEvent.keyDown(editor, { key: 'Enter' })
+    fireEvent.keyDown(editor, { key: 'Enter', ...init })
   })
   await settle(50)
 }
 
+const pressPlainEnter = (editor: HTMLElement) => pressEnter(editor, {})
+
 async function typeAndEnter(editor: HTMLElement, text: string) {
   await type(editor, text)
   await pressEnter(editor)
+}
+
+async function typeAndPlainEnter(editor: HTMLElement, text: string) {
+  await type(editor, text)
+  await pressPlainEnter(editor)
 }
 
 const placeholder = (editor: HTMLElement) => editor.getAttribute('data-placeholder')
@@ -196,7 +203,7 @@ describe('a message while the profile backend starts or stops', () => {
     await type(editor, 'hey can you read updog.com for me')
     expect(send()?.disabled).toBe(true)
 
-    await pressEnter(editor)
+    await pressPlainEnter(editor)
     await clickSend()
 
     expect(onSubmit).not.toHaveBeenCalled()
@@ -226,20 +233,20 @@ describe('a message while the profile backend starts or stops', () => {
 
     expect(placeholder(editor)).toBe('Stopping sandbox…')
 
-    await typeAndEnter(editor, 'and the sandbox is off now?')
+    await typeAndPlainEnter(editor, 'and the sandbox is off now?')
     expect(send()?.disabled).toBe(true)
     expect(onSubmit).not.toHaveBeenCalled()
 
     // The plugin stopped its backend: the window's socket to it drops.
     setGatewayState('connecting')
     await rerender({ ...EXISTING_CHAT, disabled: true })
-    await pressEnter(editor)
+    await pressPlainEnter(editor)
     await clickSend()
 
     // This computer's backend took the profile back; the transition has not ended yet.
     setGatewayState('open')
     await rerender({ ...EXISTING_CHAT, disabled: false })
-    await pressEnter(editor)
+    await pressPlainEnter(editor)
 
     expect(onSubmit).not.toHaveBeenCalled()
     expect(getQueuedPrompts('stored-work')).toEqual([])
@@ -262,7 +269,7 @@ describe('a message while the profile backend starts or stops', () => {
     beginBackendTransition('work', 'starting', { source: 'switch' })
     const { editor, onSubmit } = mount({ freshDraftKey: '__new__:start', queueSessionKey: null, sessionId: null })
 
-    await typeAndEnter(editor, 'hey can you read updog.com for me')
+    await typeAndPlainEnter(editor, 'hey can you read updog.com for me')
 
     expect(onSubmit).not.toHaveBeenCalled()
     expect(getQueuedPrompts('__new__:start')).toEqual([])
@@ -282,10 +289,10 @@ describe('a message while the profile backend starts or stops', () => {
     beginBackendTransition('work', 'stopping', { source: 'switch' })
     const { editor, onSubmit } = mount({ ...EXISTING_CHAT, busy: true })
 
-    await typeAndEnter(editor, 'and then summarize it')
-    // Ctrl+Enter queues a follow-up behind a running reply; not across a backend change.
+    await typeAndPlainEnter(editor, 'and then summarize it')
+    // Ctrl+Shift+Enter queues a follow-up behind a running reply; not across a backend change.
     await act(async () => {
-      fireEvent.keyDown(editor, { ctrlKey: true, key: 'Enter' })
+      fireEvent.keyDown(editor, { ctrlKey: true, shiftKey: true, key: 'Enter' })
     })
     await settle(50)
 
@@ -311,7 +318,7 @@ describe('a message while the profile backend starts or stops', () => {
     beginBackendTransition('work', 'starting', { source: 'switch' })
     const { editor, onSubmit } = mount(EXISTING_CHAT)
 
-    // An empty Enter sends the next queued message; not now.
+    // An empty explicit Enter sends the next queued message; not now.
     await pressEnter(editor)
     await settle(100)
 
@@ -463,7 +470,7 @@ describe('a message while the profile backend restarts', () => {
     const { editor, onSubmit } = mount(EXISTING_CHAT)
 
     await typeAndEnter(editor, 'held for the restart')
-    await typeAndEnter(editor, '')
+    await typeAndPlainEnter(editor, '')
 
     expect(onSubmit).not.toHaveBeenCalled()
     expect(getQueuedPrompts('stored-work').map(entry => entry.text)).toEqual(['held for the restart'])
@@ -532,7 +539,7 @@ describe('a message during the plugin switch, end to end', () => {
     // This computer's backend still serves the chat while the plugin's starts: the message must not go there.
     const { editor, onSubmit, rerender, send } = mount(EXISTING_CHAT)
 
-    await typeAndEnter(editor, 'hey can you read updog.com for me')
+    await typeAndPlainEnter(editor, 'hey can you read updog.com for me')
     expect(onSubmit).not.toHaveBeenCalled()
 
     started({ token: 'tok', url: 'http://127.0.0.1:47911' })
@@ -541,7 +548,7 @@ describe('a message during the plugin switch, end to end', () => {
     })
     // Applied, but the socket to the new backend is not open yet.
     await rerender({ ...EXISTING_CHAT, disabled: true })
-    await pressEnter(editor)
+    await pressPlainEnter(editor)
     expect(onSubmit).not.toHaveBeenCalled()
 
     act(() => setGatewayState('open'))
@@ -582,7 +589,7 @@ describe('a message during the plugin switch, end to end', () => {
     // The plugin's backend still answers until the plugin stops it: the message must not go there.
     const { editor, onSubmit, rerender } = mount(EXISTING_CHAT)
 
-    await typeAndEnter(editor, 'and the sandbox is off now?')
+    await typeAndPlainEnter(editor, 'and the sandbox is off now?')
     expect(onSubmit).not.toHaveBeenCalled()
 
     stopped()

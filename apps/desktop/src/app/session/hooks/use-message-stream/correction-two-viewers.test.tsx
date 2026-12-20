@@ -13,10 +13,13 @@
 // streamed, and the correction exactly once, in arrival order.
 import { AssistantRuntimeProvider, type ThreadMessage, useExternalStoreRuntime } from '@assistant-ui/react'
 import { QueryClient } from '@tanstack/react-query'
-import { act, cleanup, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { MemoryRouter } from 'react-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { ChatBar } from '@/app/chat/composer'
+import type { ChatBarState } from '@/app/chat/composer/types'
 import { useRuntimeMessageRepository } from '@/app/chat/runtime-repository'
 import { useMessageStream } from '@/app/session/hooks/use-message-stream'
 import { STREAM_DELTA_FLUSH_MS } from '@/app/session/hooks/use-message-stream/utils'
@@ -26,6 +29,7 @@ import type { ClientSessionState } from '@/app/types'
 import { stubThreadEnvironment, stubThreadViewportSize } from '@/components/assistant-ui/test-utils'
 import { Thread } from '@/components/assistant-ui/thread'
 import { TranscriptWindowProvider } from '@/components/assistant-ui/thread/transcript-window'
+import { I18nProvider } from '@/i18n'
 import { type ChatMessage, toChatMessages } from '@/lib/chat-messages'
 import { createClientSessionState } from '@/lib/chat-runtime'
 import type { SessionResumeResult } from '@/types/hermes'
@@ -39,11 +43,18 @@ const STREAMED = 'Running the slow probe first.'
 const CORRECTION = 'use the fast probe instead'
 const AFTER = 'Now using the fast probe.'
 const STARTED_AT = 1_790_000_000
+const COMPOSER_STATE: ChatBarState = {
+  model: { canSwitch: false, model: '', provider: '' },
+  tools: { enabled: false, label: '' },
+  voice: { enabled: false, active: false }
+}
 
 type GatewayEvent = Parameters<ReturnType<typeof useMessageStream>['handleGatewayEvent']>[0]
 
 interface ViewerHandle {
   dispatch: (event: GatewayEvent) => void
+  editor?: HTMLElement
+  requests: Array<{ method: string; params?: unknown }>
   states: Map<string, ClientSessionState>
   submit?: (text: string) => Promise<boolean>
   update: (sessionId: string, updater: (state: ClientSessionState) => ClientSessionState) => void
@@ -72,6 +83,8 @@ function Viewer({
   submits?: boolean
 }) {
   const states = useRef(new Map([[SID, seededState()]])).current
+  const containerRef = useRef<HTMLDivElement>(null)
+  const requests = useRef<Array<{ method: string; params?: unknown }>>([])
   const [messages, setMessages] = useState<ChatMessage[]>(() => states.get(SID)?.messages ?? [])
   const queryClientRef = useRef(new QueryClient())
   const activeSessionIdRef = useRef<null | string>(SID)
@@ -103,10 +116,18 @@ function Viewer({
 
   // The RPC boundary only: the authority answers the correction with its journal id.
   const requestGateway = useRef(
-    (async (method: string) =>
-      method === 'session.steer' || method === 'session.redirect'
-        ? { correction_id: 'c-1', execution_generation: 1, status: 'redirected', text: CORRECTION }
-        : {}) as unknown as Parameters<typeof usePromptActions>[0]['requestGateway']
+    (async (method: string, params?: unknown) => {
+      requests.current.push({ method, params })
+
+      return method === 'session.steer' || method === 'session.redirect'
+        ? {
+            correction_id: 'c-1',
+            execution_generation: 1,
+            status: method === 'session.steer' ? 'queued' : 'redirected',
+            text: CORRECTION
+          }
+        : {}
+    }) as unknown as Parameters<typeof usePromptActions>[0]['requestGateway']
   ).current
 
   const actions = usePromptActions({
@@ -133,6 +154,8 @@ function Viewer({
   useEffect(() => {
     onReady({
       dispatch: stream.handleGatewayEvent,
+      editor: containerRef.current?.querySelector<HTMLElement>('[data-slot="composer-rich-input"]') ?? undefined,
+      requests: requests.current,
       states,
       update: (sessionId, updater) => {
         updateSessionState(sessionId, updater)
@@ -149,11 +172,28 @@ function Viewer({
   })
 
   return (
-    <div data-testid={label}>
+    <div data-testid={label} ref={containerRef}>
       <AssistantRuntimeProvider runtime={runtime}>
         <TranscriptWindowProvider value={{ expandWindow: () => {}, olderAvailable: false }}>
           <Thread sessionId={SID} sessionKey={SID} />
         </TranscriptWindowProvider>
+        {submits ? (
+          <MemoryRouter>
+            <I18nProvider configClient={null} initialLocale="en">
+              <ChatBar
+                busy
+                disabled={false}
+                gateway={null}
+                onCancel={vi.fn()}
+                onSteer={actions.redirectPrompt}
+                onSubmit={actions.submitText}
+                queueSessionKey={SID}
+                sessionId={SID}
+                state={COMPOSER_STATE}
+              />
+            </I18nProvider>
+          </MemoryRouter>
+        ) : null}
       </AssistantRuntimeProvider>
     </div>
   )
@@ -330,5 +370,32 @@ describe('two attached desktop viewers of one correction', () => {
       // Order survives the reconnect: the correction is above the output that followed it.
       expect(text.indexOf(CORRECTION), label).toBeLessThan(text.indexOf(AFTER))
     }
+  })
+
+  it('control: real ChatBar explicit steer emits one RPC and renders one correction row', async () => {
+    const { both, submitter } = mountTwoViewers()
+    both({ payload: {}, session_id: SID, type: 'message.start' })
+    both({ payload: { text: STREAMED }, session_id: SID, type: 'message.delta' })
+    await flushDeltas()
+
+    const editor = submitter.editor
+    expect(editor).toBeDefined()
+    await act(async () => {
+      editor!.textContent = CORRECTION
+      fireEvent.input(editor!)
+      await vi.advanceTimersByTimeAsync(50)
+    })
+    await act(async () => {
+      fireEvent.keyDown(editor!, { key: 'Enter', ctrlKey: true })
+      await Promise.resolve()
+    })
+    both(correctionFrame({ verb: 'steer' }))
+
+    expect(submitter.requests.filter(request => request.method === 'session.steer')).toHaveLength(1)
+    expect(submitter.requests.filter(request => request.method === 'session.redirect')).toHaveLength(0)
+    const rows = (submitter.states.get(SID)?.messages ?? []).filter(message => message.correction === true)
+    expect(rows).toHaveLength(1)
+    expect(rows[0]?.correctionId).toBe('c-1')
+    expect(occurrences(screenText('submitter'), CORRECTION)).toBe(1)
   })
 })
