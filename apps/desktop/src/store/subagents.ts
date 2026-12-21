@@ -443,11 +443,25 @@ function mergeFailedDelegations(
     const delegationId = str(payload.delegation_id)
     const taskIndex = num(payload.task_index) ?? 0
 
-    if (
-      !delegationId ||
-      retired?.has(id) ||
-      next.some(item => item.id === id || (item.delegationId === delegationId && item.taskIndex === taskIndex))
-    ) {
+    if (!delegationId || retired?.has(id)) {
+      continue
+    }
+
+    const existingIndex = next.findIndex(
+      item => item.id === id || (item.delegationId === delegationId && item.taskIndex === taskIndex)
+    )
+
+    if (existingIndex >= 0) {
+      const existing = next[existingIndex]!
+
+      if (retired?.has(existing.id)) {
+        continue
+      }
+      if (TERMINAL.has(existing.status)) {
+        next[existingIndex] = enrichTerminalIdentity(existing, payload)
+      }
+      // A live row remains authoritative; durable failure data may only enrich a
+      // terminal row's identity, never replace its status or activity.
       continue
     }
 
@@ -561,6 +575,18 @@ export function upsertSubagent(sid: string, payload: SubagentPayload, createIfMi
   const prev = idx >= 0 ? list[idx] : undefined
 
   if (prev && TERMINAL.has(prev.status)) {
+    const terminalPayload =
+      eventType === 'subagent.complete' || TERMINAL.has(asStatus(payload.status, eventType === 'subagent.complete'))
+
+    if (terminalPayload) {
+      const enriched = enrichTerminalIdentity(prev, payload)
+
+      if (enriched !== prev) {
+        const nextList = list.map(item => (item.id === id ? enriched : item))
+        setSessionSubagents(sid, list, nextList)
+      }
+    }
+
     return
   }
 

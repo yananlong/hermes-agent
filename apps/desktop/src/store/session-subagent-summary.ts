@@ -21,8 +21,10 @@ export interface SubagentPopoverTask {
   model?: string
   provider?: string
   reasoningEffort?: string
+  routeAuthoritative?: boolean
   /** The child's own stored session id when the source has hydrated it. */
   sessionId?: string
+  taskIndex?: number
   startedAt: number
   status: SubagentStatus
 }
@@ -66,7 +68,14 @@ function sameTasks(a: readonly SubagentPopoverTask[], b: readonly SubagentPopove
       left.id === right.id &&
       left.status === right.status &&
       left.goal === right.goal &&
-      left.startedAt === right.startedAt
+      left.startedAt === right.startedAt &&
+      left.delegationId === right.delegationId &&
+      left.taskIndex === right.taskIndex &&
+      left.model === right.model &&
+      left.provider === right.provider &&
+      left.reasoningEffort === right.reasoningEffort &&
+      left.routeAuthoritative === right.routeAuthoritative &&
+      left.sessionId === right.sessionId
     )
   })
 }
@@ -83,7 +92,11 @@ function claimAliases(
   for (const alias of aliases) {
     const existing = target[alias]
 
-    if (!existing || summary.activeCount > existing.activeCount) {
+    if (
+      !existing ||
+      summary.activeCount > existing.activeCount ||
+      (summary.activeCount === existing.activeCount && !sameSummary(existing, summary))
+    ) {
       target[alias] = summary
     }
   }
@@ -122,9 +135,10 @@ function mergeRosterSummary(
   eventFedAliases: Set<string>
 ) {
   const sorted = sortPopoverTasks(tasks)
+  const summary: SessionSubagentSummary = { activeCount: count, tasks: sorted }
 
   if (sorted.length === 0) {
-    claimAliases(target, aliases, { activeCount: count, tasks: sorted })
+    claimAliases(target, aliases, summary)
 
     return
   }
@@ -136,10 +150,14 @@ function mergeRosterSummary(
     const existing = target[alias]
 
     if (existing && eventFedAliases.has(alias)) {
-      target[alias] = { activeCount: count, tasks: sorted }
+      target[alias] = summary
       eventFedAliases.delete(alias)
-    } else if (!existing || count > existing.activeCount) {
-      target[alias] = { activeCount: count, tasks: sorted }
+    } else if (
+      !existing ||
+      count > existing.activeCount ||
+      (count === existing.activeCount && !sameSummary(existing, summary))
+    ) {
+      target[alias] = summary
     }
   }
 }

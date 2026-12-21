@@ -13,6 +13,7 @@ import { appendToolShelfMessage, isToolShelfMessage } from '../lib/liveProgress.
 import { $turnOutcome, completionOutcome, errorOutcome } from '../lib/programStatus.js'
 import { hasReasoningTag, splitReasoning } from '../lib/reasoning.js'
 import { rpcErrorMessage } from '../lib/rpc.js'
+import { mergeSubagentRoute } from '../lib/subagentRoute.js'
 import {
   boundedLiveRenderText,
   estimateTokensRough,
@@ -58,6 +59,22 @@ function toolTrailLines(
 const INTERRUPT_COOLDOWN_MS = 1500
 const ACTIVITY_LIMIT = 8
 const TRAIL_LIMIT = 8
+
+function subagentRouteFields(
+  payload: SubagentEventPayload,
+  previous?: SubagentProgress
+): Partial<SubagentProgress> {
+  const identity = mergeSubagentRoute(previous, payload)
+
+  return {
+    model: identity.model,
+    provider: identity.provider,
+    reasoningEffort: identity.reasoningEffort,
+    route: identity.route,
+    routeAuthoritative: identity.authoritative || undefined,
+    sessionId: payload.child_session_id ?? previous?.sessionId
+  }
+}
 
 // Extracts the raw patch from a diff-only segment produced by
 // pushInlineDiffSegment. Used at message.complete to dedupe against final
@@ -1187,7 +1204,7 @@ class TurnController {
         goal: p.goal,
         id,
         index: p.task_index,
-        model: p.model ?? undefined,
+        ...subagentRouteFields(p),
         notes: [],
         parentId: p.parent_id ?? null,
         startedAt: Date.now(),
@@ -1219,7 +1236,7 @@ class TurnController {
         filesWritten: p.files_written ?? base.filesWritten,
         goal: p.goal || base.goal,
         inputTokens: p.input_tokens ?? base.inputTokens,
-        model: p.model ?? base.model,
+        ...subagentRouteFields(p, base),
         outputTail,
         outputTokens: p.output_tokens ?? base.outputTokens,
         parentId: p.parent_id ?? base.parentId,

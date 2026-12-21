@@ -1,4 +1,8 @@
-import { type DelegateRow, delegateRowFromSubagent } from '@/components/assistant-ui/tool/delegate-model'
+import {
+  type DelegateRow,
+  delegateRowFromSubagent,
+  mergeDelegateRowIdentity
+} from '@/components/assistant-ui/tool/delegate-model'
 import type { SubagentPopoverTask } from '@/store/session-subagent-summary'
 import type { SubagentProgress } from '@/store/subagents'
 
@@ -63,6 +67,7 @@ export function hydratedSeedRows(
           model: task.model,
           provider: task.provider,
           reasoningEffort: task.reasoningEffort,
+          routeAuthoritative: task.routeAuthoritative,
           sessionId: task.sessionId,
           status: task.status,
           subagentId: task.id
@@ -109,21 +114,64 @@ export function buildSubagentSectionProjection({
     ? seedRowModels(sessionId, seedCount, seedTasks)
     : []
   const hydratedSeeds = showRoster ? hydratedSeedRows(seedCount, seedTasks) : []
-  const represented = new Set([...delegateRows.map(row => row.id), ...items.map(item => item.id)])
-  const availableHydratedSeeds = hydratedSeeds.filter(seed => {
-    if (represented.has(seed.delegate.id)) {
-      return false
+  const mergePanelRows = (
+    existing: DelegateRow,
+    incoming: DelegateRow,
+    preserveStatus = false
+  ): DelegateRow => {
+    const identity = mergeDelegateRowIdentity(existing, incoming)
+
+    return {
+      ...existing,
+      ...incoming,
+      ...identity,
+      activity: incoming.activity.length > 0 ? incoming.activity : existing.activity,
+      delegationId: incoming.delegationId ?? existing.delegationId,
+      durationSeconds: incoming.durationSeconds ?? existing.durationSeconds,
+      goal: incoming.goal || existing.goal,
+      sessionId: incoming.sessionId ?? existing.sessionId,
+      status: preserveStatus ? existing.status : incoming.status
     }
-    represented.add(seed.delegate.id)
-    return true
-  })
-  const panelRows = [
-    ...delegateRows,
-    ...items
-      .filter(item => !delegateRows.some(row => row.id === item.id))
-      .map(item => delegateRowFromSubagent(item, item.id, item.goal)),
-    ...availableHydratedSeeds.map(seed => seed.delegate)
-  ]
+  }
+
+  const panelRows: DelegateRow[] = [...delegateRows]
+  for (const item of items) {
+    const incoming = delegateRowFromSubagent(item, item.id, item.goal)
+    const index = panelRows.findIndex(row => row.id === item.id)
+
+    if (index < 0) {
+      panelRows.push(incoming)
+    } else {
+      panelRows[index] = mergePanelRows(panelRows[index]!, incoming)
+    }
+  }
+
+  const represented = new Set(panelRows.map(row => row.id))
+  const existingPanelIds = new Set(represented)
+  const mergedSeedIds = new Set<string>()
+  const availableHydratedSeeds: HydratedSeedRow[] = []
+
+  for (const seed of hydratedSeeds) {
+    const id = seed.delegate.id
+
+    if (represented.has(id)) {
+      // A seed for an existing row enriches that row once. Later duplicate seeds,
+      // and seeds repeated after a distinct seed was added, stay filtered out.
+      if (existingPanelIds.has(id) && !mergedSeedIds.has(id)) {
+        const index = panelRows.findIndex(row => row.id === id)
+
+        if (index >= 0) {
+          panelRows[index] = mergePanelRows(panelRows[index]!, seed.delegate, true)
+          mergedSeedIds.add(id)
+        }
+      }
+      continue
+    }
+
+    represented.add(id)
+    availableHydratedSeeds.push(seed)
+    panelRows.push(seed.delegate)
+  }
   const rosterSeeds = showRoster ? availableHydratedSeeds.map(seed => seed.display) : seeds
   const hasLive = live.length > 0
   const count = showRoster ? panelRows.length : hasLive ? live.length : seedCount

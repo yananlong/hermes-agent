@@ -346,3 +346,111 @@ def test_final_fallback_identity_reaches_live_and_stored_projections(failure):
         assert _route_report(child)["model"] == "model-b"
     finally:
         _unregister_subagent("fallback-child")
+
+
+class _AwaitIdentityChild:
+    """A stub child used only to exercise the real await_child failure paths."""
+
+    def __init__(self, mode: str) -> None:
+        self.mode = mode
+        self.tool_progress_callback = None
+        self._subagent_id = None
+        self._delegate_route = {"backend": "route-fields", "label": "initial"}
+        self._delegate_depth = 1
+        self._parent_session_id = None
+        self._progress_identity_ref = {}
+        self._delegate_saved_tool_names = []
+        self._credential_pool = None
+        self.session_id = "child-session"
+        self.model = "model-b"
+        self.provider = "provider-b"
+        self.reasoning_config = {"enabled": True, "effort": "high"}
+        self.service_tier = None
+        self.request_overrides = {}
+        self._activity_ts = time.time()
+        self.interrupted = threading.Event()
+        self.finished = threading.Event()
+        self.release = threading.Event()
+
+    def get_activity_summary(self):
+        return {
+            "api_call_count": 1,
+            "current_tool": None,
+            "last_activity_ts": self._activity_ts,
+            "max_iterations": 5,
+        }
+
+    def run_conversation(self, **_kwargs):
+        try:
+            if self.mode == "exception":
+                raise RuntimeError("await identity boom")
+            self.release.wait()
+            return {"final_response": "late", "completed": True, "api_calls": 1, "messages": []}
+        finally:
+            self.finished.set()
+
+    def hard_interrupt(self, *_args, **_kwargs):
+        self.interrupted.set()
+
+    def close(self):
+        return None
+
+
+@pytest.mark.parametrize("mode", ["timeout", "exception"], ids=["timeout", "exception"])
+def test_real_await_child_failure_keeps_final_identity_in_entry_and_stopped_record(monkeypatch, mode):
+    from agent.subagents.child_run import _ChildRun
+    from agent.subagents.resumable import _stopped
+
+    child = _AwaitIdentityChild(mode)
+    callback = MagicMock()
+    parent = SimpleNamespace(
+        _active_children=[],
+        _active_children_lock=threading.Lock(),
+        session_id="parent-session",
+        tool_progress_callback=callback,
+    )
+    run = _ChildRun(child, parent, 0, "await identity", None, callback)
+    run.child_task_id = "await-identity-task"
+    run.wall_start = time.time()
+    monkeypatch.setattr(
+        "agent.subagents.child_run._get_child_timeout",
+        lambda: 0.02 if mode == "timeout" else None,
+    )
+
+    try:
+        result, failure, _close_deferred = run.await_child()
+        assert result is None and failure is not None
+        run.settle(failure)
+        assert run.final_entry is failure
+
+        live = callback.call_args.kwargs
+        route_a = {"provider": "provider-a", "model": "model-a", "reasoning_effort": "low"}
+        stopped, _columns = _stopped({"model": "model-a", "route": route_a}, failure, None, cwd=None, pins=[])
+        final_route = failure.get("route") or {}
+        stopped_route = stopped.get("route") or {}
+        assert {
+            "live_model": live.get("model"),
+            "live_route_model": (live.get("route") or {}).get("model"),
+            "final_model": failure.get("model"),
+            "final_route_model": final_route.get("model"),
+            "final_provider": final_route.get("provider"),
+            "final_effort": final_route.get("reasoning_effort"),
+            "stopped_model": stopped.get("model"),
+            "stopped_route_model": stopped_route.get("model"),
+            "stopped_provider": stopped_route.get("provider"),
+            "stopped_effort": stopped_route.get("reasoning_effort"),
+        } == {
+            "live_model": "model-b",
+            "live_route_model": "model-b",
+            "final_model": "model-b",
+            "final_route_model": "model-b",
+            "final_provider": "provider-b",
+            "final_effort": "high",
+            "stopped_model": "model-b",
+            "stopped_route_model": "model-b",
+            "stopped_provider": "provider-b",
+            "stopped_effort": "high",
+        }
+    finally:
+        child.release.set()
+        child.finished.wait(1)

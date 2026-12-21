@@ -14,6 +14,7 @@ import { useSessionSlice } from '@/lib/use-session-slice'
 import { type SubagentPaneOwner, useOwnerStoredSessionId } from '@/store/subagent-pane-owner'
 import { $subagentsBySession } from '@/store/subagents'
 
+import { type DelegateRow, mergeDelegateRowIdentity } from './delegate-model'
 import { openSubagentPane } from './subagent-panel'
 
 /** Tabs truncate their label, so keep the front of a long goal rather than a whole paragraph. */
@@ -36,9 +37,12 @@ export const NativeSubagentView: FC<{
   goal: string
   model?: string
   owner: SubagentPaneOwner
+  provider?: string
   reasoningEffort?: string
+  routeAuthoritative?: boolean
+  routeFinal?: boolean
   subagentId: string
-}> = ({ childSessionId, close, goal, model, owner, reasoningEffort, subagentId }) => {
+}> = ({ childSessionId, close, goal, model, owner, provider, reasoningEffort, routeAuthoritative, routeFinal, subagentId }) => {
   const { t } = useI18n()
   const headingId = useId()
   const headingRef = useRef<HTMLHeadingElement>(null)
@@ -46,7 +50,34 @@ export const NativeSubagentView: FC<{
   const ownerStoredSessionId = useOwnerStoredSessionId(owner)
   const items = useSessionSlice($subagentsBySession, ownerSessionId)
   const item = items.find(row => row.id === subagentId)
-  const running = item?.status === 'running' || item?.status === 'queued'
+  const capturedRow: DelegateRow | undefined =
+    routeAuthoritative || model !== undefined || provider !== undefined || reasoningEffort !== undefined
+      ? {
+          activity: [],
+          goal,
+          id: subagentId,
+          model,
+          provider,
+          reasoningEffort,
+          routeAuthoritative,
+          status: routeFinal ? 'completed' : 'running'
+        }
+      : undefined
+  const liveRow: DelegateRow | undefined = item
+    ? {
+        activity: [],
+        goal: item.goal,
+        id: item.id,
+        model: item.model,
+        provider: item.provider,
+        reasoningEffort: item.reasoningEffort,
+        routeAuthoritative: item.routeAuthoritative,
+        status: item.status
+      }
+    : undefined
+  const identity = capturedRow && liveRow ? mergeDelegateRowIdentity(capturedRow, liveRow) : undefined
+  const displayItem = item && identity ? { ...item, ...identity } : item
+  const running = displayItem?.status === 'running' || displayItem?.status === 'queued'
   const [nowMs, setNowMs] = useState(Date.now)
   const [draft, setDraft] = useState('')
 
@@ -69,7 +100,7 @@ export const NativeSubagentView: FC<{
           ref={headingRef}
           tabIndex={-1}
         >
-          {item?.goal || goal || t.statusStack.subagent}
+          {displayItem?.goal || goal || t.statusStack.subagent}
         </h2>
         <Button onClick={close} size="xs" type="button" variant="secondary">
           {t.common.close}
@@ -96,7 +127,7 @@ export const NativeSubagentView: FC<{
             subagentId={subagentId}
             text={draft}
           />
-          <SubagentRow node={{ ...item, children: [] }} nowMs={nowMs} />
+          <SubagentRow node={{ ...displayItem!, children: [] }} nowMs={nowMs} />
         </>
       )}
       {ownerSessionId && (
@@ -120,14 +151,20 @@ export function openNativeSubagentPanel({
   goal,
   model,
   owner,
+  provider,
   reasoningEffort,
+  routeAuthoritative,
+  routeFinal,
   subagentId
 }: {
   childSessionId: string
   goal: string
   model?: string
   owner: SubagentPaneOwner
+  provider?: string
   reasoningEffort?: string
+  routeAuthoritative?: boolean
+  routeFinal?: boolean
   subagentId: string
 }): void {
   openSubagentPane({
@@ -139,7 +176,10 @@ export function openNativeSubagentPanel({
         goal={goal}
         model={model}
         owner={owner}
+        provider={provider}
         reasoningEffort={reasoningEffort}
+        routeAuthoritative={routeAuthoritative}
+        routeFinal={routeFinal}
         subagentId={subagentId}
       />
     ),

@@ -468,6 +468,63 @@ describe('$sessionSubagentSummaryById', () => {
     }
   })
 
+  it('updates resolved identity and child ownership through cached aliases without changing task ownership', () => {
+    publishSessionState('rt-identity', { ...createClientSessionState('root'), busy: true })
+    $sessions.set([{ id: 'tip', _lineage_root_id: 'root', _lineage_ids: ['root', 'mid', 'tip'] } as SessionInfo])
+    const old = makeSubagent({
+      delegationId: 'old-delegation',
+      goal: 'Owned task',
+      id: 'task-1',
+      model: 'old-model',
+      provider: 'old-provider',
+      reasoningEffort: 'low',
+      sessionId: 'old-child',
+      startedAt: 100,
+      status: 'running',
+      updatedAt: 100
+    })
+    $subagentsBySession.set({ 'rt-identity': [old] })
+
+    const before = $sessionSubagentSummaryById.get().root
+    expect(before?.tasks[0]).toMatchObject({
+      id: 'task-1',
+      delegationId: 'old-delegation',
+      model: 'old-model',
+      sessionId: 'old-child'
+    })
+
+    $subagentsBySession.set({
+      'rt-identity': [
+        {
+          ...old,
+          delegationId: 'new-delegation',
+          model: 'new-model',
+          provider: 'new-provider',
+          reasoningEffort: 'high',
+          sessionId: 'new-child',
+          updatedAt: 200
+        }
+      ]
+    })
+
+    for (const id of ['root', 'mid', 'tip']) {
+      const summary = $sessionSubagentSummaryById.get()[id]
+      expect(summary?.activeCount).toBe(1)
+      expect(summary?.tasks).toHaveLength(1)
+      expect(summary?.tasks[0]).toMatchObject({
+        id: 'task-1',
+        goal: 'Owned task',
+        startedAt: 100,
+        status: 'running',
+        delegationId: 'new-delegation',
+        model: 'new-model',
+        provider: 'new-provider',
+        reasoningEffort: 'high',
+        sessionId: 'new-child'
+      })
+    }
+  })
+
   it("adds a count-only backend's pre- and post-compression rows for one conversation", () => {
     $sessions.set([{ id: 'tip', _lineage_root_id: 'root' } as SessionInfo])
     setLiveWorkRosterSource(

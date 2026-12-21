@@ -140,3 +140,50 @@ it('merges one row per actual child and does not notify unchanged snapshots', ()
   applyAgentSnapshot('next')
   expect($agentSnapshot.get().data.subagents).toEqual([])
 })
+
+it('uses resolved route identity for live and stored rows and keeps null route fields unknown', () => {
+  const data: any = {
+    subagents: [
+      {
+        subagent_id: 'live-route',
+        goal: 'live route',
+        model: 'requested-model',
+        route: { provider: 'provider-b', model: 'resolved-model', reasoning_effort: 'high' }
+      }
+    ],
+    stored: [
+      {
+        subagent_id: 'stored-route',
+        goal: 'stored route',
+        model: 'requested-stored',
+        route: { provider: 'provider-stored', model: 'resolved-stored', reasoning_effort: 'medium' }
+      },
+      {
+        subagent_id: 'unknown-route',
+        goal: 'unknown route',
+        model: 'requested-unknown',
+        route: { model: null, provider: null, reasoning_effort: null }
+      }
+    ],
+    delegations: []
+  }
+
+  const rows = mergeAgentRoster([], data)
+  const byId = new Map(rows.map(row => [row.id, row]))
+
+  expect(byId.get('live-route')).toMatchObject({
+    model: 'resolved-model',
+    provider: 'provider-b',
+    reasoningEffort: 'high'
+  })
+  expect(byId.get('stored-route')).toMatchObject({
+    model: 'resolved-stored',
+    provider: 'provider-stored',
+    reasoningEffort: 'medium'
+  })
+  expect(byId.get('unknown-route')).toMatchObject({
+    model: undefined,
+    provider: undefined,
+    reasoningEffort: undefined
+  })
+})

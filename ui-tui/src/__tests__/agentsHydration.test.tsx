@@ -63,6 +63,9 @@ it('renders live child reasoning in the ordinary /agents detail pane', async () 
         parentId: null,
         reasoning: '  Check the event fields first.\nThen verify the child identity.',
         reasoningTruncated: false,
+        model: 'resolved-model',
+        provider: 'provider-b',
+        reasoningEffort: 'high',
         status: 'running',
         taskCount: 1,
         thinking: [],
@@ -97,6 +100,9 @@ it('renders live child reasoning in the ordinary /agents detail pane', async () 
     stdin.write('d')
     await vi.waitFor(() => expect(output).toContain('Check the event fields first.'))
     await vi.waitFor(() => expect(output).toContain('Then verify the child identity.'))
+    await vi.waitFor(() => expect(output).toContain('resolved-model'))
+    await vi.waitFor(() => expect(output).toContain('provider-b'))
+    await vi.waitFor(() => expect(output).toContain('high'))
   } finally {
     view.unmount()
     view.cleanup()

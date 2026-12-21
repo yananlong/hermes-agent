@@ -38,6 +38,10 @@ export const CodexSubagentActivity: FC<{ args: unknown; composer?: boolean; time
   const parentSessionId = storedSessionId || runtimeSessionId
   const canReadTrace = Boolean(parentSessionId && activity.agentThreadId)
 
+  if (!activity.agentThreadId) {
+    return null
+  }
+
   const status = activity.kind ? copy.kinds[activity.kind] : copy.unknownKind
 
   const meta = [
@@ -120,10 +124,11 @@ export function CodexSubagentSection({
   const transcriptStoredId = useStore(sessionView.$transcriptStoredId)
   const runtimeSessionId = useStore(sessionView.$runtimeId)
   const destination = useStore($subagentDestination)
-  useCodexComposerActivity(sessionId, activities.length > 0)
-  const hasPanelTarget = activities.some(row => row.activity.agentThreadId)
+  const identifiedActivities = activities.filter(row => Boolean(row.activity.agentThreadId))
+  useCodexComposerActivity(sessionId, identifiedActivities.length > 0)
+  const hasPanelTarget = identifiedActivities.some(row => row.activity.agentThreadId)
 
-  if (activities.length === 0) {
+  if (identifiedActivities.length === 0) {
     return null
   }
 
@@ -133,7 +138,7 @@ export function CodexSubagentSection({
       return
     }
 
-    for (const row of activities) {
+    for (const row of identifiedActivities) {
       const activity = row.activity
       if (!activity.agentThreadId) {
         continue
@@ -165,11 +170,11 @@ export function CodexSubagentSection({
         }
         defaultCollapsed={false}
         icon={<Codicon className="text-(--ui-text-tertiary)" name="agent" size="0.8rem" />}
-        label={t.statusStack.subagents(activities.length)}
+        label={t.statusStack.subagents(identifiedActivities.length)}
       >
         {destination !== 'panel' && (
           <div className="max-h-[25vh] overflow-y-auto overscroll-y-auto">
-            {activities.map((row, index) => (
+            {identifiedActivities.map((row, index) => (
               <CodexSubagentActivity
                 args={row.activity}
                 composer

@@ -41,6 +41,12 @@ export interface SubagentProgress {
   inputTokens?: number
   iteration?: number
   model?: string
+  provider?: string
+  reasoningEffort?: string
+  /** The resolved wire route, retained so later flat frames cannot replace it. */
+  route?: Record<string, unknown>
+  routeAuthoritative?: boolean
+  sessionId?: string
   notes: string[]
   outputTail?: SubagentOutputEntry[]
   outputTokens?: number

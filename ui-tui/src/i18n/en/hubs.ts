@@ -63,6 +63,9 @@ export const hubsEn = {
       detail: {
         depth: 'depth',
         model: 'model',
+        provider: 'provider',
+        effort: 'effort',
+        unknown: 'unknown',
         toolsets: 'toolsets',
         tools: 'tools',
         // {0} own tool count, {1} subtree tool count

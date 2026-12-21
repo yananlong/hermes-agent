@@ -97,6 +97,25 @@ describe('Codex subagent activity parsing', () => {
     ])
   })
 
+  it('drops malformed activities without a trace target while retaining valid identified rows', () => {
+    const part = (args: unknown) => ({
+      type: 'tool-call' as const,
+      toolName: CODEX_SUBAGENT_ACTIVITY_TOOL,
+      args
+    })
+    const messages = [
+      {
+        id: 'visible',
+        role: 'assistant',
+        parts: [part({ kind: 'completed' }), part({ kind: 'started', agent_thread_id: 'thread-valid' })]
+      }
+    ] as ChatMessage[]
+
+    expect(codexSubagentActivitiesFromMessages(messages).map(row => row.activity)).toEqual([
+      { agentThreadId: 'thread-valid', kind: 'started' }
+    ])
+  })
+
   it.each([null, [], 'not json', { kind: 'unknown', agent_thread_id: 42, model: ' ' }])(
     'fails closed on malformed or missing activity fields: %j',
     value => {
@@ -138,7 +157,7 @@ describe('Codex subagent activity parsing', () => {
     ])
 
     expect(splitLegacyCodexSubagentActivity('[codex subAgentActivity] {"kind":"completed"}')).toEqual([
-      { type: 'activity', id: 'codex_subAgentActivity_legacy_0', activity: { kind: 'completed' } }
+      { type: 'text', text: '[codex subAgentActivity] {"kind":"completed"}' }
     ])
   })
 })

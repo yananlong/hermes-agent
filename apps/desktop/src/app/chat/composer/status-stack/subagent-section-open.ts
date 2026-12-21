@@ -31,7 +31,13 @@ export function openSubagentSectionPanel({
       goal: singleNativeTarget.goal,
       model: singleNativeTarget.model,
       owner,
+      provider: singleNativeTarget.provider,
       reasoningEffort: singleNativeTarget.reasoningEffort,
+      routeAuthoritative: singleNativeTarget.routeAuthoritative,
+      routeFinal:
+        singleNativeTarget.status === 'completed' ||
+        singleNativeTarget.status === 'failed' ||
+        singleNativeTarget.status === 'interrupted',
       subagentId: singleNativeTarget.subagentId ?? singleNativeTarget.id
     })
     return

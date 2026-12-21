@@ -22,6 +22,8 @@ export interface DelegateRow {
   model?: string
   provider?: string
   reasoningEffort?: string
+  /** A nested result/route object owns identity; flat requested metadata does not. */
+  routeAuthoritative?: boolean
   /** The child's own session id, when it reported one — opens its window. */
   sessionId?: string
   /** Native subagent id used by live controls; fallback rows may only have a tool-call id. */
@@ -58,6 +60,12 @@ function resultRows(result: unknown): Record<string, unknown>[] {
   const results = Array.isArray(record.results) ? record.results : []
 
   return results.map(parseMaybeObject)
+}
+
+const hasRouteObject = (record: Record<string, unknown>): boolean => {
+  const route = record.route
+
+  return Boolean(route && typeof route === 'object' && !Array.isArray(route))
 }
 
 // The delegate tool settles result rows with statuses like 'ok', 'error',
@@ -111,6 +119,7 @@ export function delegateRowsFromCall(args: unknown, result: unknown, toolCallId 
       model: identity.model,
       provider: identity.provider,
       reasoningEffort: identity.reasoningEffort,
+      ...(entry && hasRouteObject(entry) ? { routeAuthoritative: true } : {}),
       sessionId: entry
         ? field(entry, 'child_session_id') || field(entry, 'childSessionId') || field(entry, 'session_id') || undefined
         : undefined,
@@ -126,9 +135,11 @@ export function delegateRowFromSubagent(live: SubagentProgress, fallbackId: stri
     durationSeconds: live.durationSeconds,
     goal: live.goal || fallbackGoal,
     id: live.id || fallbackId,
+    delegationId: live.delegationId,
     model: live.model,
     provider: live.provider,
     reasoningEffort: live.reasoningEffort,
+    ...(live.routeAuthoritative ? { routeAuthoritative: true } : {}),
     sessionId: live.sessionId,
     subagentId: live.id,
     status: live.status
@@ -160,6 +171,40 @@ export function delegateRowFromSubagent(live: SubagentProgress, fallbackId: stri
 // call into async units keeps that id as the unit ids' prefix (…-1, …-2).
 const sameDelegation = (childDelegationId: string | undefined, callDelegationId: string): boolean =>
   childDelegationId === callDelegationId || (childDelegationId?.startsWith(`${callDelegationId}-`) ?? false)
+
+type DelegateIdentity = Pick<DelegateRow, 'model' | 'provider' | 'reasoningEffort' | 'routeAuthoritative'>
+
+const isTerminalDelegate = (status: DelegateRowStatus): boolean =>
+  status === 'completed' || status === 'failed' || status === 'interrupted'
+
+const identityOf = (row: DelegateRow): DelegateIdentity => ({
+  model: row.model,
+  provider: row.provider,
+  reasoningEffort: row.reasoningEffort,
+  routeAuthoritative: row.routeAuthoritative || undefined
+})
+
+/** Resolve identity independently of activity/status. A nested route is authoritative;
+ *  when both sides have one, a settled result wins ties and a terminal live row wins
+ *  over a merely dispatched/running result. Flat requested fields never beat a route. */
+export function mergeDelegateRowIdentity(result: DelegateRow, live: DelegateRow): DelegateIdentity {
+  const resultAuthoritative = result.routeAuthoritative === true
+  const liveAuthoritative = live.routeAuthoritative === true
+
+  if (resultAuthoritative !== liveAuthoritative) {
+    return identityOf(resultAuthoritative ? result : live)
+  }
+  if (resultAuthoritative) {
+    return identityOf(isTerminalDelegate(result.status) ? result : live)
+  }
+
+  return {
+    model: live.model ?? result.model,
+    provider: live.provider ?? result.provider,
+    reasoningEffort: live.reasoningEffort ?? result.reasoningEffort,
+    routeAuthoritative: undefined
+  }
+}
 
 export function mergeDelegateRows(
   rows: readonly DelegateRow[],
@@ -210,7 +255,24 @@ export function mergeDelegateRows(
     const matched =
       byGoal[index] ?? (sameShape ? claim(c => ours(row, c) && c.taskIndex === index) : undefined)
 
-    return matched ? delegateRowFromSubagent(matched, row.id, row.goal) : row
+    if (!matched) {
+      return row
+    }
+
+    const liveRow = delegateRowFromSubagent(matched, row.id, row.goal)
+    const identity = mergeDelegateRowIdentity(row, liveRow)
+
+    return {
+      ...row,
+      ...liveRow,
+      ...identity,
+      activity: liveRow.activity.length > 0 ? liveRow.activity : row.activity,
+      delegationId: liveRow.delegationId ?? row.delegationId,
+      durationSeconds: liveRow.durationSeconds ?? row.durationSeconds,
+      goal: liveRow.goal || row.goal,
+      sessionId: liveRow.sessionId ?? row.sessionId,
+      status: liveRow.status
+    }
   })
 }
 

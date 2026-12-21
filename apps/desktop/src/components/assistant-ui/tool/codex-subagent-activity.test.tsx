@@ -589,12 +589,19 @@ describe('Codex subagent trace card', () => {
     expect(screen.queryByRole('dialog')).toBeNull()
   })
 
-  it('honestly shows an unavailable trace when the activity has no readable target', () => {
-    renderCard({ kind: 'completed', agent_path: '/private/path' })
+  it('fails closed without rendering an unopenable activity card', () => {
+    const { container } = renderCard({ kind: 'completed', agent_path: '/private/path' })
 
-    expect(screen.queryByRole('button')).toBeNull()
-    expect(screen.getByRole('status').textContent).toContain('Subagent trace unavailable')
+    expect(container.querySelector('[data-codex-subagent-activity]')).toBeNull()
+    expect(screen.queryByRole('status')).toBeNull()
     expect(window.document.body.textContent).not.toContain('/private/path')
+  })
+
+  it('does not count malformed activities in the composer', () => {
+    const view = renderComposer({ kind: 'completed' })
+
+    expect(view.container.querySelector('[data-slot="composer-codex-subagents"]')).toBeNull()
+    expect(screen.queryByText(/Subagent trace unavailable/)).toBeNull()
   })
 
   it('reports unavailable history when the backend cannot authorize or read the child trace', async () => {

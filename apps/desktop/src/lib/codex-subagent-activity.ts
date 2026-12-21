@@ -152,7 +152,6 @@ export function codexSubagentActivitiesFromMessages(messages: readonly ChatMessa
       const current: CodexSubagentActivityRow = { activity, timestamp: part.timestamp }
       const threadId = activity.agentThreadId
       if (!threadId) {
-        rows.push(current)
         continue
       }
 
@@ -196,6 +195,9 @@ function legacyActivitySegment(raw: string, index: number): LegacyCodexActivityS
   }
 
   const activity = codexSubagentActivityFromArgs(record)
+  if (!activity.agentThreadId) {
+    return null
+  }
   const id = stringField(record, ['id'], 128)
 
   return {

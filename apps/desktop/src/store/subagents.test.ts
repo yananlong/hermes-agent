@@ -205,6 +205,87 @@ describe('subagent store', () => {
     expect(listFor('live').map(item => item.id)).toEqual(['sa-1'])
   })
 
+  it('enriches a terminal row from a later route-bearing completion without resurrecting it', () => {
+    upsertSubagent('owner', {
+      child_session_id: 'old-child',
+      goal: 'terminal route',
+      status: 'completed',
+      subagent_id: 'terminal-route',
+      task_index: 0,
+      model: 'requested-old',
+      provider: 'provider-old',
+      reasoningEffort: 'low'
+    })
+    const before = listFor('owner')[0]
+
+    upsertSubagent(
+      'owner',
+      {
+        child_session_id: 'new-child',
+        goal: 'terminal route',
+        status: 'completed',
+        subagent_id: 'terminal-route',
+        task_index: 0,
+        model: 'requested-new',
+        route: { provider: 'provider-b', model: 'model-b', reasoning_effort: 'high' }
+      },
+      false,
+      'subagent.complete'
+    )
+
+    const after = listFor('owner')[0]
+    expect(after).toMatchObject({
+      status: 'completed',
+      model: 'model-b',
+      provider: 'provider-b',
+      reasoningEffort: 'high',
+      sessionId: 'new-child'
+    })
+    expect(after?.stream).toBe(before?.stream)
+
+    upsertSubagent(
+      'owner',
+      { goal: 'terminal route', status: 'running', subagent_id: 'terminal-route', task_index: 0, text: 'late' },
+      false,
+      'subagent.progress'
+    )
+    expect(listFor('owner')[0]?.status).toBe('completed')
+    expect(listFor('owner')[0]?.stream).toBe(before?.stream)
+  })
+
+  it('enriches an existing terminal row from a later durable failed delegation', () => {
+    upsertSubagent('owner', {
+      goal: 'Audit billing',
+      status: 'failed',
+      subagent_id: 'sa-1',
+      delegation_id: 'd1',
+      task_index: 0,
+      model: 'requested-old'
+    })
+
+    reconcileSubagentSnapshot('owner', [], [
+      {
+        completed_at: 1_700_000_000,
+        delegation_id: 'd1',
+        dispatched_at: 1_699_999_700,
+        error: 'boom',
+        goal: 'Audit billing',
+        status: 'error',
+        task_index: 0,
+        route: { provider: 'provider-b', model: 'model-b', reasoning_effort: 'high' }
+      }
+    ])
+
+    expect(listFor('owner')).toHaveLength(1)
+    expect(listFor('owner')[0]).toMatchObject({
+      id: 'sa-1',
+      status: 'failed',
+      model: 'model-b',
+      provider: 'provider-b',
+      reasoningEffort: 'high'
+    })
+  })
+
   it('builds parent/child trees', () => {
     upsertSubagent('s1', { goal: 'parent', status: 'running', subagent_id: 'p', task_index: 0 })
     upsertSubagent('s1', { goal: 'child', parent_id: 'p', status: 'queued', subagent_id: 'c', task_index: 1 })

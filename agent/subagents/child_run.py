@@ -1063,6 +1063,13 @@ class _ChildRun:
         """Shared tail of every failure path: emit ``subagent.complete`` (``status`` defaults to the entry's), note
         the steer text that won the race with the failure, report the worktree."""
         identity = _publish_final_identity(self, entry)
+        # The live event and the durable result must describe the same final route.
+        # `_error_entry` starts without identity on the await_child fallback path.
+        entry["model"] = identity["model"]
+        if identity["route"] is None:
+            entry.pop("route", None)
+        else:
+            entry["route"] = identity["route"]
         _safe_progress(
             self.child_progress_cb, "subagent.complete", preview=redact_child_text(preview, force=False), status=status or entry["status"],
             duration_seconds=entry["duration_seconds"],
@@ -1070,7 +1077,9 @@ class _ChildRun:
             **identity,
         )
         _append_missed_steer(entry, late_steer)
-        return self.attach_worktree(entry)
+        settled = self.attach_worktree(entry)
+        self.final_entry = settled
+        return settled
 
     def close_steering(self) -> Optional[str]:
         """Close steer acceptance (see ``_merge_late_steer``); returns late steer text, if any."""

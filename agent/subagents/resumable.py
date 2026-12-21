@@ -492,7 +492,19 @@ def _stopped(record: dict[str, Any], entry: dict[str, Any], cause: Optional[str]
     if isinstance(entry.get("worktree"), dict):
         record["worktree"] = {**(record.get("worktree") or {}), **entry["worktree"]}
     if isinstance(entry.get("route"), dict):
-        record["route"] = entry["route"]
+        route = entry["route"]
+        record["route"] = route
+        if "model" in route:
+            record["model"] = route["model"]
+        elif "model" in entry:
+            record["model"] = entry["model"]
+    elif "route" in entry:
+        # An explicitly unknown final route must not leave the initial route behind.
+        record.pop("route", None)
+        if "model" in entry:
+            record["model"] = entry["model"]
+    elif "model" in entry:
+        record["model"] = entry["model"]
     record["pin_paths"] = (_pin_paths(record) if pins is None else pins) if state == "resumable" else []
     return record, {"state": state, "pinned": state == "resumable" and bool(record["pin_paths"]),
                     "expires_at": time.time() + ttl * 3600, "stop_cause": cause}

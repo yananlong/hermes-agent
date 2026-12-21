@@ -647,6 +647,7 @@ export interface AsyncDelegationRecord {
   goal?: string | null
   role?: string | null
   model?: string | null
+  route?: Record<string, unknown> | null
   status?: string | null
   dispatched_at?: number | null
   completed_at?: number | null
@@ -661,6 +662,8 @@ export interface SubagentListResponse {
     depth?: number | null
     goal?: string | null
     model?: string | null
+    route?: Record<string, unknown> | null
+    child_session_id?: string | null
     started_at?: number | null
     status?: string | null
     tool_count?: number | null
@@ -678,6 +681,7 @@ export interface SubagentListResponse {
     depth?: number | null
     goal?: string | null
     model?: string | null
+    route?: Record<string, unknown> | null
     started_at?: number | null
     ended_at?: number | null
     status?: string | null

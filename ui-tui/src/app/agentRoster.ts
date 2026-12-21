@@ -3,6 +3,7 @@ import { useStore } from '@nanostores/react'
 import { atom } from 'nanostores'
 import { useMemo } from 'react'
 
+import { mergeSubagentRoute, resolveSubagentRoute } from '../lib/subagentRoute.js'
 import type { SubagentProgress } from '../types.js'
 
 import { useTurnSelector } from './turnStore.js'
@@ -42,6 +43,7 @@ const storedStatus = (raw: string | null | undefined): SubagentProgress['status'
 const storedRow = (s: NonNullable<SubagentListResponse['stored']>[number], index: number): SubagentProgress => {
   const started = typeof s.started_at === 'number' ? s.started_at : undefined
   const ended = typeof s.ended_at === 'number' ? s.ended_at : undefined
+  const identity = resolveSubagentRoute(s)
 
   return {
     depth: s.depth ?? 0,
@@ -50,7 +52,12 @@ const storedRow = (s: NonNullable<SubagentListResponse['stored']>[number], index
     goal: s.goal || 'subagent',
     id: s.subagent_id,
     index,
-    model: s.model ?? undefined,
+    model: identity.model,
+    provider: identity.provider,
+    reasoningEffort: identity.reasoningEffort,
+    route: identity.route,
+    routeAuthoritative: identity.authoritative || undefined,
+    sessionId: s.child_session_id ?? undefined,
     notes: [],
     parentId: s.parent_id ?? null,
     startedAt: started != null ? started * 1000 : undefined,
@@ -81,6 +88,7 @@ export function mergeAgentRoster(events: SubagentProgress[], data: SubagentListR
 
   for (const [index, s] of data.subagents.entries()) {
     const previous = merged.get(s.subagent_id)
+    const identity = mergeSubagentRoute(previous, s)
     merged.set(s.subagent_id, {
       depth: s.depth ?? 0,
       index,
@@ -92,7 +100,12 @@ export function mergeAgentRoster(events: SubagentProgress[], data: SubagentListR
       id: s.subagent_id,
       goal: s.goal || previous?.goal || 'Starting agent',
       delegationId: s.delegation_id ?? previous?.delegationId,
-      model: s.model ?? previous?.model,
+      model: identity.model,
+      provider: identity.provider,
+      reasoningEffort: identity.reasoningEffort,
+      route: identity.route,
+      routeAuthoritative: identity.authoritative || undefined,
+      sessionId: s.child_session_id ?? previous?.sessionId,
       startedAt: s.started_at != null ? s.started_at * 1000 : previous?.startedAt,
       // Snapshot replies may predate progress/completion events already rendered.
       status: previous && previous.status !== 'queued' ? previous.status : s.status === 'queued' ? 'queued' : 'running',

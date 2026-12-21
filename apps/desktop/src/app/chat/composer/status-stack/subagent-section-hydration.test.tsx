@@ -12,7 +12,11 @@ import { $subagentsBySession, upsertSubagent } from '@/store/subagents'
 import { SubagentSection } from './subagent-section'
 
 const openDelegatePanel = vi.hoisted(() => vi.fn())
+const openNativePanel = vi.hoisted(() => vi.fn())
 vi.mock('@/components/assistant-ui/tool/delegate', () => ({ openDelegateSubagentPanel: openDelegatePanel }))
+vi.mock('@/components/assistant-ui/tool/native-subagent-panel', () => ({
+  openNativeSubagentPanel: openNativePanel
+}))
 
 const RUNTIME = 'rt-hydration'
 
@@ -33,6 +37,7 @@ beforeAll(() => {
 
 beforeEach(() => {
   openDelegatePanel.mockReset()
+  openNativePanel.mockReset()
   $subagentsBySession.set({})
   $sessionWorktreesBySession.set({})
   upsertSubagent(RUNTIME, {
@@ -63,6 +68,43 @@ describe('SubagentSection partial hydration', () => {
     expect(screen.queryByText('Roster task one')).toBeNull()
     expect(screen.queryByText('Roster task two')).toBeNull()
   })
+  it('merges a same-id identified seed into the terminal row and opens its panel', () => {
+    $subagentsBySession.set({})
+    upsertSubagent(RUNTIME, {
+      goal: 'Stored terminal',
+      status: 'completed',
+      subagent_id: 'stored-child'
+    })
+    renderSection(1, [
+      {
+        goal: 'Stored terminal',
+        id: 'stored-child',
+        sessionId: 'hydrated-child',
+        model: 'resolved-model',
+        provider: 'provider-b',
+        reasoningEffort: 'high',
+        routeAuthoritative: true,
+        startedAt: 1_000,
+        status: 'running'
+      }
+    ])
+
+    expect(screen.getByRole('button', { name: /1 Subagent/ })).toBeTruthy()
+    const open = screen.getByRole('button', { name: 'Open side panel' }) as HTMLButtonElement
+    expect(open.disabled).toBe(false)
+    fireEvent.click(open)
+    expect(openNativePanel).toHaveBeenCalledWith(
+      expect.objectContaining({
+        childSessionId: 'hydrated-child',
+        model: 'resolved-model',
+        provider: 'provider-b',
+        reasoningEffort: 'high',
+        routeAuthoritative: true,
+        routeFinal: true
+      })
+    )
+  })
+
   it('keeps an identified durable seed available beside an existing terminal row', () => {
     renderSection(1, [
       {

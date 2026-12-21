@@ -367,6 +367,22 @@ function Field({ name, t, value }: { name: string; t: Theme; value: ReactNode })
   )
 }
 
+function RouteFields({ item, t }: { item: SubagentProgress; t: Theme }) {
+  const D = useT().hubs.agents.detail
+
+  if (!(item.routeAuthoritative || item.model || item.provider || item.reasoningEffort)) {
+    return null
+  }
+
+  return (
+    <>
+      <Field name={D.model} t={t} value={item.model ?? D.unknown} />
+      <Field name={D.provider} t={t} value={item.provider ?? D.unknown} />
+      <Field name={D.effort} t={t} value={item.reasoningEffort ?? D.unknown} />
+    </>
+  )
+}
+
 /** A child's live provider reasoning (verbatim, bounded by the roster copy). */
 function ReasoningSection({ item, t }: { item: SubagentProgress; t: Theme }) {
   const title = useT().hubs.agents.detail.reasoningSuffix('').replace(/^\s*·\s*/, '').trim()
@@ -420,7 +436,7 @@ function Detail({ id, node, t }: { id?: string; node: SubagentNode; t: Theme }) 
 
       <Box flexDirection="column" marginTop={1}>
         <Field name={D.depth} t={t} value={`${item.depth} · ${statusLabel(item.status, T)}`} />
-        {item.model ? <Field name={D.model} t={t} value={item.model} /> : null}
+        <RouteFields item={item} t={t} />
         {item.toolsets?.length ? <Field name={D.toolsets} t={t} value={item.toolsets.join(', ')} /> : null}
         <Field name={D.tools} t={t} value={D.toolsValue(item.toolCount ?? 0, agg.totalTools)} />
         <Field
@@ -1142,7 +1158,11 @@ export function AgentsOverlay({ gw, initialHistoryIndex = 0, onClose, t }: Agent
 
   const mix = Object.entries(
     subagents.reduce<Record<string, number>>((acc, it) => {
-      const key = it.model ? it.model.split('/').pop()! : T.inheritModel
+      const key = it.model
+        ? it.model.split('/').pop()!
+        : it.routeAuthoritative
+          ? T.detail.unknown
+          : T.inheritModel
       acc[key] = (acc[key] ?? 0) + 1
 
       return acc

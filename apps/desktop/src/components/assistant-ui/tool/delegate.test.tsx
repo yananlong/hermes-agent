@@ -326,6 +326,42 @@ describe('delegate route identity', () => {
     const panel = await screen.findByRole('region', { name: 'Inspect the delegate card' })
     expect(within(panel).getByText(/Resolved Model · Effort: High/)).toBeTruthy()
   })
+  it('keeps resolved result identity in the card and panel over stale flat live metadata', async () => {
+    vi.spyOn(sessionStates, 'requestForOwnedSession').mockResolvedValue({
+      available: true,
+      text: 'child output',
+      truncated: false
+    } as never)
+    upsertSubagent(SESSION, {
+      goal: 'Conflicting route',
+      status: 'running',
+      subagent_id: 'worker-conflict',
+      model: 'requested-live',
+      provider: 'requested-provider',
+      reasoningEffort: 'low'
+    })
+
+    renderCard(
+      { tasks: [{ goal: 'Conflicting route' }] },
+      {
+        results: [
+          {
+            status: 'completed',
+            child_session_id: CHILD,
+            subagent_id: 'worker-conflict',
+            model: 'requested-result',
+            route: { provider: 'provider-result', model: 'resolved-result', reasoning_effort: 'high' }
+          }
+        ]
+      },
+      'call-conflict'
+    )
+
+    expect(screen.getByText('Resolved Result · Effort: High')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Conflicting route' }))
+    const panel = await screen.findByRole('region', { name: 'Conflicting route' })
+    expect(within(panel).getByText(/Resolved Result · Effort: High/)).toBeTruthy()
+  })
 })
 
 describe('delegate card side panel', () => {

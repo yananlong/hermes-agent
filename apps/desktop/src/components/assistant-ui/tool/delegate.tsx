@@ -103,7 +103,10 @@ function DelegateRowView({ owner, row }: { owner: SubagentPaneOwner; row: Delega
           goal: row.goal,
           model: row.model,
           owner,
+          provider: row.provider,
           reasoningEffort: row.reasoningEffort,
+          routeAuthoritative: row.routeAuthoritative,
+          routeFinal: row.status === 'completed' || row.status === 'failed' || row.status === 'interrupted',
           subagentId: row.subagentId ?? row.id
         })
     : undefined
