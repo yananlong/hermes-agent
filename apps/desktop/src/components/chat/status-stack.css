@@ -106,6 +106,22 @@
   padding-left: calc(0.5rem + var(--status-nest) * 2 + var(--status-action-width) + var(--status-icon-width) + var(--status-gap) * 2);
 }
 
+/* The destination picker and panel opener need room to wrap in a narrow split chat. */
+.status-section-header:has([data-slot='subagent-destination']) {
+  flex-wrap: wrap;
+}
+
+.status-section-header:has([data-slot='subagent-destination']) > .status-section-trigger {
+  flex: 1 1 auto;
+}
+
+.status-section-header:has([data-slot='subagent-destination']) > .status-section-accessory {
+  min-width: 0;
+  max-width: 100%;
+  flex-shrink: 1;
+  flex-wrap: wrap;
+}
+
 /* Keep consent and trial choices reachable in the redesign's narrow chat panes. Only the redesign
    makes the stack a size container (inline-size containment changes its layout), so the query below
    never matches in classic. */

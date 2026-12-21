@@ -50,7 +50,7 @@ export function StatusSection({
           <span className="min-w-0 truncate">{label}</span>
           {collapsedIndicator && <span className="flex shrink-0 items-center">{collapsedIndicator}</span>}
         </button>
-        {accessory && <div className="flex shrink-0 items-center gap-1">{accessory}</div>}
+        {accessory && <div className="status-section-accessory flex shrink-0 items-center gap-1">{accessory}</div>}
       </div>
       {(!collapsed || preview) && <div className="status-section-body">{collapsed ? preview : children}</div>}
     </div>

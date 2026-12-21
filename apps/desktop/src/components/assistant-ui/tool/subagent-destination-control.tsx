@@ -23,11 +23,12 @@ export function SubagentDestinationControl({
   return (
     <div
       aria-label={t.statusStack.destination}
-      className="flex shrink-0 items-center gap-1"
+      className="flex min-w-0 max-w-full flex-wrap items-center gap-1"
       data-slot="subagent-destination"
       role="group"
     >
       <SegmentedControl
+        className="flex max-w-full flex-wrap [&>button]:max-w-full [&>button]:px-1.5 [&>button]:[overflow-wrap:anywhere]"
         onChange={onChange}
         options={[
           { id: 'card', label: t.statusStack.card },
@@ -37,7 +38,14 @@ export function SubagentDestinationControl({
         sizing="content"
         value={destination}
       />
-      <Button disabled={openDisabled} onClick={onOpenPanel} size="micro" type="button" variant="text">
+      <Button
+        className="max-w-full whitespace-normal [overflow-wrap:anywhere]"
+        disabled={openDisabled}
+        onClick={onOpenPanel}
+        size="micro"
+        type="button"
+        variant="text"
+      >
         {t.statusStack.openPanel}
       </Button>
     </div>
