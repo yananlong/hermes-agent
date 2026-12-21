@@ -93,6 +93,18 @@ export interface SubagentSectionProjection {
   singleNativeTarget: DelegateRow | undefined
 }
 
+function cardSubagentCount(
+  liveCount: number,
+  seedCount: number,
+  panelRows: readonly DelegateRow[],
+  hasDelegateCards: boolean
+): number {
+  // A finished child with a transcript route or a delegate card still needs the destination picker.
+  const retainedCount = hasDelegateCards || panelRows.some(row => row.sessionId) ? panelRows.length : 0
+
+  return liveCount || seedCount || retainedCount
+}
+
 /** Build the render/open projection without adding branches to the React component. */
 export function buildSubagentSectionProjection({
   delegateRows,
@@ -113,7 +125,7 @@ export function buildSubagentSectionProjection({
   const seeds = !showRoster && live.length === 0 && seedCount > 0
     ? seedRowModels(sessionId, seedCount, seedTasks)
     : []
-  const hydratedSeeds = showRoster ? hydratedSeedRows(seedCount, seedTasks) : []
+  const hydratedSeeds = hydratedSeedRows(seedCount, seedTasks)
   const mergePanelRows = (
     existing: DelegateRow,
     incoming: DelegateRow,
@@ -174,7 +186,7 @@ export function buildSubagentSectionProjection({
   }
   const rosterSeeds = showRoster ? availableHydratedSeeds.map(seed => seed.display) : seeds
   const hasLive = live.length > 0
-  const count = showRoster ? panelRows.length : hasLive ? live.length : seedCount
+  const count = showRoster ? panelRows.length : cardSubagentCount(live.length, seedCount, panelRows, delegateRows.length > 0)
   const singleNativeTarget = delegateRows.length === 0 && panelRows.length === 1 ? panelRows[0] : undefined
   const canOpenPanel = Boolean(
     sessionId && panelRows.length > 0 && (!singleNativeTarget || singleNativeTarget.sessionId)

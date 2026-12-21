@@ -469,7 +469,7 @@ describe('delegate card side panel', () => {
     }
   })
 
-  it('keeps a side-panel route for completed native children in panel mode', async () => {
+  it('keeps the destination picker for completed native children after switching to Card', async () => {
     setSubagentDestination('panel')
     upsertSubagent(SESSION, {
       child_session_id: CHILD,
@@ -479,11 +479,15 @@ describe('delegate card side panel', () => {
     })
 
     renderComposer()
+    fireEvent.click(screen.getByRole('button', { name: 'Card' }))
+    expect(screen.getByRole('button', { name: 'Card' }).getAttribute('aria-pressed')).toBe('true')
     fireEvent.click(screen.getByRole('button', { name: 'Open side panel' }))
     expect(await screen.findByRole('region', { name: 'Completed destination task' })).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Both' }))
+    expect(screen.getByRole('button', { name: 'Both' }).getAttribute('aria-pressed')).toBe('true')
   })
 
-  it('keeps result-only delegate rows available in panel mode with their native identity', async () => {
+  it('keeps result-only delegate rows openable after switching to Card', async () => {
     const request = vi.spyOn(sessionStates, 'requestForOwnedSession').mockResolvedValue({
       available: true,
       text: 'result child output',
@@ -503,6 +507,8 @@ describe('delegate card side panel', () => {
       })
     ])
 
+    fireEvent.click(screen.getByRole('button', { name: 'Card' }))
+    expect(screen.getByRole('button', { name: 'Card' }).getAttribute('aria-pressed')).toBe('true')
     fireEvent.click(screen.getByRole('button', { name: 'Open side panel' }))
     const panel = await screen.findByRole('region', { name: 'Result only task' })
     fireEvent.click(within(panel).getByRole('button', { name: 'Result only task' }))

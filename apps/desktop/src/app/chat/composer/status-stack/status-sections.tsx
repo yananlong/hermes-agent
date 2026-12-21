@@ -16,7 +16,6 @@ import type { ActiveBillingBlock } from '@/store/billing-block'
 import type { ComposerStatusItem, StatusGroup } from '@/store/composer-status'
 import type { SessionControlEntry } from '@/store/session-control'
 import type { SubagentPopoverTask } from '@/store/session-subagent-summary'
-import type { SubagentDestination } from '@/store/subagent-destination'
 import type { SubagentProgress } from '@/store/subagents'
 
 import { SessionControlSections } from './session-control'
@@ -36,7 +35,6 @@ interface StatusSectionsOptions {
   codexActivities: readonly CodexSubagentActivityRow[]
   controlEntry: SessionControlEntry | undefined
   delegateRows: readonly DelegateRow[]
-  destination: SubagentDestination
   durableId: null | string
   freeTierNotice: boolean
   groups: readonly StatusGroup[]
@@ -136,7 +134,6 @@ function subagentStatusSections(options: StatusSectionsOptions): StatusSectionNo
   const {
     actionSessionId,
     delegateRows,
-    destination,
     durableId,
     groups,
     seededSubagents,
@@ -162,10 +159,10 @@ function subagentStatusSections(options: StatusSectionsOptions): StatusSectionNo
   )
 
   if (
-    sessionId &&
-    destination !== 'card' &&
+    actionSessionId &&
+    (!tasks.pollSubagents || tasks.showGroup('subagent')) &&
     !groups.some(group => group.type === 'subagent') &&
-    ((subagentsBySession[sessionId]?.length ?? 0) > 0 || delegateRows.length > 0)
+    ((subagentsBySession[actionSessionId]?.length ?? 0) > 0 || delegateRows.length > 0)
   ) {
     sections.push({ key: 'subagent', node: subagentNode })
   }

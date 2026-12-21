@@ -30,7 +30,6 @@ import { $previewStatusBySession, dismissPreviewArtifact } from '@/store/preview
 import { $sessionControlBySession, refreshSessionControl } from '@/store/session-control'
 import { $sessionSubagentSummaryById } from '@/store/session-subagent-summary'
 import { usePortalShell } from '@/store/shell-variant'
-import { $subagentDestination } from '@/store/subagent-destination'
 import { $subagentsBySession } from '@/store/subagents'
 import { $threadScrolledUpBySession } from '@/store/thread-scroll'
 import { $retainedTodosBySession } from '@/store/todos'
@@ -97,7 +96,6 @@ export function ComposerStatusStack({ onSubmit, queue, sessionId }: ComposerStat
   const view = useSessionView()
   const messages = useStore(view.$messages)
   const codexActivities = useMemo(() => codexSubagentActivitiesFromMessages(messages), [messages])
-  const destination = useStore($subagentDestination)
   const subagentsBySession = useStore($subagentsBySession)
   const delegateRows = useMemo(
     () => delegateRowsFromMessages(messages, sessionId ? (subagentsBySession[sessionId] ?? []) : []),
@@ -212,7 +210,6 @@ export function ComposerStatusStack({ onSubmit, queue, sessionId }: ComposerStat
     codexActivities,
     controlEntry,
     delegateRows,
-    destination,
     durableId,
     freeTierNotice,
     groups,

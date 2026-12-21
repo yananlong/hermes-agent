@@ -153,15 +153,17 @@ export function SubagentSection({
           />
         }
         collapsedIndicator={
-          <GlyphSpinner
-            ariaLabel={
-              live.some(item => item.status === 'running') || rosterSeeds.length > 0
-                ? t.agents.running
-                : t.agents.queued
-            }
-            className="text-(--ui-purple)"
-            spinner="braille"
-          />
+          (hasLive || rosterSeeds.length > 0) && (
+            <GlyphSpinner
+              ariaLabel={
+                live.some(item => item.status === 'running') || rosterSeeds.length > 0
+                  ? t.agents.running
+                  : t.agents.queued
+              }
+              className="text-(--ui-purple)"
+              spinner="braille"
+            />
+          )
         }
         defaultCollapsed={defaultCollapsed}
         icon={<Codicon className="text-(--ui-purple)" name="agent" size="0.8rem" />}
