@@ -487,6 +487,81 @@ describe('delegate card side panel', () => {
     expect(screen.getByRole('button', { name: 'Both' }).getAttribute('aria-pressed')).toBe('true')
   })
 
+  it.each([1, 2])('retains the chooser for %i completed native children without session ids', async count => {
+    setSubagentDestination('panel')
+    for (let index = 0; index < count; index += 1) {
+      upsertSubagent(SESSION, {
+        goal: `Unanchored child ${index + 1}`,
+        status: 'completed',
+        subagent_id: `unanchored-${index}`
+      })
+    }
+
+    renderComposer()
+    const opener = () => screen.getByRole('button', { name: 'Open side panel' }) as HTMLButtonElement
+    expect(opener().disabled).toBe(count === 1)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Card' }))
+    expect(screen.getByRole('button', { name: 'Card' }).getAttribute('aria-pressed')).toBe('true')
+    expect(opener().disabled).toBe(count === 1)
+    fireEvent.click(screen.getByRole('button', { name: 'Both' }))
+    fireEvent.click(screen.getByRole('button', { name: new RegExp(`${count} Subagent`) }))
+    for (let index = 0; index < count; index += 1) {
+      expect(screen.getByText(`Unanchored child ${index + 1}`)).toBeTruthy()
+    }
+    fireEvent.click(screen.getByRole('button', { name: 'Side panel' }))
+    expect(opener().disabled).toBe(count === 1)
+    if (count > 1) {
+      fireEvent.click(opener())
+      for (let index = 0; index < count; index += 1) {
+        const goal = `Unanchored child ${index + 1}`
+        const region = await screen.findByRole('region', { name: goal })
+        expect((within(region).getByRole('button', { name: goal }) as HTMLButtonElement).disabled).toBe(true)
+      }
+    }
+  })
+
+  it('keeps the panel opener available when only one of several native children has a session id', async () => {
+    upsertSubagent(SESSION, {
+      goal: 'Unanchored child',
+      status: 'completed',
+      subagent_id: 'unanchored'
+    })
+    upsertSubagent(SESSION, {
+      child_session_id: CHILD,
+      goal: 'Anchored child',
+      status: 'completed',
+      subagent_id: 'anchored'
+    })
+    renderComposer()
+
+    const opener = screen.getByRole('button', { name: 'Open side panel' }) as HTMLButtonElement
+    expect(opener.disabled).toBe(false)
+    fireEvent.click(opener)
+    const unanchored = await screen.findByRole('region', { name: 'Unanchored child' })
+    const anchored = screen.getByRole('region', { name: 'Anchored child' })
+    expect((within(unanchored).getByRole('button', { name: 'Unanchored child' }) as HTMLButtonElement).disabled).toBe(
+      true
+    )
+    expect((within(anchored).getByRole('button', { name: 'Anchored child' }) as HTMLButtonElement).disabled).toBe(false)
+  })
+
+  it('keeps a result-only delegation available in the roster without inventing a child route', async () => {
+    setSubagentDestination('panel')
+    renderComposer([
+      delegateMessage('Result without a child id', { results: [{ status: 'completed', summary: 'done' }] })
+    ])
+
+    const opener = screen.getByRole('button', { name: 'Open side panel' }) as HTMLButtonElement
+    expect(opener.disabled).toBe(false)
+    fireEvent.click(opener)
+    const result = await screen.findByRole('region', { name: 'Result without a child id' })
+    expect(
+      (within(result).getByRole('button', { name: 'Result without a child id' }) as HTMLButtonElement).disabled
+    ).toBe(true)
+    expect(within(result).getByText('done')).toBeTruthy()
+  })
+
   it('keeps result-only delegate rows openable after switching to Card', async () => {
     const request = vi.spyOn(sessionStates, 'requestForOwnedSession').mockResolvedValue({
       available: true,

@@ -9,6 +9,7 @@ import { $gateway } from '@/store/gateway'
 import { setInterfaceMode } from '@/store/interface-mode'
 import { $liveWorkRoster } from '@/store/live-work-roster'
 import { $gatewayState } from '@/store/session'
+import { setSubagentDestination } from '@/store/subagent-destination'
 import { $subagentsBySession, upsertSubagent } from '@/store/subagents'
 
 import { ComposerStatusStack } from './index'
@@ -65,6 +66,7 @@ describe('Simple layout tasks-running line', () => {
     $subagentsBySession.set({})
     resetBackgroundPollingGuard()
     setInterfaceMode('simple')
+    setSubagentDestination('card')
   })
 
   afterEach(() => {
@@ -77,6 +79,7 @@ describe('Simple layout tasks-running line', () => {
     $subagentsBySession.set({})
     $gatewayState.set('idle')
     resetBackgroundPollingGuard()
+    setSubagentDestination('card')
   })
 
   it('counts hidden background work in one line that expands the full list inline', async () => {
@@ -116,6 +119,39 @@ describe('Simple layout tasks-running line', () => {
     await waitFor(() => expect(screen.queryByRole('button', { name: /tasks? running/ })).toBeNull())
     expect(screen.queryByText('Summarise')).toBeNull()
   })
+
+  it.each([
+    { childSessionId: 'stored-child', destination: 'card' as const, expand: false, label: 'Card' },
+    { childSessionId: 'stored-child', destination: 'card' as const, expand: true, label: 'Card' },
+    { childSessionId: undefined, destination: 'card' as const, expand: false, label: 'Card' },
+    { childSessionId: undefined, destination: 'card' as const, expand: true, label: 'Card' },
+    { childSessionId: 'stored-child', destination: 'panel' as const, expand: false, label: 'Side panel' },
+    { childSessionId: 'stored-child', destination: 'both' as const, expand: true, label: 'Both' }
+  ])(
+    'folds Simple at completion and restores $destination in Advanced: $childSessionId, expanded=$expand',
+    async ({ childSessionId, destination, expand, label }) => {
+      stubGateway([])
+      setSubagentDestination(destination)
+      upsertSubagent(SID, { child_session_id: childSessionId, goal: 'Finished task', subagent_id: 'finished-child' })
+      renderStack()
+
+      const line = await screen.findByRole('button', { name: /1 task running/ })
+      if (expand) {
+        fireEvent.click(line)
+        expect(screen.getByRole('button', { name: 'Card' })).toBeTruthy()
+      }
+      act(() => upsertSubagent(SID, { status: 'completed', subagent_id: 'finished-child' }, false, 'subagent.complete'))
+      expect(screen.queryByRole('button', { name: /tasks? running/ })).toBeNull()
+      expect(screen.queryByRole('button', { name: /1 Subagent/ })).toBeNull()
+      expect(screen.queryByRole('button', { name: 'Card' })).toBeNull()
+
+      act(() => setInterfaceMode('advanced'))
+      expect(screen.getByRole('button', { name: label }).getAttribute('aria-pressed')).toBe('true')
+      const opener = screen.getByRole('button', { name: 'Open side panel' }) as HTMLButtonElement
+      expect(opener.disabled).toBe(!childSessionId)
+    }
+  )
+
   it('starts collapsed again when the user comes back from another chat', async () => {
     stubGateway([])
     upsertSubagent(SID, { goal: 'Alpha', subagent_id: 'a1' })

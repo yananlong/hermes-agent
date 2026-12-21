@@ -160,7 +160,7 @@ function subagentStatusSections(options: StatusSectionsOptions): StatusSectionNo
 
   if (
     actionSessionId &&
-    (!tasks.pollSubagents || tasks.showGroup('subagent')) &&
+    tasks.showGroup('subagent') &&
     !groups.some(group => group.type === 'subagent') &&
     ((subagentsBySession[actionSessionId]?.length ?? 0) > 0 || delegateRows.length > 0)
   ) {
