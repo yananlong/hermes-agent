@@ -1000,6 +1000,39 @@ export function ChatBar({
     scheduleFlushEditorToDraft(event.currentTarget)
   }
 
+  const handleExplicitEnter = (event: KeyboardEvent<HTMLDivElement>) => {
+    event.preventDefault()
+    if (isEnterBlocked(sessionLoading, disabled, replyPaused)) {
+      return
+    }
+
+    const editorText = liveComposerDraft(editorRef.current, draftRef.current)
+    if (editorText !== draftRef.current) {
+      draftRef.current = editorText
+      setComposerText(editorText)
+    }
+    const hasLivePayload = editorText.trim().length > 0 || attachments.length > 0
+
+    if (event.shiftKey) {
+      if (busy || replyPaused) {
+        queueDraft()
+      }
+      return
+    }
+    if (!busy && !hasLivePayload && queuedPrompts.length > 0) {
+      void drainNextQueued()
+      return
+    }
+    if (busy && !hasLivePayload) {
+      const head = queuedPrompts.find(entry => entry.id !== queueEdit?.entryId)
+      if (head) {
+        void deliverQueuedNow(head.id)
+      }
+      return
+    }
+    submitDraft(busy ? { steer: true } : undefined)
+  }
+
   const handleEditorKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     // Self-heal a stale composition flag before the guard below reads it.
     // compositionend can be missed (focus jumps, input-source switches, or a
@@ -1301,51 +1334,9 @@ export function ChatBar({
       return
     }
 
-    // Cmd/Ctrl+Enter sends a normal idle draft and explicitly steers a busy one.
-    // Cmd/Ctrl+Shift+Enter queues while busy and is an idle no-op.
+    // Cmd/Ctrl+Enter sends, steers, queues, or delivers from the live draft.
     if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
-      event.preventDefault()
-
-      if (isEnterBlocked(sessionLoading, disabled, replyPaused)) {
-        return
-      }
-
-      const editorText = liveComposerDraft(editorRef.current, draftRef.current)
-      if (editorText !== draftRef.current) {
-        draftRef.current = editorText
-        setComposerText(editorText)
-      }
-
-      const hasLivePayload = editorText.trim().length > 0 || attachments.length > 0
-
-      if (event.shiftKey) {
-        if (busy || replyPaused) {
-          queueDraft()
-        }
-
-        return
-      }
-
-      if (!busy && !hasLivePayload && queuedPrompts.length > 0) {
-        void drainNextQueued()
-
-        return
-      }
-
-      if (busy && !hasLivePayload) {
-        const head = queuedPrompts.find(entry => entry.id !== queueEdit?.entryId)
-        if (head) {
-          void deliverQueuedNow(head.id)
-        }
-
-        return
-      }
-
-      if (busy) {
-        submitDraft({ steer: true })
-      } else {
-        submitDraft()
-      }
+      handleExplicitEnter(event)
 
       return
     }

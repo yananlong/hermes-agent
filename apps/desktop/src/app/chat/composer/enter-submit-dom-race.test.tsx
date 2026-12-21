@@ -92,6 +92,34 @@ function Harness({
     }
   }
 
+  const handleExplicitEnter = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    event.preventDefault()
+    const editorText = editorRef.current ? composerPlainText(editorRef.current) : draftRef.current
+    const hasLivePayload = editorText.trim().length > 0 || attachments.length > 0
+
+    if (event.shiftKey) {
+      if (busy && !disabled && editorText.trim()) {
+        onQueue(editorText)
+      }
+      return
+    }
+    if (disabled) {
+      return
+    }
+    if (!busy && !hasLivePayload && queued.length > 0) {
+      onDrain()
+      return
+    }
+    if (busy && !hasLivePayload) {
+      const head = queued[0]
+      if (head) {
+        onSendNow?.(head)
+      }
+      return
+    }
+    submitDraft()
+  }
+
   const handleKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
     // PageUp/PageDown: no text-editing purpose in the single-line editor —
     // swallow the default so the browser cannot scroll the nearest ancestor
@@ -109,43 +137,7 @@ function Harness({
     }
 
     if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
-      event.preventDefault()
-
-      if (event.shiftKey) {
-        if (busy && !disabled) {
-          const editorText = editorRef.current ? composerPlainText(editorRef.current) : draftRef.current
-          if (editorText.trim()) {
-            onQueue(editorText)
-          }
-        }
-
-        return
-      }
-
-      const editorText = editorRef.current ? composerPlainText(editorRef.current) : draftRef.current
-      const hasLivePayload = editorText.trim().length > 0 || attachments.length > 0
-
-      if (disabled) {
-        return
-      }
-
-      if (!busy && !hasLivePayload && queued.length > 0) {
-        onDrain()
-
-        return
-      }
-
-      if (busy && !hasLivePayload) {
-        const head = queued[0]
-
-        if (head) {
-          onSendNow?.(head)
-        }
-
-        return
-      }
-
-      submitDraft()
+      handleExplicitEnter(event)
     }
   }
 
