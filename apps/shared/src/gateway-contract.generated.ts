@@ -2837,11 +2837,19 @@ export interface SessionMistralLinkResult {
   session_id: string
   already_linked: boolean
 }
-/** ``delegations``: recently failed async delegation tasks for the session (durable store), newest first. ``stored``: the session's finished delegate children (durable store), newest first and capped; the live roster stays the single live view of a running child. */
+/** A continuation cursor pages the linked Codex thread's direct-child roster. */
+export interface SubagentListParams {
+  session_id: string
+  profile?: string | null
+  codex_cursor?: string | null
+}
+/** ``delegations``: recently failed async delegation tasks for the session (durable store), newest first. ``stored``: the session's finished delegate children (durable store), newest first and capped; the live roster stays the single live view of a running child. ``codex_subagents`` names direct native children for a linked thread; continue with ``codex_next_cursor`` until null. */
 export interface SubagentListResult {
   subagents?: SubagentSnapshot[]
   stored?: StoredSubagentSnapshot[]
   delegations?: FailedDelegation[]
+  codex_subagents?: CodexSubagentSnapshot[] | null
+  codex_next_cursor?: string | null
 }
 /** ``methods_subagents._SUBAGENT_SNAPSHOT_FIELDS`` projection of one live child record. */
 export interface SubagentSnapshot {
@@ -2886,6 +2894,12 @@ export interface FailedDelegation {
   route?: Record<string, unknown> | null
   dispatched_at?: number | null
   completed_at?: number | null
+}
+/** A native Codex child; its index edge does not establish a lifecycle status. */
+export interface CodexSubagentSnapshot {
+  agent_thread_id: string
+  model?: string
+  reasoning_effort?: string
 }
 export interface SubagentRosterResult {
   sessions?: SubagentRosterEntry[]
@@ -7601,8 +7615,8 @@ export interface RpcMethods {
   'spawn_tree.save': { params: SpawnTreeSaveParams; result: SpawnTreeSaveResult }
   /** Hard-interrupt one owned child; ``found`` is false when it already finished. */
   'subagent.interrupt': { params: SubagentIdParams; result: SubagentInterruptResult }
-  /** Live children owned by this session plus its stored delegate children from the profile's store (other sessions' children never leak). */
-  'subagent.list': { params: SessionParams; result: SubagentListResult }
+  /** Live children owned by this session plus its stored delegate children from the profile's store (other sessions' children never leak). Linked Codex children are paged separately. */
+  'subagent.list': { params: SubagentListParams; result: SubagentListResult }
   /** Per-conversation counts of live delegated children and running background processes, limited to conversations stored in the named profile (launch profile when omitted). Needs no attached session. */
   'subagent.roster': { params: ProfileParams; result: SubagentRosterResult }
   /** Queue steering text into a live delegated child owned by this session. */

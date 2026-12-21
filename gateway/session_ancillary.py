@@ -290,10 +290,19 @@ async def approvals(connection, ref, params, *, ack=False):
 
 async def read(connection, ref, params, *, kind):
     fields = {'session_id', 'profile'} | ({'subagent_id'} if kind == 'tail' else set())
+    if kind == 'subagents':
+        fields.add('codex_cursor')
     if (set(params) - fields or not isinstance(ref.session_id, str) or not ref.session_id
             or (kind == 'tail' and (not isinstance(params.get('subagent_id'), str)
                                    or not params['subagent_id']))):
         raise AuthorityRefusal('invalid_params')
+    cursor = params.get('codex_cursor')
+    if cursor is not None:
+        from hermes_cli.codex_linked_threads import _thread_id
+        try:
+            _thread_id(cursor)
+        except ValueError:
+            raise AuthorityRefusal('invalid_params', field='codex_cursor') from None
     authority = connection.authority
     # Cold adoption belongs to session.resume, never an ancillary poll.
     if ref.session_id not in authority.sessions:
@@ -322,11 +331,34 @@ async def read(connection, ref, params, *, kind):
                 # preference must be applied here too (see ``_project``'s tail branch).
                 return _read_tail_file(params['subagent_id'], path,
                                        show_reasoning=_session_shows_reasoning(authority, ref))
+            codex_page = None
+            if kind == 'subagents':
+                from gateway.session_linked_codex import linked_thread_id
+                from gateway.session_persistence import authority_persistence
+                from hermes_cli.codex_linked_threads import read_codex_subagent_roster
+                store = authority_persistence(authority)
+                if thread_id := linked_thread_id(store, target):
+                    codex_page = read_codex_subagent_roster(thread_id, profile_home=store.scope.profile_dir,
+                                                           after=cursor)
+                    if codex_page is None:
+                        if cursor is not None:
+                            raise AuthorityRefusal('storage_unavailable')
+                        codex_page = ([], None)  # Older indexes fall back to the transcript.
+                elif cursor is not None:
+                    raise AuthorityRefusal('invalid_params', field='codex_cursor')
+                from gateway.session_history_mount import is_history_mount
+                if codex_page is not None and is_history_mount(live):
+                    # A history mount has no live route or process objects to project.
+                    return {'subagents': [], 'stored': [], 'delegations': [],
+                            'codex_subagents': codex_page[0], 'codex_next_cursor': codex_page[1]}
             lineage = _process_lineage(authority, ref, live) if kind == 'processes' else frozenset()
             stored = _compression_lineage(getattr(authority, 'persistence', None), target) if kind == 'subagents' else None
             finished = _stored_roster(authority, target) if kind == 'subagents' else ()
-            return locked_projection(authority, live, ref, partial(
+            result = locked_projection(authority, live, ref, partial(
                 _project, authority, ref, params, kind, lineage, stored, target, finished))
+            if codex_page is not None:
+                result.update(codex_subagents=codex_page[0], codex_next_cursor=codex_page[1])
+            return result
 
         return _while_live(authority, live, ref, run)
     return await asyncio.to_thread(project)

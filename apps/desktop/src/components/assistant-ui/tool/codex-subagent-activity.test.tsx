@@ -240,6 +240,145 @@ afterEach(() => {
 })
 
 describe('Codex subagent trace card', () => {
+  it('merges every roster page with recorded children and opens one side-panel chooser', async () => {
+    const request = vi.spyOn(sessionStates, 'requestForOwnedSession').mockImplementation(
+      async (_owner, _fallback, method, params) =>
+        (method === 'subagent.list'
+          ? params?.codex_cursor
+            ? { subagents: [], codex_subagents: [{ agent_thread_id: 'older-child-c', model: 'gpt-6.1-terra' }] }
+            : {
+                subagents: [],
+                codex_next_cursor: 'next',
+                codex_subagents: [
+                  { agent_thread_id: 'older-child-a', model: 'gpt-6.2-sol' },
+                  { agent_thread_id: 'older-child-b', model: 'gpt-6.1-terra' }
+                ]
+              }
+          : { available: true, running: false, reset: false, next_cursor: null, rows: [] }) as never
+    )
+
+    const view = renderComposer(undefined, [
+      {
+        id: 'recorded-activity',
+        role: 'assistant',
+        parts: [
+          {
+            type: 'tool-call',
+            toolName: 'codex_subagent_activity',
+            args: { agent_thread_id: 'transcript-child', kind: 'completed' }
+          }
+        ]
+      } as ChatMessage
+    ])
+    expect(await screen.findByRole('button', { name: /4 Subagents/ })).toBeTruthy()
+    expect(view.container.querySelector('[data-slot="composer-codex-subagents"]')).toBeTruthy()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Side panel' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Open side panel' }))
+    const chooser = await screen.findByRole('region', { name: '4 Subagents' })
+    expect(request.mock.calls.some(([, , method]) => method === 'session.transcript')).toBe(false)
+    fireEvent.click(within(chooser).getAllByRole('button', { name: 'Open subagent trace' })[2]!)
+    await waitFor(() =>
+      expect(request).toHaveBeenCalledWith(
+        PARENT,
+        expect.any(Function),
+        'session.transcript',
+        expect.objectContaining({ codex_subagent_thread_id: 'older-child-c' }),
+        expect.any(Number),
+        expect.any(AbortSignal)
+      )
+    )
+  })
+
+  it('keeps one chooser current even when indexed children also have transcript lifecycle events', async () => {
+    let includeLaterChild = false
+    const request = vi.spyOn(sessionStates, 'requestForOwnedSession').mockImplementation(
+      async (_owner, _fallback, method) =>
+        (method === 'subagent.list'
+          ? {
+              subagents: [],
+              codex_subagents: [
+                { agent_thread_id: 'child-a' },
+                { agent_thread_id: 'child-b' },
+                ...(includeLaterChild ? [{ agent_thread_id: 'child-c' }] : [])
+              ]
+            }
+          : { available: true, running: false, reset: false, next_cursor: null, rows: [] }) as never
+    )
+    const messages = [
+      {
+        id: 'indexed-activities',
+        role: 'assistant',
+        parts: ['child-a', 'child-b'].map(id => ({
+          type: 'tool-call',
+          toolName: 'codex_subagent_activity',
+          args: { agent_thread_id: id, kind: 'completed' }
+        }))
+      }
+    ] as ChatMessage[]
+    setSubagentDestination('panel')
+    renderComposer(undefined, messages)
+    await screen.findByRole('button', { name: /2 Subagents/ })
+    await waitFor(() =>
+      expect(request).toHaveBeenCalledWith(PARENT, expect.any(Function), 'subagent.list', { session_id: PARENT })
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Open side panel' }))
+    expect(await screen.findByRole('region', { name: '2 Subagents' })).toBeTruthy()
+    expect(request.mock.calls.some(([, , method]) => method === 'session.transcript')).toBe(false)
+
+    includeLaterChild = true
+    act(() => window.dispatchEvent(new Event('focus')))
+    const chooser = await screen.findByRole('region', { name: '3 Subagents' })
+    expect(within(chooser).getAllByRole('button', { name: 'Open subagent trace' })).toHaveLength(3)
+    fireEvent.click(within(chooser).getAllByRole('button', { name: 'Open subagent trace' })[2]!)
+    await waitFor(() =>
+      expect(request).toHaveBeenCalledWith(
+        PARENT,
+        expect.any(Function),
+        'session.transcript',
+        expect.objectContaining({ codex_subagent_thread_id: 'child-c' }),
+        expect.any(Number),
+        expect.any(AbortSignal)
+      )
+    )
+  })
+
+  it('opens a roster child under the routed durable session while the prior transcript is still mounted', async () => {
+    const request = vi.spyOn(sessionStates, 'requestForOwnedSession').mockResolvedValue({
+      available: true,
+      running: false,
+      reset: false,
+      next_cursor: null,
+      rows: []
+    } as never)
+    const session = makeView('runtime-new', 'stored-new')
+    session.view.$transcriptStoredId = atom('stored-old')
+    sessionStates.$sessionStates.set({ 'runtime-new': clientState('another-session') })
+    render(
+      <I18nProvider configClient={null} initialLocale="en">
+        <SessionViewProvider value={session.view}>
+          <ToolPanelOutlet />
+          <CodexSubagentSection
+            activities={[{ indexed: true, activity: { agentThreadId: 'routed-child' } }]}
+            ownerStoredSessionId="stored-new"
+            sessionId="runtime-new"
+          />
+        </SessionViewProvider>
+      </I18nProvider>
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Open subagent trace' }))
+    await waitFor(() =>
+      expect(request).toHaveBeenCalledWith(
+        'stored-new',
+        expect.any(Function),
+        'session.transcript',
+        expect.objectContaining({ session_id: 'stored-new', codex_subagent_thread_id: 'routed-child' }),
+        expect.any(Number),
+        expect.any(AbortSignal)
+      )
+    )
+  })
+
   it('offers Codex card, side-panel, and both destinations with the card as default', async () => {
     vi.spyOn(sessionStates, 'requestForOwnedSession').mockResolvedValue({
       available: true,

@@ -13,7 +13,7 @@ import { composerDockCard } from '@/components/chat/composer-dock'
 import { useFreeTierNoticeOwner } from '@/components/free-tier/notice-strip'
 import { useSharedMetricsStripShown } from '@/components/shared-metrics/consent-strip'
 import { useI18n } from '@/i18n'
-import { codexSubagentActivitiesFromMessages } from '@/lib/codex-subagent-activity'
+import { codexSubagentActivitiesFromMessages, mergeCodexSubagentRoster } from '@/lib/codex-subagent-activity'
 import { useSessionSlice, useStoreSelector } from '@/lib/use-session-slice'
 import { cn } from '@/lib/utils'
 import { $billingBlock } from '@/store/billing-block'
@@ -27,6 +27,7 @@ import {
 import { $freeTierRoute, $freeTierStatus, freeTierStripPending } from '@/store/free-tier'
 import { $interfaceMode, shownInMode, type Tiered } from '@/store/interface-mode'
 import { $previewStatusBySession, dismissPreviewArtifact } from '@/store/preview-status'
+import { $sessions, lineageAliases } from '@/store/session'
 import { $sessionControlBySession, refreshSessionControl } from '@/store/session-control'
 import { $sessionSubagentSummaryById } from '@/store/session-subagent-summary'
 import { usePortalShell } from '@/store/shell-variant'
@@ -108,9 +109,13 @@ export function ComposerStatusStack({ onSubmit, queue, sessionId }: ComposerStat
   const liveSubagents = useSessionSlice($subagentsBySession, actionSessionId)
   const subagentRows = useMemo(() => subagentsForComposer(liveSubagents), [liveSubagents])
   const transcriptBelongsToRoute = Boolean(actionSessionId || (durableId && transcriptStoredId === durableId))
-  const codexActivities = useMemo(
-    () => (actionSessionId ? codexSubagentActivitiesFromMessages(messages) : []),
-    [actionSessionId, messages]
+  const codexTranscriptBelongsToRoute = useStoreSelector($sessions, sessions =>
+    Boolean(
+      actionSessionId &&
+      (durableId
+        ? transcriptStoredId && lineageAliases(durableId, sessions).includes(transcriptStoredId)
+        : !transcriptStoredId)
+    )
   )
   const delegateRows = useMemo(
     () => (transcriptBelongsToRoute ? delegateRowsFromMessages(messages, subagentRows) : []),
@@ -173,7 +178,15 @@ export function ComposerStatusStack({ onSubmit, queue, sessionId }: ComposerStat
 
   // Hydrate always (delegate cards and session dots read the same store after
   // a reload); keep POLLING only while live subagents exist for this session.
-  useSubagentSnapshot(sessionId, tasks.pollSubagents, storedSessionId)
+  const codexRoster = useSubagentSnapshot(actionSessionId, tasks.pollSubagents, durableId)
+  const codexActivities = useMemo(
+    () =>
+      mergeCodexSubagentRoster(
+        codexRoster,
+        codexTranscriptBelongsToRoute ? codexSubagentActivitiesFromMessages(messages) : []
+      ),
+    [codexRoster, codexTranscriptBelongsToRoute, messages]
+  )
 
   useBackgroundProcessSync(sessionId, hasRunningBackground, storedSessionId)
 

@@ -279,4 +279,37 @@ describe('ComposerStatusStack durable projection', () => {
     )
     expect(view.container.querySelector('[data-slot="status-dismiss"]')).toBeNull()
   })
+
+  it('does not show an old Codex transcript while the new runtime is already bound', () => {
+    const oldMessages = [
+      {
+        id: 'old-codex-message',
+        role: 'assistant',
+        parts: [
+          {
+            type: 'tool-call',
+            toolName: 'codex_subagent_activity',
+            args: { kind: 'completed', agent_thread_id: 'old-private-child' }
+          }
+        ]
+      }
+    ] as ChatMessage[]
+    $sessionStates.set({ 'rt-new': boundState(STORED) })
+    const view = {
+      ...PRIMARY_SESSION_VIEW,
+      $messages: atom(oldMessages),
+      $runtimeId: atom<string | null>('rt-new'),
+      $storedId: atom<string | null>(STORED),
+      $transcriptStoredId: atom<string | null>('stored-old')
+    }
+
+    const rendered = render(
+      <MemoryRouter initialEntries={[`/${STORED}`]}>
+        <SessionViewProvider value={view}>
+          <ComposerStatusStack queue={null} sessionId="rt-new" />
+        </SessionViewProvider>
+      </MemoryRouter>
+    )
+    expect(rendered.container.querySelector('[data-slot="composer-codex-subagents"]')).toBeNull()
+  })
 })

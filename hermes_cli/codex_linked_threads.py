@@ -159,16 +159,56 @@ def _combine_rollout_route(recent, settings: CodexThreadRoute, indexed: CodexThr
                             recent.tier or (settings.tier if same_model and same_effort else ""))
 
 
+@contextmanager
+def _codex_state_index(profile_home: Path):
+    codex_home = resolve_codex_home(profile_home)
+    state = (codex_home / "state_5.sqlite").resolve(strict=True)
+    if state.parent != codex_home or not state.is_file():
+        raise ValueError("The Codex state index is outside its home")
+    with closing(sqlite3.connect(f"{state.as_uri()}?mode=ro", uri=True, timeout=0.05)) as db:
+        yield db, codex_home
+
+
+_CODEX_ROSTER_PAGE_SIZE = 256
+_CODEX_THREAD_ID_GLOB = "-".join("[0-9a-f]" * size for size in (8, 4, 4, 4, 12))
+
+
+def read_codex_subagent_roster(
+    thread_id: str, *, profile_home: Path, after: str | None = None
+) -> tuple[list[dict], str | None] | None:
+    """Page direct children from the native index without opening their transcripts."""
+    try:
+        parent = _thread_id(thread_id)
+        cursor = _thread_id(after) if after is not None else ""
+        with _codex_state_index(profile_home) as (db, _):
+            rows = db.execute("""
+                SELECT DISTINCT edge.child_thread_id, child.model, child.reasoning_effort
+                FROM thread_spawn_edges AS edge LEFT JOIN threads AS child ON child.id = edge.child_thread_id
+                WHERE edge.parent_thread_id = ? AND edge.child_thread_id != ?
+                  AND edge.child_thread_id > ? AND edge.child_thread_id GLOB ?
+                ORDER BY edge.child_thread_id LIMIT ?
+            """, (parent, parent, cursor, _CODEX_THREAD_ID_GLOB, _CODEX_ROSTER_PAGE_SIZE + 1)).fetchall()
+    except sqlite3.OperationalError as exc:
+        if not str(exc).startswith(("no such table:", "no such column:")):
+            raise
+        return None  # Older indexes can lack spawn edges; transcript events remain available.
+    except (OSError, ValueError):
+        return None  # Older indexes can lack spawn edges; transcript events remain available.
+    next_cursor = rows[_CODEX_ROSTER_PAGE_SIZE - 1][0] if len(rows) > _CODEX_ROSTER_PAGE_SIZE else None
+    roster = []
+    for child_id, model, effort in rows[:_CODEX_ROSTER_PAGE_SIZE]:
+        # The index's open/closed edge describes ownership, not whether the child finished.
+        roster.append({"agent_thread_id": child_id, "model": _route_token(model),
+                       "reasoning_effort": _route_token(effort)})
+    return roster, next_cursor
+
+
 def read_codex_thread_route(thread_id: str, *, profile_home: Path) -> CodexThreadRoute:
     """Read the linked thread's native route without opening a Codex session or reading a history page."""
     indexed = CodexThreadRoute()
     try:
         thread_id = _thread_id(thread_id)
-        codex_home = resolve_codex_home(profile_home)
-        state = (codex_home / "state_5.sqlite").resolve(strict=True)
-        if state.parent != codex_home or not state.is_file():
-            return indexed
-        with closing(sqlite3.connect(f"{state.as_uri()}?mode=ro", uri=True, timeout=0.05)) as db:
+        with _codex_state_index(profile_home) as (db, codex_home):
             row = db.execute("SELECT rollout_path, model, reasoning_effort FROM threads WHERE id = ?",
                              (thread_id,)).fetchone()
         if row is None:

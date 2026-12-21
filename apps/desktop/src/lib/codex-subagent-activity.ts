@@ -87,6 +87,8 @@ export function codexSubagentActivityFromArgs(value: unknown): CodexSubagentActi
 
 export interface CodexSubagentActivityRow {
   activity: CodexSubagentActivity
+  /** The native index names this child independently of transcript paging. */
+  indexed?: boolean
   timestamp?: number
 }
 
@@ -177,6 +179,32 @@ export function codexSubagentActivitiesFromMessages(messages: readonly ChatMessa
   }
 
   return rows
+}
+
+/** Keep indexed children across transcript windows, overlaying their known lifecycle events. */
+export function mergeCodexSubagentRoster(
+  roster: readonly CodexSubagentActivity[],
+  transcript: readonly CodexSubagentActivityRow[]
+): CodexSubagentActivityRow[] {
+  const rows = new Map<string | undefined, CodexSubagentActivityRow>(
+    roster.map(activity => [activity.agentThreadId, { activity, indexed: true }])
+  )
+
+  for (const row of transcript) {
+    const id = row.activity.agentThreadId
+    const indexed = rows.get(id)?.activity
+    rows.set(id, {
+      ...row,
+      indexed: Boolean(indexed),
+      activity: {
+        ...row.activity,
+        model: row.activity.model ?? indexed?.model,
+        reasoningEffort: row.activity.reasoningEffort ?? indexed?.reasoningEffort
+      }
+    })
+  }
+
+  return [...rows.values()]
 }
 
 function legacyActivitySegment(raw: string, index: number): LegacyCodexActivitySegment | null {

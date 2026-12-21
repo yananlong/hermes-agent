@@ -3,6 +3,7 @@
 from contextlib import closing
 from dataclasses import replace
 import json
+import os
 import sqlite3
 from types import SimpleNamespace
 
@@ -40,9 +41,10 @@ def _seed_native_route(codex_home, thread_id):
     rollout.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
     index = codex_home / "state_5.sqlite"
     with closing(sqlite3.connect(index)) as db, db:
-        db.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, model TEXT, reasoning_effort TEXT)")
-        db.execute("INSERT INTO threads VALUES (?, ?, ?, ?)",
-                   (thread_id, str(rollout), "gpt-6.1-terra", "max"))
+        db.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, model TEXT, "
+                   "reasoning_effort TEXT, updated_at INTEGER)")
+        db.execute("INSERT INTO threads VALUES (?, ?, ?, ?, ?)",
+                   (thread_id, str(rollout), "gpt-6.1-terra", "max", 1))
     return rollout, index
 
 
@@ -105,6 +107,249 @@ async def test_linked_route_info_uses_its_native_model_effort_and_fast_tier(tmp_
     finally:
         await owner.close()
         store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_linked_child_roster_uses_native_spawn_edges_without_mounting_history(tmp_path, monkeypatch):
+    from gateway.session_contract import SessionRef
+    from gateway.session_linked_codex import linked_thread_id
+
+    store, db, authority, owner, _ = _owner(tmp_path, monkeypatch, None)
+    ref = SessionRef(authority.profile_id, seed_session(db, "read-only-linked", "cron"))
+    owner.actor = replace(owner.actor, capabilities=owner.actor.capabilities | {"session:operator"})
+    _linked(db, ref.session_id)
+    codex_home = tmp_path / "native-codex"
+    monkeypatch.setenv("HERMES_HOME", str(db.scope.profile_dir))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    parent = linked_thread_id(db, ref.session_id)
+    rollout, index = _seed_native_route(codex_home, parent)
+    child = "01a1c4a4-7a29-7011-8493-04445af16d6f"
+    unrelated = "01a1c4a4-7a29-7011-8493-04445af16d70"
+    with closing(sqlite3.connect(index)) as native, native:
+        native.execute("CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT, status TEXT)")
+        native.executemany("INSERT INTO threads VALUES (?, ?, ?, ?, ?)", [
+            (child, str(rollout), "gpt-6.2-sol", "high", 3),
+            (unrelated, str(rollout), "gpt-6.1-terra", "max", 4),
+        ])
+        native.executemany("INSERT INTO thread_spawn_edges VALUES (?, ?, ?)", [
+            (parent, child, "open"), (child, unrelated, "open"), (parent, parent, "closed"),
+        ])
+    try:
+        await owner.dispatch({"id": 1, "method": "session.resume",
+                              "params": {"session_id": ref.session_id, "omit_messages": True}})
+        roster = await owner.dispatch({"id": 2, "method": "subagent.list", "params": {"session_id": ref.session_id}})
+        assert roster["result"]["codex_subagents"] == [{
+            "agent_thread_id": child, "model": "gpt-6.2-sol", "reasoning_effort": "high",
+        }]
+        with closing(sqlite3.connect(index)) as native, native:
+            native.execute("DROP TABLE thread_spawn_edges")
+        older = await owner.dispatch({"id": 3, "method": "subagent.list", "params": {"session_id": ref.session_id}})
+        assert older["result"]["codex_subagents"] == []
+    finally:
+        await owner.close()
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_linked_child_roster_pages_every_direct_child_and_refuses_unreadable_continuations(tmp_path, monkeypatch):
+    from gateway.session_contract import SessionRef
+    from gateway.session_linked_codex import linked_thread_id
+
+    store, db, authority, owner, _ = _owner(tmp_path, monkeypatch, None)
+    ref = SessionRef(authority.profile_id, seed_session(db, "roster-linked", "cron"))
+    owner.actor = replace(owner.actor, capabilities=owner.actor.capabilities | {"session:operator"})
+    _linked(db, ref.session_id)
+    codex_home = tmp_path / "native-codex"
+    monkeypatch.setenv("HERMES_HOME", str(db.scope.profile_dir))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    parent = linked_thread_id(db, ref.session_id)
+    rollout, index = _seed_native_route(codex_home, parent)
+    children = [f"00000000-0000-0000-0000-{number:012x}" for number in range(1, 301)]
+    orphan = "00000000-0000-0000-0000-00000000012d"
+    nested = "00000000-0000-0000-0000-00000000012e"
+    with closing(sqlite3.connect(index)) as native, native:
+        native.execute("CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT, status TEXT)")
+        native.executemany("INSERT INTO threads VALUES (?, ?, ?, ?, ?)", [
+            (child, str(rollout), "gpt-6.1-terra", "max", number)
+            for number, child in enumerate(children)
+        ])
+        native.executemany("INSERT INTO thread_spawn_edges VALUES (?, ?, ?)", [
+            *((parent, child, "closed") for child in children),
+            (parent, children[0], "closed"),  # A repeated edge still names one child.
+            (parent, orphan, "open"),  # Missing optional thread metadata does not erase the edge.
+            (children[0], nested, "closed"),
+        ])
+    try:
+        resumed = await owner.dispatch({"id": 1, "method": "session.resume",
+                                        "params": {"session_id": ref.session_id, "omit_messages": True}})
+        assert resumed["result"]["messages"] == []
+        from gateway.session_controls import AuthorityConnection
+        stranger = AuthorityConnection(authority, object(), {"user_id": "stranger"})
+        try:
+            refused = await stranger.dispatch({"id": 1, "method": "subagent.list",
+                                               "params": {"session_id": ref.session_id}})
+            assert "error" in refused and "codex_subagents" not in str(refused)
+        finally:
+            await stranger.close()
+        first = (await owner.dispatch({"id": 2, "method": "subagent.list",
+                                       "params": {"session_id": ref.session_id}}))["result"]
+        assert len(first["codex_subagents"]) == 256
+        cursor = first["codex_next_cursor"]
+        assert cursor and children[0] in {row["agent_thread_id"] for row in first["codex_subagents"]}
+        second = (await owner.dispatch({"id": 3, "method": "subagent.list", "params": {
+            "session_id": ref.session_id, "codex_cursor": cursor}}))["result"]
+        assert second["codex_next_cursor"] is None
+        rows = first["codex_subagents"] + second["codex_subagents"]
+        assert {row["agent_thread_id"] for row in rows} == {*children, orphan}
+        assert len(rows) == len(children) + 1
+        assert all("status" not in row and "kind" not in row for row in rows)
+        assert next(row for row in rows if row["agent_thread_id"] == orphan)["model"] == ""
+
+        invalid = await owner.dispatch({"id": 4, "method": "subagent.list", "params": {
+            "session_id": ref.session_id, "codex_cursor": "not-a-thread-id"}})
+        assert invalid["error"]["message"] == "invalid_params"
+        from contextlib import contextmanager
+        from hermes_cli import codex_linked_threads
+
+        @contextmanager
+        def locked_index(_profile_home):
+            raise sqlite3.OperationalError("database is locked")
+            yield
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(codex_linked_threads, "_codex_state_index", locked_index)
+            locked = await owner.dispatch({"id": 5, "method": "subagent.list",
+                                           "params": {"session_id": ref.session_id}})
+            assert locked["error"]["message"] == "storage_unavailable"
+        with closing(sqlite3.connect(index)) as native, native:
+            native.execute("DROP TABLE thread_spawn_edges")
+        lost = await owner.dispatch({"id": 6, "method": "subagent.list", "params": {
+            "session_id": ref.session_id, "codex_cursor": cursor}})
+        assert lost["error"]["message"] == "storage_unavailable"
+    finally:
+        await owner.close()
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_linked_live_roster_keeps_native_children_and_refuses_a_stale_route(tmp_path, monkeypatch):
+    from gateway import session_ancillary
+    from gateway.session_linked_codex import linked_thread_id
+
+    store, db, authority, owner, ref = _owner(tmp_path, monkeypatch, None)
+    _linked(db, ref.session_id)
+    codex_home = tmp_path / "native-codex"
+    monkeypatch.setenv("HERMES_HOME", str(db.scope.profile_dir))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    _rollout, index = _seed_native_route(codex_home, linked_thread_id(db, ref.session_id))
+    with closing(sqlite3.connect(index)) as native, native:
+        native.execute("CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT, status TEXT)")
+    monkeypatch.setattr(session_ancillary, "_owner_objects", lambda *_a, **_k: (None, [
+        {"subagent_id": "native-child", "status": "running", "goal": "Native work"}
+    ]))
+    try:
+        result = (await owner.dispatch({"id": 1, "method": "subagent.list",
+                                        "params": {"session_id": ref.session_id}}))["result"]
+        assert [row["subagent_id"] for row in result["subagents"]] == ["native-child"]
+        assert result["codex_subagents"] == []
+        live = authority.sessions[ref.session_id]
+        with store._lock:
+            entry = store._entries[live.route]
+            original = entry.session_id
+            entry.session_id = "different-conversation"
+        try:
+            stale = await owner.dispatch({"id": 2, "method": "subagent.list",
+                                          "params": {"session_id": ref.session_id}})
+            assert stale["error"]["message"] == "stale_generation"
+        finally:
+            with store._lock:
+                entry.session_id = original
+    finally:
+        await owner.close()
+        store.close_all_db_handles()
+
+
+def test_codex_roster_reads_only_the_bound_profile_index(tmp_path, monkeypatch):
+    from agent.secret_scope import reset_multiplex_context, reset_secret_scope, set_multiplex_context, set_secret_scope
+    from hermes_cli.codex_linked_threads import read_codex_subagent_roster
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    launch, sibling = tmp_path / "launch", tmp_path / "profiles" / "work"
+    launch_codex, sibling_codex = launch / "codex", sibling / "codex"
+    launch_codex.mkdir(parents=True)
+    sibling_codex.mkdir(parents=True)
+    parent = "01a1c4a4-7a29-7011-8493-04445af16d6e"
+    first = "01a1c4a4-7a29-7011-8493-04445af16d6f"
+    second = "01a1c4a4-7a29-7011-8493-04445af16d70"
+    for home, child in ((launch_codex, first), (sibling_codex, second)):
+        _, index = _seed_native_route(home, parent)
+        with closing(sqlite3.connect(index)) as native, native:
+            native.execute("CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT)")
+            native.execute("INSERT INTO thread_spawn_edges VALUES (?, ?)", (parent, child))
+
+    monkeypatch.setenv("HERMES_HOME", str(launch))
+    monkeypatch.setenv("CODEX_HOME", str(launch_codex))
+    monkeypatch.setattr("hermes_constants.get_routing_process_hermes_home", lambda: launch)
+    multiplex = set_multiplex_context(True)
+    try:
+        for profile, codex, expected in ((launch, launch_codex, first), (sibling, sibling_codex, second)):
+            home_scope = set_hermes_home_override(profile)
+            secrets = set_secret_scope({"CODEX_HOME": str(codex)}, profile_home=str(profile))
+            try:
+                rows, cursor = read_codex_subagent_roster(parent, profile_home=profile)
+                assert [row["agent_thread_id"] for row in rows] == [expected]
+                assert cursor is None
+                other = sibling if profile == launch else launch
+                assert read_codex_subagent_roster(parent, profile_home=other) is None
+            finally:
+                reset_secret_scope(secrets)
+                reset_hermes_home_override(home_scope)
+    finally:
+        reset_multiplex_context(multiplex)
+
+
+@pytest.mark.asyncio
+async def test_subagent_list_keeps_the_owner_scope_in_its_worker_thread(tmp_path, monkeypatch):
+    from agent.secret_scope import reset_multiplex_context, set_multiplex_context
+    from gateway import session_ancillary
+    from gateway.session_authorities import async_owner_scope
+    from gateway.session_contract import SessionRef
+
+    launch, sibling = tmp_path / "launch", tmp_path / "profiles" / "work"
+    launch_codex, sibling_codex = launch / "codex", sibling / "codex"
+    launch_codex.mkdir(parents=True)
+    sibling_codex.mkdir(parents=True)
+    parent = "01a1c4a4-7a29-7011-8493-04445af16d6e"
+    first = "01a1c4a4-7a29-7011-8493-04445af16d6f"
+    second = "01a1c4a4-7a29-7011-8493-04445af16d70"
+    for home, codex, child in ((launch, launch_codex, first), (sibling, sibling_codex, second)):
+        (home / ".env").write_text(f"CODEX_HOME={codex}\n", encoding="utf-8")
+        _, index = _seed_native_route(codex, parent)
+        with closing(sqlite3.connect(index)) as native, native:
+            native.execute("CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT)")
+            native.execute("INSERT INTO thread_spawn_edges VALUES (?, ?)", (parent, child))
+
+    monkeypatch.setenv("HERMES_HOME", str(launch))
+    monkeypatch.setenv("CODEX_HOME", str(launch_codex))
+    monkeypatch.setattr("hermes_constants.get_routing_process_hermes_home", lambda: launch)
+    monkeypatch.setattr(session_ancillary, "authorize", lambda *_a, **_k: None)
+    monkeypatch.setattr("gateway.session_linked_codex.linked_thread_id", lambda *_a: parent)
+    multiplex = set_multiplex_context(True)
+    try:
+        for home, expected in ((launch, first), (sibling, second)):
+            live = SimpleNamespace(source=None, route="history:parent")
+            authority = SimpleNamespace(
+                profile_id=str(home), sessions={"parent": live},
+                persistence=SimpleNamespace(scope=SimpleNamespace(profile_dir=home)),
+                runner=SimpleNamespace(config=SimpleNamespace(multiplex_profiles=True)),
+            )
+            async with async_owner_scope(authority):
+                result = await session_ancillary.read(SimpleNamespace(authority=authority), SessionRef(str(home), "parent"),
+                                                      {"session_id": "parent"}, kind="subagents")
+            assert [row["agent_thread_id"] for row in result["codex_subagents"]] == [expected]
+        assert os.environ["CODEX_HOME"] == str(launch_codex)
+    finally:
+        reset_multiplex_context(multiplex)
 
 
 def test_ordinary_linked_history_reuses_snapshot_and_refreshes_only_the_tail(tmp_path):

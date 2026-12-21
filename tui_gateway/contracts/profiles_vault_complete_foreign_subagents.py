@@ -1040,19 +1040,36 @@ class StoredSubagentSnapshot(Result):
     status: SubagentStatus | None = None
 
 
+class SubagentListParams(SessionParams):
+    """A continuation cursor pages the linked Codex thread's direct-child roster."""
+
+    codex_cursor: str | None = None
+
+
+class CodexSubagentSnapshot(Result):
+    """A native Codex child; its index edge does not establish a lifecycle status."""
+
+    agent_thread_id: str
+    model: str = ""
+    reasoning_effort: str = ""
+
+
 class SubagentListResult(Result):
     """``delegations``: recently failed async delegation tasks for the session (durable store), newest
     first. ``stored``: the session's finished delegate children (durable store), newest first and
-    capped; the live roster stays the single live view of a running child."""
+    capped; the live roster stays the single live view of a running child. ``codex_subagents``
+    names direct native children for a linked thread; continue with ``codex_next_cursor`` until null."""
 
     subagents: list[SubagentSnapshot] = Field(default_factory=list)
     stored: list[StoredSubagentSnapshot] = Field(default_factory=list)
     delegations: list[FailedDelegation] = Field(default_factory=list)
+    codex_subagents: list[CodexSubagentSnapshot] | None = None
+    codex_next_cursor: str | None = None
 
 
-method("subagent.list", params=SessionParams, result=SubagentListResult,
+method("subagent.list", params=SubagentListParams, result=SubagentListResult,
        doc="Live children owned by this session plus its stored delegate children from the profile's "
-           "store (other sessions' children never leak).")
+           "store (other sessions' children never leak). Linked Codex children are paged separately.")
 
 
 class SubagentRosterTask(Result):

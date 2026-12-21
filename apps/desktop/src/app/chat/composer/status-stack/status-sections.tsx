@@ -87,13 +87,28 @@ const hasRunningTodo = (group: StatusGroup) =>
   group.type === 'todo' && group.items.some(item => item.todoStatus === 'in_progress' && item.state === 'running')
 
 function leadingStatusSections(options: StatusSectionsOptions): StatusSectionNode[] {
-  const { billing, codexActivities, controlEntry, freeTierNotice, sessionId, sharedMetricsOffer } = options
+  const {
+    billing,
+    codexActivities,
+    controlEntry,
+    durableId,
+    freeTierNotice,
+    sessionId,
+    sharedMetricsOffer,
+    storedSessionId
+  } = options
   const sections: StatusSectionNode[] = []
 
   if (sessionId && codexActivities.length > 0) {
     sections.push({
       key: 'codex-subagents',
-      node: <CodexSubagentSection activities={codexActivities} sessionId={sessionId} />
+      node: (
+        <CodexSubagentSection
+          activities={codexActivities}
+          ownerStoredSessionId={durableId ?? storedSessionId}
+          sessionId={sessionId}
+        />
+      )
     })
   }
   if (billing && sessionId && billing.sessionId === sessionId) {

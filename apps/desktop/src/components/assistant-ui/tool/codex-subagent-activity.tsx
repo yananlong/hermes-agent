@@ -1,31 +1,34 @@
 'use client'
 
 import { useStore } from '@nanostores/react'
-import { type FC, useMemo } from 'react'
+import { atom, type ReadableAtom } from 'nanostores'
+import { type FC, useEffect, useMemo } from 'react'
 
 import { useSessionView } from '@/app/chat/session-view'
 import { TimelineTimestamp } from '@/components/assistant-ui/thread/timeline-timestamp'
 import { SubagentDestinationControl } from '@/components/assistant-ui/tool/subagent-destination-control'
 import { SCAFFOLD_GLYPH_CLASS, SCAFFOLD_LABEL_CLASS, SCAFFOLD_META_CLASS } from '@/components/chat/scaffold-row'
 import { StatusSection } from '@/components/chat/status-section'
+import { Button } from '@/components/ui/button'
 import { Codicon } from '@/components/ui/codicon'
 import { useI18n } from '@/i18n'
-import {
-  useCodexComposerActivity,
-  useCodexTranscriptActivityHidden
-} from '@/lib/codex-activity-visibility'
+import { useCodexComposerActivity, useCodexTranscriptActivityHidden } from '@/lib/codex-activity-visibility'
 import { codexSubagentActivityFromArgs, type CodexSubagentActivityRow } from '@/lib/codex-subagent-activity'
 import { subagentRouteLabel } from '@/lib/subagent-route'
 import { cn } from '@/lib/utils'
 import { $subagentDestination, setSubagentDestination } from '@/store/subagent-destination'
+import type { SubagentPaneOwner } from '@/store/subagent-pane-owner'
+import { knownOwnerForSession } from '@/store/session-states'
 
 import { codexTraceTitle, openCodexSubagentTrace } from './codex-subagent-panel'
+import { openSubagentPane } from './subagent-panel'
 
-export const CodexSubagentActivity: FC<{ args: unknown; composer?: boolean; timestamp?: number }> = ({
-  args,
-  composer = false,
-  timestamp
-}) => {
+export const CodexSubagentActivity: FC<{
+  args: unknown
+  composer?: boolean
+  panelOwner?: SubagentPaneOwner
+  timestamp?: number
+}> = ({ args, composer = false, panelOwner, timestamp }) => {
   const { t } = useI18n()
   const copy = t.assistant.tool.codexSubagentActivity
   const sessionView = useSessionView()
@@ -35,7 +38,8 @@ export const CodexSubagentActivity: FC<{ args: unknown; composer?: boolean; time
   const activity = useMemo(() => codexSubagentActivityFromArgs(args), [args])
   const destination = useStore($subagentDestination)
   const hiddenByComposer = useCodexTranscriptActivityHidden(runtimeSessionId)
-  const parentSessionId = storedSessionId || runtimeSessionId
+  const owner = panelOwner ?? { runtimeId: runtimeSessionId, storedSessionId: transcriptStoredId || storedSessionId }
+  const parentSessionId = owner.storedSessionId || owner.runtimeId
   const canReadTrace = Boolean(parentSessionId && activity.agentThreadId)
 
   if (!activity.agentThreadId) {
@@ -63,12 +67,12 @@ export const CodexSubagentActivity: FC<{ args: unknown; composer?: boolean; time
 
     openCodexSubagentTrace({
       activity: { ...activity, agentThreadId: activity.agentThreadId },
-      owner: { runtimeId: runtimeSessionId, storedSessionId: transcriptStoredId || storedSessionId },
+      owner,
       title: [codexTraceTitle(copy.traceTitle, status), ...meta].filter(Boolean).join(' · ')
     })
   }
 
-  if (destination === 'panel' || (hiddenByComposer && !composer)) {
+  if (!panelOwner && (destination === 'panel' || (hiddenByComposer && !composer))) {
     return null
   }
 
@@ -108,13 +112,48 @@ export const CodexSubagentActivity: FC<{ args: unknown; composer?: boolean; time
   )
 }
 
-/** Codex activities are transcript rows, not native child records. Project them into the same
- *  composer destination shelf so a Codex-only session has an explicit side-panel route too. */
+function CodexRosterPanel({
+  close,
+  owner,
+  rows
+}: {
+  close: () => void
+  owner: SubagentPaneOwner
+  rows: ReadableAtom<readonly CodexSubagentActivityRow[]>
+}) {
+  const { t } = useI18n()
+  const activities = useStore(rows)
+  const title = t.statusStack.subagents(activities.length)
+
+  return (
+    <section aria-label={title} className="grid min-h-0 content-start gap-2 overflow-y-auto p-3 text-left">
+      <header className="flex items-center justify-between gap-2">
+        <h2 className="text-sm font-semibold">{title}</h2>
+        <Button onClick={close} size="xs" type="button" variant="secondary">
+          {t.common.close}
+        </Button>
+      </header>
+      {activities.map(row => (
+        <CodexSubagentActivity
+          args={row.activity}
+          key={row.activity.agentThreadId}
+          panelOwner={owner}
+          timestamp={row.timestamp}
+        />
+      ))}
+    </section>
+  )
+}
+
+/** The indexed roster is independent of transcript paging. Keep its rows directly readable
+ *  from the composer or the side panel, with individual trace tabs opened on demand. */
 export function CodexSubagentSection({
   activities,
+  ownerStoredSessionId,
   sessionId
 }: {
   activities: readonly CodexSubagentActivityRow[]
+  ownerStoredSessionId?: null | string
   sessionId: string
 }) {
   const { t } = useI18n()
@@ -124,7 +163,23 @@ export function CodexSubagentSection({
   const transcriptStoredId = useStore(sessionView.$transcriptStoredId)
   const runtimeSessionId = useStore(sessionView.$runtimeId)
   const destination = useStore($subagentDestination)
-  const identifiedActivities = activities.filter(row => Boolean(row.activity.agentThreadId))
+  const identifiedActivities = useMemo(
+    () => activities.filter(row => Boolean(row.activity.agentThreadId)),
+    [activities]
+  )
+  const capturedStoredId =
+    ownerStoredSessionId === undefined ? transcriptStoredId || storedSessionId : ownerStoredSessionId
+  const owner = {
+    runtimeId: capturedStoredId ? null : runtimeSessionId || sessionId,
+    storedSessionId: capturedStoredId
+  }
+  const ownerKey = JSON.stringify([
+    owner.runtimeId,
+    owner.storedSessionId,
+    knownOwnerForSession(owner.storedSessionId || owner.runtimeId)
+  ])
+  const panelRows = useMemo(() => atom<readonly CodexSubagentActivityRow[]>([]), [ownerKey])
+  useEffect(() => panelRows.set(identifiedActivities), [identifiedActivities, panelRows])
   useCodexComposerActivity(sessionId, identifiedActivities.length > 0)
   const hasPanelTarget = identifiedActivities.some(row => row.activity.agentThreadId)
 
@@ -133,8 +188,16 @@ export function CodexSubagentSection({
   }
 
   const openPanel = () => {
-    const parentSessionId = storedSessionId || runtimeSessionId || sessionId
-    if (!parentSessionId) {
+    const title = t.statusStack.subagents(identifiedActivities.length)
+    // A durable roster can contain dozens of older children. Open one chooser instead of
+    // mounting a trace tab for each yet-unopened child. Live transcript activity keeps its tabs.
+    if (identifiedActivities.length > 1 && identifiedActivities.some(row => row.indexed || !row.activity.kind)) {
+      openSubagentPane({
+        id: `hermes:subagent:codex-roster:${ownerKey}`,
+        render: close => <CodexRosterPanel close={close} owner={owner} rows={panelRows} />,
+        tabLead: () => <Codicon name="agent" size="0.8125rem" />,
+        title
+      })
       return
     }
 
@@ -151,7 +214,7 @@ export function CodexSubagentSection({
       })
       openCodexSubagentTrace({
         activity: { ...activity, agentThreadId: activity.agentThreadId },
-        owner: { runtimeId: runtimeSessionId || sessionId, storedSessionId: transcriptStoredId || storedSessionId },
+        owner,
         title: [codexTraceTitle(copy.traceTitle, status), meta].filter(Boolean).join(' · ')
       })
     }
@@ -179,6 +242,7 @@ export function CodexSubagentSection({
                 args={row.activity}
                 composer
                 key={`${row.activity.agentThreadId ?? 'thread'}:${index}`}
+                panelOwner={owner}
                 timestamp={row.timestamp}
               />
             ))}

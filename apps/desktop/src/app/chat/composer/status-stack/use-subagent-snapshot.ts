@@ -1,14 +1,79 @@
 import { useStore } from '@nanostores/react'
-import { useCallback, useEffect, useRef } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 
 import { usePaneVisible } from '@/components/pane-shell/pane-visibility'
+import { codexSubagentActivityFromArgs, type CodexSubagentActivity } from '@/lib/codex-subagent-activity'
+import { useStoresSelector } from '@/lib/use-session-slice'
 import { $liveWorkRoster, latestRosterKindAt } from '@/store/live-work-roster'
-import { $gatewayState, $sessions, lineageAliases } from '@/store/session'
-import { knownOwnerForSession, requestForOwnedSession } from '@/store/session-states'
+import {
+  $activeSessionId,
+  $cronSessions,
+  $gatewayState,
+  $messagingSessions,
+  $selectedStoredSessionId,
+  $sessionOwnerHintsVersion,
+  $sessions,
+  $unlistedSessionOwnerRows,
+  lineageAliases
+} from '@/store/session'
+import { $runtimeSessionOwnersVersion } from '@/store/session-runtime-owners'
+import { $sessionStates, $sessionTiles, knownOwnerForSession, requestForOwnedSession } from '@/store/session-states'
 import { $subagentsBySession, reconcileSubagentSnapshot, type SubagentPayload } from '@/store/subagents'
 
 export const rejectUnownedSubagentRequest = async <T>(): Promise<T> => {
   throw new Error('Subagent owner unavailable')
+}
+
+const EMPTY_CODEX_ROSTER: readonly CodexSubagentActivity[] = []
+
+interface SubagentSnapshot {
+  codex_next_cursor?: null | string
+  codex_subagents?: unknown[]
+  delegations?: SubagentPayload[]
+  stored?: SubagentPayload[]
+  subagents: SubagentPayload[]
+}
+
+async function readCodexRoster(
+  sessionId: string,
+  first: SubagentSnapshot,
+  isCurrent: () => boolean
+): Promise<CodexSubagentActivity[] | null> {
+  const activities = new Map<string, CodexSubagentActivity>()
+  const seen = new Set<string>()
+  let snapshot = first
+
+  while (true) {
+    if (snapshot.codex_subagents != null && !Array.isArray(snapshot.codex_subagents)) {
+      throw new Error('Invalid Codex roster page')
+    }
+    for (const value of snapshot.codex_subagents ?? []) {
+      const activity = codexSubagentActivityFromArgs(value)
+      if (activity.agentThreadId) {
+        activities.set(activity.agentThreadId, activity)
+      }
+    }
+    const cursor = snapshot.codex_next_cursor
+    if (cursor == null) {
+      return [...activities.values()]
+    }
+    if (typeof cursor !== 'string' || !cursor || seen.has(cursor)) {
+      throw new Error('Invalid Codex roster cursor')
+    }
+    seen.add(cursor)
+    snapshot = await requestForOwnedSession<SubagentSnapshot>(
+      sessionId,
+      rejectUnownedSubagentRequest,
+      'subagent.list',
+      { session_id: sessionId, codex_cursor: cursor }
+    )
+    if (!isCurrent()) {
+      return null
+    }
+    if (!Array.isArray(snapshot.codex_subagents)) {
+      throw new Error('Incomplete Codex roster page')
+    }
+  }
 }
 
 /** Hydrate even an empty composer; live events remain authoritative over reads.
@@ -18,7 +83,28 @@ export const rejectUnownedSubagentRequest = async <T>(): Promise<T> => {
 export function useSubagentSnapshot(sessionId: string | null, poll = true, storedSessionId: string | null = null) {
   const gatewayState = useStore($gatewayState)
   const paneVisible = usePaneVisible()
+  const owner = useStoresSelector(
+    [
+      $sessionStates,
+      $sessionTiles,
+      $activeSessionId,
+      $selectedStoredSessionId,
+      $sessions,
+      $cronSessions,
+      $messagingSessions,
+      $unlistedSessionOwnerRows,
+      $sessionOwnerHintsVersion,
+      $runtimeSessionOwnersVersion
+    ],
+    () => JSON.stringify(knownOwnerForSession(sessionId)) ?? ''
+  )
   const stateRef = useRef({ failures: 0, gen: 0, pending: false })
+  const [codex, setCodex] = useState<{
+    activities: CodexSubagentActivity[]
+    owner: string
+    sessionId: string
+    storedSessionId: string | null
+  } | null>(null)
 
   const refresh = useCallback(async () => {
     if (!sessionId) {
@@ -34,33 +120,32 @@ export function useSubagentSnapshot(sessionId: string | null, poll = true, store
     const gen = state.gen
     state.pending = true
     const before = $subagentsBySession.get()[sessionId]
-    const owner = JSON.stringify(knownOwnerForSession(sessionId))
+    const isCurrent = () => state.gen === gen && owner === (JSON.stringify(knownOwnerForSession(sessionId)) ?? '')
 
-      try {
-        const snapshot = await requestForOwnedSession<{
-          delegations?: SubagentPayload[]
-          stored?: SubagentPayload[]
-          subagents: SubagentPayload[]
-        }>(sessionId, rejectUnownedSubagentRequest, 'subagent.list', { session_id: sessionId })
+    try {
+      const snapshot = await requestForOwnedSession<SubagentSnapshot>(
+        sessionId,
+        rejectUnownedSubagentRequest,
+        'subagent.list',
+        { session_id: sessionId }
+      )
 
-      if (state.gen === gen) {
-        if (
-          owner === JSON.stringify(knownOwnerForSession(sessionId)) &&
-          before === $subagentsBySession.get()[sessionId] &&
-          Array.isArray(snapshot.subagents)
-        ) {
-          // `stored` is the durable half of the same answer: the finished children the live roster
-          // has forgotten (all of them, after a reload).
-          reconcileSubagentSnapshot(
-            sessionId,
-            snapshot.subagents,
-            snapshot.delegations ?? [],
-            snapshot.stored ?? []
-          )
-        }
-
-        state.failures = 0
+      if (!isCurrent()) {
+        return
       }
+
+      if (before === $subagentsBySession.get()[sessionId] && Array.isArray(snapshot.subagents)) {
+        // `stored` carries the completed native Hermes children the live roster has retired.
+        reconcileSubagentSnapshot(sessionId, snapshot.subagents, snapshot.delegations ?? [], snapshot.stored ?? [])
+      }
+
+      const roster = await readCodexRoster(sessionId, snapshot, isCurrent)
+      if (!roster || !isCurrent()) {
+        return
+      }
+
+      setCodex(roster.length > 0 ? { activities: roster, owner, sessionId, storedSessionId } : null)
+      state.failures = 0
     } catch {
       // Older backends retain their event-fed frame; don't hot-loop a missing RPC.
       if (state.gen === gen) {
@@ -71,7 +156,7 @@ export function useSubagentSnapshot(sessionId: string | null, poll = true, store
         state.pending = false
       }
     }
-  }, [sessionId])
+  }, [owner, sessionId, storedSessionId])
 
   useEffect(() => {
     const state = stateRef.current
@@ -138,4 +223,11 @@ export function useSubagentSnapshot(sessionId: string | null, poll = true, store
 
     return $liveWorkRoster.listen(syncFromRoster)
   }, [paneVisible, poll, refresh, sessionId, storedSessionId])
+
+  return sessionId &&
+    codex?.sessionId === sessionId &&
+    codex.storedSessionId === storedSessionId &&
+    codex.owner === owner
+    ? codex.activities
+    : EMPTY_CODEX_ROSTER
 }
