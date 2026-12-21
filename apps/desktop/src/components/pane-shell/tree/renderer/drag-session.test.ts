@@ -71,6 +71,29 @@ function beginDrag() {
   return { onCommit, onEnd, resolveMove }
 }
 
+function beginPendingDrag(resolve: (x: number, y: number, shift: boolean) => DropHint | null) {
+  const handle = document.createElement('button')
+
+  document.body.appendChild(handle)
+  const resolveMove = vi.fn(resolve)
+  const onCommit = vi.fn()
+  const onEngage = vi.fn()
+  const onTap = vi.fn()
+
+  startDragSession(pointerEvent(handle), {
+    onCommit,
+    onEngage,
+    onTap,
+    resolveMove
+  })
+
+  return { onCommit, onEngage, onTap, resolveMove }
+}
+
+function pointerUp(x: number, y: number) {
+  window.dispatchEvent(new MouseEvent('pointerup', { bubbles: true, clientX: x, clientY: y }))
+}
+
 beforeEach(() => {
   nextFrameId = 0
   activeFrames = new Map()
@@ -181,5 +204,84 @@ describe('drag session animation-frame teardown', () => {
 
     expect(resolveMove).toHaveBeenCalledTimes(resolveCount + 1)
     expect(onCommit).toHaveBeenCalledOnce()
+  })
+})
+
+describe('drag session pointer-up before the first frame', () => {
+  const hintA: DropHint = { ...hint, stack: { before: 'a' } }
+  const hintB: DropHint = { ...hint, stack: { before: 'b' } }
+
+  it('publishes and commits valid release slot B instead of stale move slot A', () => {
+    const { onCommit, resolveMove } = beginPendingDrag(x => (x < 30 ? hintA : hintB))
+    const hintSet = vi.spyOn($dropHint, 'set')
+
+    move(20, 10)
+    const orphaned = nextFrameId
+    pointerUp(50, 10)
+    runFrame(orphaned)
+
+    expect(resolveMove).toHaveBeenCalledOnce()
+    expect(resolveMove).toHaveBeenLastCalledWith(50, 10, false)
+    expect(hintSet.mock.calls.map(([value]) => value)).toEqual([hintB, null])
+    expect(onCommit).toHaveBeenCalledOnce()
+    expect(onCommit).toHaveBeenCalledWith(hintB)
+  })
+
+  it('resolves a valid-to-deny release as null without publishing or committing the stale valid slot', () => {
+    const { onCommit, resolveMove } = beginPendingDrag(x => (x < 30 ? hintA : null))
+    const hintSet = vi.spyOn($dropHint, 'set')
+
+    move(20, 10)
+    const orphaned = nextFrameId
+    pointerUp(80, 10)
+    runFrame(orphaned)
+
+    expect(resolveMove).toHaveBeenCalledOnce()
+    expect(resolveMove).toHaveBeenLastCalledWith(80, 10, false)
+    expect(hintSet.mock.calls.map(([value]) => value)).toEqual([null])
+    expect(onCommit).toHaveBeenCalledOnce()
+    expect(onCommit).toHaveBeenCalledWith(null)
+  })
+
+  it('keeps a crossed-then-sub-threshold release as one tap without engagement or commit', () => {
+    const { onCommit, onEngage, onTap, resolveMove } = beginPendingDrag(() => hintA)
+    const hintSet = vi.spyOn($dropHint, 'set')
+
+    move(20, 0)
+    const orphaned = nextFrameId
+    pointerUp(2, 0)
+    runFrame(orphaned)
+
+    expect(onTap).toHaveBeenCalledOnce()
+    expect(onEngage).not.toHaveBeenCalled()
+    expect(resolveMove).not.toHaveBeenCalled()
+    expect(onCommit).not.toHaveBeenCalled()
+    expect(hintSet.mock.calls.map(([value]) => value)).toEqual([null])
+  })
+
+  it('control: no pointermove still produces exactly one ordinary tap and no pending work', () => {
+    const { onCommit, onEngage, onTap, resolveMove } = beginPendingDrag(() => hintA)
+
+    pointerUp(0, 0)
+
+    expect(onTap).toHaveBeenCalledOnce()
+    expect(onEngage).not.toHaveBeenCalled()
+    expect(resolveMove).not.toHaveBeenCalled()
+    expect(onCommit).not.toHaveBeenCalled()
+    expect(nextFrameId).toBe(0)
+  })
+
+  it('control: an existing sub-threshold pending move still produces exactly one ordinary tap', () => {
+    const { onCommit, onEngage, onTap, resolveMove } = beginPendingDrag(() => hintA)
+
+    move(2, 0)
+    const orphaned = nextFrameId
+    pointerUp(3, 0)
+    runFrame(orphaned)
+
+    expect(onTap).toHaveBeenCalledOnce()
+    expect(onEngage).not.toHaveBeenCalled()
+    expect(resolveMove).not.toHaveBeenCalled()
+    expect(onCommit).not.toHaveBeenCalled()
   })
 })

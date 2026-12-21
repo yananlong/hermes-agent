@@ -43,6 +43,9 @@ const TOOLS_STRIP: Box = { bottom: 36, left: 800, right: 1100, top: 0 }
 
 // Positive values model horizontal scrolling that moves tab content right.
 let toolsScrollOffset = 0
+let manualAnimationFrames = false
+let nextAnimationFrameId = 0
+let animationFrames = new Map<number, FrameRequestCallback>()
 
 function domRect(box: Box): DOMRect {
   return {
@@ -135,11 +138,23 @@ beforeAll(() => {
   stubMenuDomApis()
   vi.stubGlobal('CSS', { ...globalThis.CSS, escape: (value: string) => value })
   vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
+    if (manualAnimationFrames) {
+      const id = ++nextAnimationFrameId
+
+      animationFrames.set(id, cb)
+
+      return id
+    }
+
     queueMicrotask(() => cb(0))
 
     return 1
   })
-  vi.stubGlobal('cancelAnimationFrame', () => undefined)
+  vi.stubGlobal('cancelAnimationFrame', (id: number) => {
+    if (manualAnimationFrames) {
+      animationFrames.delete(id)
+    }
+  })
   Element.prototype.hasPointerCapture ??= () => false
   Element.prototype.setPointerCapture ??= () => undefined
   Element.prototype.releasePointerCapture ??= () => undefined
@@ -147,6 +162,9 @@ beforeAll(() => {
 
 beforeEach(() => {
   toolsScrollOffset = 0
+  manualAnimationFrames = false
+  nextAnimationFrameId = 0
+  animationFrames.clear()
   $dropHint.set(null)
   $treeDragging.set(null)
   $tabSelection.set(null)
@@ -183,6 +201,8 @@ beforeEach(() => {
 
 afterEach(() => {
   fireEvent.pointerCancel(window, { pointerId: 1 })
+  manualAnimationFrames = false
+  animationFrames.clear()
   cleanup()
   disposers.splice(0).forEach(dispose => dispose())
   $layoutTree.set(null)
@@ -605,5 +625,55 @@ describe('generic pane strip geometry after horizontal scroll', () => {
     } finally {
       fireEvent.pointerCancel(window, { pointerId: 1 })
     }
+  })
+})
+
+describe('full React pointer-up before the first animation frame', () => {
+  function beginPreFrameFilesDrag() {
+    mountTree(['files', 'notes', 'browser'])
+    const hintSet = vi.spyOn($dropHint, 'set')
+    const start = tab('tools', 'files')!
+    const box = tabBox(TOOLS, 0)
+
+    manualAnimationFrames = true
+    fireEvent.pointerDown(start, {
+      button: 0,
+      clientX: box.left + 40,
+      clientY: box.top + 14,
+      pointerId: 1,
+      pointerType: 'mouse'
+    })
+    fireEvent.pointerMove(window, { clientX: 1000, clientY: 22, pointerId: 1, pointerType: 'mouse' })
+
+    expect(animationFrames.size).toBe(1)
+    expect(start.hasAttribute('data-drag-moving')).toBe(false)
+
+    return { hintSet }
+  }
+
+  function release(x: number, y: number) {
+    fireEvent.pointerUp(window, { clientX: x, clientY: y, pointerId: 1, pointerType: 'mouse' })
+  }
+
+  it('publishes and commits valid release slot B instead of stale move slot A', () => {
+    const { hintSet } = beginPreFrameFilesDrag()
+
+    release(1080, 22)
+
+    const published = hintSet.mock.calls.map(([value]) => value).filter(value => value !== null)
+
+    expect(published).toEqual([expect.objectContaining({ groupId: 'tools', stack: { before: null } })])
+    expect(findGroup($layoutTree.get()!, 'tools')?.panes).toEqual(['notes', 'browser', 'files'])
+  })
+
+  it('does not publish or commit the stale valid slot when release is over a deny area', () => {
+    const { hintSet } = beginPreFrameFilesDrag()
+
+    release(1300, 700)
+
+    const published = hintSet.mock.calls.map(([value]) => value).filter(value => value !== null)
+
+    expect(published).toEqual([])
+    expect(findGroup($layoutTree.get()!, 'tools')?.panes).toEqual(['files', 'notes', 'browser'])
   })
 })
