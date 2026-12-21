@@ -17,6 +17,7 @@ import {
 import { endReplyPause, markReplyPaused } from '@/store/paused-replies'
 import { $activeGatewayProfile } from '@/store/profile'
 import { clearAllPrompts, hasBlockingPromptRequest, setApprovalRequest } from '@/store/prompts'
+import { setReactionsEnabled } from '@/store/reactions-enabled'
 import { $connection, setGatewayState, setSessionsLoading } from '@/store/session'
 import { clearAllSessionStates } from '@/store/session-states'
 
@@ -433,5 +434,150 @@ describe('real ChatBar keyboard mapping', () => {
     expect(onSubmit).not.toHaveBeenCalled()
     expect(onCancel).not.toHaveBeenCalled()
     expect(getQueuedPrompts('stored-keys')).toEqual([])
+  })
+
+  describe('highlighted completion Enter routing', () => {
+    const emojiData = [{ emoji: '😄', hexcode: '1F604', label: 'grinning face with smiling eyes', tags: ['smile'] }]
+    const emojiCodes = { '1F604': ['smile'] }
+
+    beforeEach(() => {
+      setReactionsEnabled(true)
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: RequestInfo | URL) => {
+          const url = String(input)
+
+          return new Response(JSON.stringify(url.includes('shortcodes') ? emojiCodes : emojiData), {
+            headers: { 'content-type': 'application/json' }
+          })
+        })
+      )
+    })
+
+    afterEach(() => {
+      setReactionsEnabled(false)
+      vi.unstubAllGlobals()
+    })
+
+    async function openCompletion(editor: HTMLElement, explicit = true) {
+      await type(editor, ':smi')
+      await act(async () => {
+        fireEvent.keyUp(editor, { key: 'i' })
+      })
+      await vi.waitFor(() => expect(editor.ownerDocument.querySelector('[role="listbox"] button')).not.toBeNull(), {
+        timeout: 10_000
+      })
+
+      if (explicit) {
+        await act(async () => {
+          fireEvent.keyDown(editor, { key: 'ArrowDown' })
+        })
+        await settle(50)
+        expect(editor.ownerDocument.querySelector('[data-highlighted]')).not.toBeNull()
+      }
+    }
+
+    it.each([{ ctrlKey: true }, { metaKey: true }])(
+      'modified Enter sends the typed draft instead of an explicitly highlighted completion: %o',
+      async modifier => {
+        const { editor, onCancel, onSteer, onSubmit } = mount()
+        await openCompletion(editor)
+
+        const event = await pressKey(editor, modifier)
+
+        expect(event.defaultPrevented).toBe(true)
+        expect(onSubmit).toHaveBeenCalledTimes(1)
+        expect(onSubmit.mock.calls[0]?.[0]).toBe(':smi')
+        expect(onSteer).not.toHaveBeenCalled()
+        expect(onCancel).not.toHaveBeenCalled()
+        expect(composerPlainText(editor)).not.toContain('😄')
+      }
+    )
+
+    it.each([{ ctrlKey: true }, { metaKey: true }])(
+      'busy modified Enter steers the typed draft instead of accepting an explicit completion: %o',
+      async modifier => {
+        const { editor, onCancel, onSteer, onSubmit } = mount({ busy: true })
+        await openCompletion(editor)
+
+        const event = await pressKey(editor, modifier)
+
+        expect(event.defaultPrevented).toBe(true)
+        expect(onSteer).toHaveBeenCalledTimes(1)
+        expect(onSteer).toHaveBeenCalledWith(':smi', 'steer')
+        expect(onSubmit).not.toHaveBeenCalled()
+        expect(onCancel).not.toHaveBeenCalled()
+        expect(composerPlainText(editor)).not.toContain('😄')
+      }
+    )
+
+    it.each([{ ctrlKey: true }, { metaKey: true }])(
+      'busy modified Shift+Enter queues the typed draft instead of accepting an explicit completion: %o',
+      async modifier => {
+        const { editor, onCancel, onSteer, onSubmit } = mount({ busy: true })
+        await openCompletion(editor)
+
+        const event = await pressKey(editor, { ...modifier, shiftKey: true })
+
+        expect(event.defaultPrevented).toBe(true)
+        expect(onSubmit).toHaveBeenCalledTimes(1)
+        expect(onSubmit.mock.calls[0]?.[0]).toBe(':smi')
+        expect(onSubmit.mock.calls[0]?.[1]?.fromQueue).toBe(true)
+        expect(onSteer).not.toHaveBeenCalled()
+        expect(onCancel).not.toHaveBeenCalled()
+        expect(composerPlainText(editor)).not.toContain('😄')
+      }
+    )
+
+    it.each([{ shiftKey: false }, { shiftKey: true }])(
+      'control: Enter and Shift+Enter still insert a newline over an explicit completion: %o',
+      async init => {
+        const { editor, onCancel, onSteer, onSubmit } = mount({ busy: true })
+        await openCompletion(editor)
+
+        const event = await pressKey(editor, init, { browserNewline: true })
+
+        expect(event.defaultPrevented).toBe(true)
+        expect(composerPlainText(editor)).toBe(':smi\n')
+        expect(onSubmit).not.toHaveBeenCalled()
+        expect(onSteer).not.toHaveBeenCalled()
+        expect(onCancel).not.toHaveBeenCalled()
+        expect(getQueuedPrompts('stored-keys')).toEqual([])
+      }
+    )
+
+    it('control: an implicit completion highlight does not change modified Enter steering', async () => {
+      const { editor, onCancel, onSteer, onSubmit } = mount({ busy: true })
+      await openCompletion(editor, false)
+
+      await pressKey(editor, { ctrlKey: true })
+
+      expect(onSteer).toHaveBeenCalledTimes(1)
+      expect(onSteer).toHaveBeenCalledWith(':smi', 'steer')
+      expect(onSubmit).not.toHaveBeenCalled()
+      expect(onCancel).not.toHaveBeenCalled()
+    })
+
+    it('control: interrupt form submission keeps redirect mode while the chord steers', async () => {
+      const connection = {
+        connectionId: 'local-keys',
+        mode: 'remote',
+        wsUrl: 'wss://keys.example/api/ws'
+      } as HermesConnection
+      $connection.set(connection)
+      $busyInputConfig.set({ connection, mode: 'interrupt', owner: JSON.stringify(['local-keys', 'default']) })
+      const { editor, onCancel, onSteer, onSubmit, rendered } = mount({ busy: true })
+      await type(editor, 'click redirect')
+      const form = rendered.container.querySelector('form')
+
+      expect(form).not.toBeNull()
+      await act(async () => {
+        fireEvent.submit(form!)
+      })
+
+      await vi.waitFor(() => expect(onSteer).toHaveBeenCalledWith('click redirect', 'interrupt'))
+      expect(onSubmit).not.toHaveBeenCalled()
+      expect(onCancel).not.toHaveBeenCalled()
+    })
   })
 })

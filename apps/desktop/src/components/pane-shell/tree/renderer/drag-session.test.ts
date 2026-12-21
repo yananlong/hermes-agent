@@ -285,3 +285,21 @@ describe('drag session pointer-up before the first frame', () => {
     expect(onCommit).not.toHaveBeenCalled()
   })
 })
+
+describe('drag session pointer-up after a processed sub-threshold move', () => {
+  it('engages and commits at the far release geometry', () => {
+    const { onCommit, onEngage, onTap, resolveMove } = beginPendingDrag(() => hint)
+
+    move(2, 0)
+    runFrame(nextFrameId)
+    expect(resolveMove).not.toHaveBeenCalled()
+
+    pointerUp(50, 0)
+
+    expect(onEngage).toHaveBeenCalledOnce()
+    expect(resolveMove).toHaveBeenLastCalledWith(50, 0, false)
+    expect(onCommit).toHaveBeenCalledOnce()
+    expect(onCommit).toHaveBeenCalledWith(hint)
+    expect(onTap).not.toHaveBeenCalled()
+  })
+})

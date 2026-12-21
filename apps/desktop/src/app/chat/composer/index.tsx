@@ -1120,23 +1120,18 @@ export function ChatBar({
         return
       }
 
-      // Accepting a completion: a no-arg command commits its directive chip,
-      // an arg-taking command expands to its options step, and an arg option
-      // commits the full `/cmd arg` chip. Space/Enter resolve the pick so a
-      // leftover highlight does not replace a typed command; Tab still takes
-      // the highlight.
-      // Bare Enter belongs to the editor, even while a completion is open.
-      // A modified Enter only takes an explicitly arrowed row; otherwise it
-      // continues to the send/steer/queue mapping below with the typed text.
+      // Every Enter variant bypasses completion acceptance: bare/Shift+Enter
+      // inserts a newline, while Cmd/Ctrl+Enter reaches the send/steer/queue
+      // mapping below with the typed draft.
       const accept =
+        event.key !== 'Enter' &&
         acceptsTriggerCompletion({
           activeExplicit: triggerActiveExplicit,
           freeTextArgStage: slashFreeTextArgStage,
           key: event.key,
           kind: trigger.kind,
           query: trigger.query
-        }) &&
-        (event.key !== 'Enter' || ((event.metaKey || event.ctrlKey) && triggerActiveExplicit))
+        })
 
       if (accept) {
         const itemTexts = triggerItems.map(item => {

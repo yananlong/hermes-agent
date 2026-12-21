@@ -247,10 +247,18 @@ function ComposerPrimaryAction({
   }
 
   const label = showStop ? t.composer.stop : sendLabel
-  const shortcutAction = showStop ? 'composer.cancel' : busy && busyAction === 'queue' ? 'composer.queue' : 'composer.send'
+  const interruptChord = !showStop && busy && busyAction === 'interrupt'
+  const shortcutAction = showStop
+    ? 'composer.cancel'
+    : busy && busyAction === 'queue'
+      ? 'composer.queue'
+      : interruptChord
+        ? 'composer.steer'
+        : 'composer.send'
+  const shortcutLabel = interruptChord ? undefined : label
 
   return (
-    <Tip label={<TipKeybindLabel actionId={shortcutAction} text={label} />} placement="control">
+    <Tip label={<TipKeybindLabel actionId={shortcutAction} text={shortcutLabel} />} placement="control">
       <Button
         aria-label={label}
         className={redesigned ? 'composer-send-label' : PRIMARY_ICON_BTN}

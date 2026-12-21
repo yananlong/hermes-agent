@@ -677,3 +677,36 @@ describe('full React pointer-up before the first animation frame', () => {
     expect(findGroup($layoutTree.get()!, 'tools')?.panes).toEqual(['files', 'notes', 'browser'])
   })
 })
+
+describe('full React pointer-up after a processed sub-threshold move', () => {
+  it('engages and commits at the far release geometry', () => {
+    mountTree(['files', 'notes', 'browser'])
+    const hintSet = vi.spyOn($dropHint, 'set')
+    const start = tab('tools', 'files')!
+    const box = tabBox(TOOLS, 0)
+
+    manualAnimationFrames = true
+    fireEvent.pointerDown(start, {
+      button: 0,
+      clientX: box.left + 40,
+      clientY: box.top + 14,
+      pointerId: 1,
+      pointerType: 'mouse'
+    })
+    fireEvent.pointerMove(window, { clientX: 850, clientY: 22, pointerId: 1, pointerType: 'mouse' })
+
+    expect(animationFrames.size).toBe(1)
+    const frame = [...animationFrames.keys()][0]
+    const callback = animationFrames.get(frame)!
+    animationFrames.delete(frame)
+    act(() => callback(0))
+    expect(start.hasAttribute('data-drag-moving')).toBe(false)
+
+    fireEvent.pointerUp(window, { clientX: 1080, clientY: 22, pointerId: 1, pointerType: 'mouse' })
+
+    const published = hintSet.mock.calls.map(([value]) => value).filter(value => value !== null)
+
+    expect(published).toEqual([expect.objectContaining({ groupId: 'tools', stack: { before: null } })])
+    expect(findGroup($layoutTree.get()!, 'tools')?.panes).toEqual(['notes', 'browser', 'files'])
+  })
+})

@@ -448,7 +448,7 @@ export function startDragSession(e: ReactPointerEvent<HTMLElement>, spec: DragSe
       return
     }
 
-    if (pending || engaged) {
+    if (lastPoint || engaged) {
       lastPoint = { shift: ev.shiftKey, x: ev.clientX, y: ev.clientY }
       pending = lastPoint
     }

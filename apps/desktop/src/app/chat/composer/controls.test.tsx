@@ -148,6 +148,20 @@ describe('ComposerControls shortcut tooltips', () => {
     await expectShortcutTooltip('Steer the current run', 'Ctrl+↵')
   })
 
+  it('keeps Redirect as the interrupt click label while its modified chord tooltip steers', async () => {
+    renderControls({ busy: true, busyAction: 'interrupt' })
+    const button = screen.getByRole('button', { name: 'Redirect the current run' })
+
+    expect(button.getAttribute('type')).toBe('submit')
+    fireEvent.pointerMove(button, { pointerType: 'mouse' })
+    const tooltip = await screen.findByRole('tooltip')
+
+    expect(tooltip.textContent).toContain('Steer the running turn')
+    expect(tooltip.textContent).toContain('Ctrl+↵')
+    expect(tooltip.textContent).not.toContain('Redirect the current run')
+    expect(tooltip.textContent).not.toContain('Send message')
+  })
+
   // A reply paused for its continuation holds a send in the queue, even while the
   // backend restarts and the composer is otherwise disabled.
   it('keeps Send usable while disabled when a send would be held for a paused reply', () => {
