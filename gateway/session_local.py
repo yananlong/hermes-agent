@@ -614,20 +614,31 @@ def service_tier_fast(authority, ref, tier: str) -> bool:
     return bool(_resolve_session_effort_fields(authority, live, agent, policy, tier_override=tier).get('fast'))
 
 
+def _linked_codex_info(store, row):
+    """Project Codex-owned settings verbatim for a linked pointer."""
+    thread_id = row.model_config.get('codex_thread_id')
+    from hermes_cli.codex_linked_threads import read_codex_thread_route
+    from agent.fast_mode import STATIC_TIERS, parse_service_tier
+
+    route = read_codex_thread_route(thread_id, profile_home=store.scope.profile_dir)
+    tier = parse_service_tier(route.tier) or ''
+    return {'model': route.model or row.model, 'provider': 'openai-codex',
+            'reasoning_effort': route.effort, 'reasoning_effort_wire': route.effort,
+            'service_tier': tier, 'fast': tier in STATIC_TIERS}
+
+
 def local_session_info(authority, ref):
     live = authority.sessions[ref.session_id]
     agent = authority.agent(ref)
     from gateway.session_authorities import served_profile_name
     from gateway.session_policy import policy_for_source
     policy = policy_for_source(authority.runner, live.source)
-    if live.source is None:  # a history mount: what its stored row says
-        source = authority_persistence(authority).sessions.get(ref.session_id).source
-    else:
-        source = policy.source if policy else live.source.platform.value
+    store = authority_persistence(authority)
+    row = _stored_info_row(authority, store, ref, live)
+    linked = row is not None and row.model_config.get('codex_linked_thread') is True
+    source = (row.source if row is not None else None) if live.source is None else (
+        policy.source if policy else live.source.platform.value)
     info = {'source': source,
-            'model': (getattr(agent, 'model', policy.current_model(authority) if policy else None) if agent is not None
-                      else _lazy_model(authority, policy)),
-            'provider': _session_provider(authority, agent, policy),
             'lazy': agent is None,
             'profile_id': authority.profile_id, 'desktop_protocol': CANONICAL_GATEWAY_PROTOCOL,
             # Main's TUI labels a named profile's composer (``alpha ❯``) from this field.
@@ -639,16 +650,22 @@ def local_session_info(authority, ref):
                 or 'local'} if policy else {}),
             # An ACP session's edit approval policy: every attached surface reads the same one.
             **({'edit_approval_policy': policy.edit_approval_policy} if policy and policy.source == 'acp' else {})}
-    peek = getattr(authority.runner, '_peek_session_state', None)
-    state = peek(live.route) if peek is not None else None
-    override = state.conversation.reasoning_override if state is not None else None  # a typed /reasoning
-    info.update(_resolve_session_effort_fields(
-        authority, live, agent, policy, model=info['model'], reasoning_override=override,
-    ))
-    from gateway.session_state import SERVICE_TIER_UNSET
-    pin = state.conversation.service_tier_override if state is not None else SERVICE_TIER_UNSET
-    if pin is not SERVICE_TIER_UNSET:  # a session /fast is the next turn's tier, over the agent's or policy's
-        info.update(service_tier=pin or '', fast=service_tier_fast(authority, ref, pin or ''))
+    if linked:
+        info.update(_linked_codex_info(store, row))
+    else:
+        info.update(model=(getattr(agent, 'model', policy.current_model(authority) if policy else None)
+                           if agent is not None else _lazy_model(authority, policy)),
+                    provider=_session_provider(authority, agent, policy))
+        peek = getattr(authority.runner, '_peek_session_state', None)
+        state = peek(live.route) if peek is not None else None
+        override = state.conversation.reasoning_override if state is not None else None  # a typed /reasoning
+        info.update(_resolve_session_effort_fields(
+            authority, live, agent, policy, model=info['model'], reasoning_override=override,
+        ))
+        from gateway.session_state import SERVICE_TIER_UNSET
+        pin = state.conversation.service_tier_override if state is not None else SERVICE_TIER_UNSET
+        if pin is not SERVICE_TIER_UNSET:  # a session /fast is the next turn's tier, over the agent's or policy's
+            info.update(service_tier=pin or '', fast=service_tier_fast(authority, ref, pin or ''))
     if policy:
         # The creation request the route was frozen with (secrets already extracted), so a
         # resuming client can tell "same flags again" from a real override attempt.
@@ -661,7 +678,7 @@ def local_session_info(authority, ref):
         notices = (project_plugins_warning(policy), NOT_LOCAL_WARNING if policy.client_env_remote else None)
         if warning := ' '.join(filter(None, notices)):
             info['config_warning'] = warning
-    info.update(_classic_cli_fields(authority, ref, live, agent, policy))
+    info.update(_classic_cli_fields(authority, row, live, agent, policy, linked=linked))
     # The owning profile's approvals.mode: a profile setting every chat of the profile shows, and the
     # field a re-publish carries when the mode changes (``session_approval_mode``).
     from gateway.session_approval_mode import profile_approval_mode
@@ -671,29 +688,35 @@ def local_session_info(authority, ref):
     return info
 
 
-def _classic_cli_fields(authority, ref, live, agent, policy):
+def _stored_info_row(authority, store, ref, live):
+    from contextlib import suppress
+    from gateway.session_local_recovery import stored_transcript_target
+
+    stored_id = ref.session_id
+    with suppress(Exception):
+        stored_id = stored_transcript_target(authority, ref, live) or stored_id
+    with suppress(Exception):
+        return store.sessions.get(stored_id)
+    return None
+
+
+def _classic_cli_fields(authority, row, live, agent, policy, *, linked=False):
     """What main's HermesCLI read off itself for /status, the status bar and the exit summary: the
     stored title, archived flag, and times, the session's yolo, api_mode, the loaded tool count and a
     masked credential hint (never the key). Lazy sessions report what is known without building an
     agent. ``archived`` is a JSON boolean (``bool(row.get("archived"))``), never SQLite ``1``:
     Desktop's hidden Bot Chat probe uses ``archived === true``."""
     import contextlib
-    stored_id, store = ref.session_id, authority_persistence(authority)
-    with contextlib.suppress(Exception):
-        stored_id = store.bindings.receipt(ref.session_id).entry['session_id'] or stored_id
-    row = None
-    with contextlib.suppress(Exception):
-        row = store.sessions.get(stored_id)
     yolo = bool(policy is not None and getattr(policy, 'yolo', False))
     with contextlib.suppress(Exception):
         from approval.gate import is_session_yolo_enabled
         yolo = yolo or is_session_yolo_enabled(live.route)
-    api_mode = getattr(agent, 'api_mode', None) if agent is not None else None
+    api_mode = 'codex_app_server' if linked else getattr(agent, 'api_mode', None)
     if api_mode is None and policy is not None:
         with contextlib.suppress(Exception):
             api_mode = (policy.effective(authority, secrets=False)[0].get('model') or {}).get('api_mode')
     hint = None
-    if agent is not None and getattr(agent, 'api_key', None):
+    if not linked and getattr(agent, 'api_key', None):
         from agent.redact import mask_secret
         hint = mask_secret(str(agent.api_key))
     tools = getattr(agent, 'tools', None) if agent is not None else None

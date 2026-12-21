@@ -6,7 +6,10 @@ a durable pointer; opening a history page never resumes or changes the thread.
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+import json
+import sqlite3
+from contextlib import closing, contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID
 
@@ -84,6 +87,102 @@ def resolve_codex_home(profile_home=None) -> Path:
     if not codex_home.is_dir():
         raise ValueError("The owning profile's Codex home is unavailable")
     return codex_home
+
+
+@dataclass(frozen=True)
+class CodexThreadRoute:
+    model: str = ""
+    effort: str = ""
+    tier: str = ""
+
+
+# A rollout can be hundreds of MB. Read a bounded tail and parse only native routing records.
+_ROUTE_TAIL_BYTES = 8 * 1024 * 1024
+_NATIVE_ROUTE_TOKEN_CHARS = 256
+
+
+def _route_token(value) -> str:
+    if isinstance(value, str) and len(value) <= _NATIVE_ROUTE_TOKEN_CHARS and value.isprintable():
+        return value.strip()
+    return ""
+
+
+def _rollout_thread_route(path: Path, thread_id: str, indexed: CodexThreadRoute) -> CodexThreadRoute:
+    with path.open("rb") as rollout:
+        # The index supplies the path. Verify the rollout too before accepting a turn_context,
+        # since that record carries a turn identity but no owning thread ID.
+        first = rollout.readline(256 * 1024)
+        if not first.endswith(b"\n"):
+            return indexed
+        metadata = json.loads(first)
+        if (metadata.get("type") != "session_meta"
+                or metadata.get("payload", {}).get("id") != thread_id):
+            return indexed
+        end = rollout.seek(0, 2)
+        start = max(0, end - _ROUTE_TAIL_BYTES)
+        rollout.seek(start)
+        lines = rollout.read(end - start).split(b"\n")
+    # Ignore the possibly truncated first record and any record still being appended.
+    recent = None
+    for line in reversed(lines[bool(start):-1]):
+        if b'"thread_settings_applied"' not in line and b'"turn_context"' not in line:
+            continue
+        entry = json.loads(line)
+        payload = entry.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        if entry.get("type") == "turn_context" and recent is None:
+            recent = CodexThreadRoute(_route_token(payload.get("model")),
+                                      _route_token(payload.get("effort")),
+                                      _route_token(payload.get("service_tier")))
+        elif (entry.get("type") == "event_msg" and payload.get("type") == "thread_settings_applied"
+              and payload.get("thread_id") == thread_id):
+            settings = payload.get("thread_settings")
+            if not isinstance(settings, dict):
+                continue
+            route = CodexThreadRoute(_route_token(settings.get("model")),
+                                     _route_token(settings.get("reasoning_effort")),
+                                     _route_token(settings.get("service_tier")))
+            return _combine_rollout_route(recent, route, indexed)
+    return _combine_rollout_route(recent, CodexThreadRoute(), indexed)
+
+
+def _combine_rollout_route(recent, settings: CodexThreadRoute, indexed: CodexThreadRoute) -> CodexThreadRoute:
+    if recent is None:
+        return CodexThreadRoute(settings.model or indexed.model, settings.effort or indexed.effort, settings.tier)
+    # A newer context can record a different model or effort. In that case the older settings
+    # cannot attest to the tier of the newer turn.
+    same_model = not recent.model or not settings.model or recent.model == settings.model
+    same_effort = not recent.effort or not settings.effort or recent.effort == settings.effort
+    return CodexThreadRoute(recent.model or settings.model or indexed.model,
+                            recent.effort or settings.effort or indexed.effort,
+                            recent.tier or (settings.tier if same_model and same_effort else ""))
+
+
+def read_codex_thread_route(thread_id: str, *, profile_home: Path) -> CodexThreadRoute:
+    """Read the linked thread's native route without opening a Codex session or reading a history page."""
+    indexed = CodexThreadRoute()
+    try:
+        thread_id = _thread_id(thread_id)
+        codex_home = resolve_codex_home(profile_home)
+        state = (codex_home / "state_5.sqlite").resolve(strict=True)
+        if state.parent != codex_home or not state.is_file():
+            return indexed
+        with closing(sqlite3.connect(f"{state.as_uri()}?mode=ro", uri=True, timeout=0.05)) as db:
+            row = db.execute("SELECT rollout_path, model, reasoning_effort FROM threads WHERE id = ?",
+                             (thread_id,)).fetchone()
+        if row is None:
+            return indexed
+        rollout_path, model, effort = row
+        indexed = CodexThreadRoute(_route_token(model), _route_token(effort))
+        rollout = Path(rollout_path).resolve(strict=True)
+        relative = rollout.relative_to(codex_home)
+        if relative.parts and relative.parts[0] in {"sessions", "archived_sessions"} and rollout.is_file():
+            return _rollout_thread_route(rollout, thread_id, indexed)
+    except (OSError, RuntimeError, ValueError, sqlite3.Error, AttributeError, TypeError):
+        # Older clients and unavailable native stores may have no readable route metadata.
+        pass
+    return indexed
 
 
 @contextmanager

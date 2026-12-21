@@ -1,10 +1,16 @@
 """Canonical owner reads and edits treat linked Codex history as native state."""
 
+from contextlib import closing
+from dataclasses import replace
+import json
+import sqlite3
+from types import SimpleNamespace
+
 import pytest
 
 from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_read import session_row, transcript_rows
-from types import SimpleNamespace
+from tests.fixtures.storage_seed import seed_session
 
 from tests.gateway.test_session_mutation_model_busy import _owner
 
@@ -16,6 +22,89 @@ def _linked(db, session_id):
         "codex_linked_thread": True,
         "codex_thread_id": "01a1c4a4-7a29-7011-8493-04445af16d6e",
     })
+
+
+def _seed_native_route(codex_home, thread_id):
+    rollout = codex_home / "sessions" / f"rollout-{thread_id}.jsonl"
+    rollout.parent.mkdir(parents=True)
+    records = [
+        {"type": "session_meta", "payload": {"id": thread_id}},
+        {"type": "turn_context", "payload": {"model": "gpt-6.1-terra", "effort": "max"}},
+        {"type": "event_msg", "payload": {
+            "type": "thread_settings_applied", "thread_id": thread_id,
+            "thread_settings": {"model": "gpt-6.2-sol", "reasoning_effort": "high", "service_tier": "priority"},
+        }},
+        {"type": "turn_context", "payload": {"model": "gpt-6.2-sol", "effort": "high"}},
+        {"type": "response_item", "payload": {"type": "message", "content": "private native transcript"}},
+    ]
+    rollout.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+    index = codex_home / "state_5.sqlite"
+    with closing(sqlite3.connect(index)) as db, db:
+        db.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, model TEXT, reasoning_effort TEXT)")
+        db.execute("INSERT INTO threads VALUES (?, ?, ?, ?)",
+                   (thread_id, str(rollout), "gpt-6.1-terra", "max"))
+    return rollout, index
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("history_only", [False, True])
+async def test_linked_route_info_uses_its_native_model_effort_and_fast_tier(tmp_path, monkeypatch, history_only):
+    from gateway.session_contract import SessionRef
+    from gateway.session_linked_codex import linked_thread_id
+
+    store, db, authority, owner, ref = _owner(tmp_path, monkeypatch, None)
+    if history_only:
+        session_id = seed_session(db, "read-only-linked", "cron", model="gpt-6.1-terra")
+        ref = SessionRef(authority.profile_id, session_id)
+        owner.actor = replace(owner.actor, capabilities=owner.actor.capabilities | {"session:operator"})
+    else:
+        db.sessions.update_model(ref.session_id, "gpt-6.1-terra")
+        authority.runner._cached_agent_for = lambda _route: SimpleNamespace(
+            model="gpt-6.1-terra", provider="openai-codex", api_mode="codex_app_server",
+            reasoning_config={"effort": "max"}, service_tier="",
+        )
+        authority.runner._peek_session_state = lambda _route: SimpleNamespace(conversation=SimpleNamespace(
+            reasoning_override={"effort": "max"}, service_tier_override="",
+        ))
+    _linked(db, ref.session_id)
+    codex_home = tmp_path / "native-codex"
+    monkeypatch.setenv("HERMES_HOME", str(db.scope.profile_dir))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    rollout, index = _seed_native_route(codex_home, linked_thread_id(db, ref.session_id))
+
+    expected = {"model": "gpt-6.2-sol", "reasoning_effort": "high", "reasoning_effort_wire": "high",
+                "provider": "openai-codex", "service_tier": "priority", "fast": True}
+    try:
+        resumed = await owner.dispatch({"id": 1, "method": "session.resume",
+                                        "params": {"session_id": ref.session_id, "omit_messages": True}})
+        assert "result" in resumed, resumed
+        assert resumed["result"]["linked_codex"] is True
+        assert resumed["result"]["messages"] == []
+        info = resumed["result"]["info"]
+        assert {key: info[key] for key in expected} == expected
+        assert "private native transcript" not in str(resumed)
+        assert session_row(db, ref.session_id)["model"] == "gpt-6.1-terra"
+
+        # An older rollout may record model/effort only, even when the prior settings were Fast.
+        with rollout.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps({"type": "turn_context", "payload": {
+                "model": "gpt-6.2-sol", "effort": "low"}}) + "\n")
+        refreshed = await owner.dispatch({"id": 2, "method": "session.info", "params": {"session_id": ref.session_id}})
+        assert "result" in refreshed, refreshed
+        info = refreshed["result"]
+        assert (info["model"], info["reasoning_effort"], info["reasoning_effort_wire"],
+                info["service_tier"], info["fast"]) == ("gpt-6.2-sol", "low", "low", "", False)
+
+        # An unavailable native store leaves only the old native pointer's model label.
+        index.unlink()
+        unavailable = await owner.dispatch({"id": 3, "method": "session.info", "params": {"session_id": ref.session_id}})
+        assert "result" in unavailable, unavailable
+        info = unavailable["result"]
+        assert (info["model"], info["reasoning_effort"], info["reasoning_effort_wire"],
+                info["service_tier"], info["fast"]) == ("gpt-6.1-terra", "", "", "", False)
+    finally:
+        await owner.close()
+        store.close_all_db_handles()
 
 
 def test_ordinary_linked_history_reuses_snapshot_and_refreshes_only_the_tail(tmp_path):
