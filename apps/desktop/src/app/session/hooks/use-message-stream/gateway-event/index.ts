@@ -17,10 +17,12 @@ import { isSessionGone } from '@/store/session-gone-latch'
 import { noteSessionEvent } from '@/store/session-states'
 import { setSessionDraftingTool } from '@/store/tool-drafting'
 
+import { handleCorrectionEvent } from './correction'
 import { handleDeferredPickEvent } from './deferred-pick'
 import { handleDesktopBridgeEvent } from './desktop-bridge'
 import { handleFreeTierEvent } from './free-tier'
 import { handleInputRequestEvent } from './input-requests'
+import { recordStreamedItems } from './library-items'
 import { handleLifecycleEvent } from './lifecycle'
 import { handleMessageStreamEvent } from './message-stream'
 import { handleOnboardingEvent } from './onboarding'
@@ -93,6 +95,9 @@ const HANDLERS: GatewayEventHandler[] = [
   handleSessionUpdatedEvent,
   handleControlEvent,
   handleMessageStreamEvent,
+  // The authority's journaled `correction` fanout: a mid-turn steer/redirect another viewer
+  // accepted paints here, at the same boundary the submitter's own row took.
+  handleCorrectionEvent,
   handleToolProgressEvent,
   handleToolEvent,
   handleInputRequestEvent,
@@ -110,6 +115,20 @@ function gatewayEventOccurredAt(payload: GatewayEventPayload | undefined): numbe
     : Date.now() / 1000
 }
 
+/** The fence key for a routed event: one claimed execution per (source, session). */
+function executionAuthorityKey(event: GatewayEvent, sessionId: null | string): string {
+  return `${registryBackendScopeKey(event.connectionId ?? null, event.profile ?? null)}\u0000${sessionId}`
+}
+
+/** The execution this view has admitted for a routed session, when it has seen one. */
+function admittedAuthority(
+  authorities: ExecutionAuthorities,
+  event: GatewayEvent,
+  sessionId: null | string
+): ReturnType<ExecutionAuthorities['get']> {
+  return sessionId ? authorities.get(executionAuthorityKey(event, sessionId)) : undefined
+}
+
 /** Fence the event against the session's claimed execution. Returns false
  *  when a stamped late frame must be dropped; an accepted newer owner
  *  start/snapshot retires the previous execution's interrupted latch. */
@@ -119,7 +138,7 @@ function admitExecutionEvent(
   sessionId: null | string,
   deps: GatewayEventDeps
 ): boolean {
-  const authorityKey = `${registryBackendScopeKey(event.connectionId ?? null, event.profile ?? null)}\u0000${sessionId}`
+  const authorityKey = executionAuthorityKey(event, sessionId)
 
   const previousAuthority = authorities.get(authorityKey)
 
@@ -292,6 +311,7 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
       }
 
       const ctx: GatewayEventContext = {
+        authority: admittedAuthority(executionAuthorities.current, event, sessionId),
         deps,
         event,
         payload,
@@ -316,6 +336,7 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
         if (sessionId) {
           noteSessionEvent(sessionId)
           retireTurnToolProgress(event.type, sessionId)
+          recordStreamedItems(ctx)
         }
       }
     },

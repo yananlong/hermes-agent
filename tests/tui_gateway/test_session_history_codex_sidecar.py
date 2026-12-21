@@ -58,16 +58,20 @@ def test_session_history_preserves_codex_message_items(tmp_path, monkeypatch):
 
 
 def test_session_history_keeps_linked_codex_tool_calls_results_and_reasoning():
+    assistant_row_id = "codex:" + "a" * 64
+    tool_row_id = "codex:" + "b" * 64
     call = {"id": "codex_mcp__messaging__send_message_m1", "type": "function",
             "function": {"name": "mcp.messaging.send_message",
                          "arguments": '{"body": "fixture", "to": "fixture@example.invalid"}'}}
     native_history = [
         {"role": "user", "content": "Send the fixture message."},
         {"role": "assistant", "content": None, "codex_native": True,
+         "codex_native_row_id": assistant_row_id,
          "reasoning": "The recipient is the fixture address.",
          "tool_calls": [call]},
         {"role": "tool", "tool_call_id": call["id"], "tool_name": call["function"]["name"],
-         "codex_native": True, "content": "{\"delivered\": true}"},
+         "codex_native": True, "codex_native_row_id": tool_row_id,
+         "content": "{\"delivered\": true}"},
         {"role": "assistant", "content": "The fixture message was sent.",
          "reasoning": "The tool returned a successful result."},
         {"role": "assistant", "content": None, "codex_native": True, "tool_calls": [
@@ -81,10 +85,12 @@ def test_session_history_keeps_linked_codex_tool_calls_results_and_reasoning():
     messages = server._history_to_messages(native_history)
 
     assert messages[1]["tool_calls"] == [call]
+    assert messages[1]["codex_native_row_id"] == assistant_row_id
     assert messages[1]["reasoning"] == "The recipient is the fixture address."
     assert messages[2]["name"] == "mcp.messaging.send_message"
     assert messages[2]["content"] == "{\"delivered\": true}"
     assert messages[2]["tool_call_id"] == call["id"]
+    assert messages[2]["codex_native_row_id"] == tool_row_id
     assert messages[3]["reasoning"] == "The tool returned a successful result."
     assert messages[4]["tool_calls"][0]["id"] == "codex_exec_second"
     assert messages[5]["name"] == "exec_command"
@@ -92,8 +98,10 @@ def test_session_history_keeps_linked_codex_tool_calls_results_and_reasoning():
 
     ordinary = server._history_to_messages([
         {"role": "assistant", "content": None, "tool_calls": [call]},
-        {"role": "tool", "tool_call_id": call["id"], "content": "ordinary result"},
+        {"role": "tool", "tool_call_id": call["id"], "content": "ordinary result",
+         "codex_native_row_id": tool_row_id},
     ])
     assert len(ordinary) == 1
     assert ordinary[0]["role"] == "tool"
     assert "content" not in ordinary[0]
+    assert "codex_native_row_id" not in ordinary[0]

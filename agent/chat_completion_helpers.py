@@ -10,7 +10,6 @@ forwarders. Symbols tests patch on ``run_agent`` (``cleanup_vm`` /
 from __future__ import annotations
 
 import contextlib
-import contextvars
 import json
 import logging
 import math
@@ -20,6 +19,7 @@ import sys
 import threading
 import time
 import hermes_time
+from hermes_scope import carry as _context_thread_target
 import uuid
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -31,16 +31,18 @@ from agent.error_classifier import (
     FailoverReason, PROVIDER_STREAM_EMPTY_FRAME_ERROR_CODE, PROVIDER_STREAM_NON_JSON_ERROR_CODE,
     _extract_status_code)
 from agent.sdk_transform_bypass import bypass_chat_sdk_request_transform
-from agent.errors import EmptyStreamError
+from agent.errors import EmptyStreamError, StreamResetError
 from agent.chat_completion_local import _streams_llamacpp, stale_giveup
 from agent.chat_completion_headers import _chat_completion_capturing_headers
 from agent.chat_completion_stream_monitor import StreamingWaitMonitor, StreamLifetimeExceeded
 from agent.transports.chat_completions import is_router_timeout_shim, router_timeout_shim_may_follow
 from agent.fast_mode import effective_request_overrides
+from agent.reasoning_effort import clamp_config_to_levels
 from agent.turn_context import substitute_api_content
-from agent.gemini_urls import is_native_gemini_base_url
+from agent.request_compat import apply_stream_policy, request_compat_inputs, resolve_request_compat
 # Never fingerprint a remote endpoint: Ollama-compat routes misidentify and 401 without a key (#89863).
 from agent.model_metadata import is_local_endpoint
+from agent.audio_eviction_policy import prepare_audio_for_route
 from agent.process_transport import waits_like_local
 from session_rules.turns import flatten_message_text
 from agent.message_metadata import PERSISTENCE_ONLY_MESSAGE_FIELDS, append_message, data_use_requirement, stamp_message_timestamp
@@ -50,9 +52,14 @@ from agent.message_sanitization import (
 )
 from agent.reasoning_summaries import (append_streamed_reasoning_detail, redact_reasoning_fields,
     separate_glued_reasoning_blocks, streamed_reasoning_detail_text)
+from agent.stream_chunk_metrics import estimate_chunk_bytes as _estimate_chunk_bytes
+from agent.stream_reset import reset_chat_stream_attempt, stream_reset_from_delta
 from agent.local_prompt_progress import prompt_progress, with_prompt_progress
 from agent.repetition_guard import RunawayStreamWatch, is_repetition_dominated
 from agent.stream_single_writer import claim_stream_writer, stream_writer_is_current
+from agent.codex_persistent_turn import apply_codex_persistent_turn
+from agent.codex_responses_adapter import classify_responses_route, downgrade_persistent_reasoning_for_toolless_request
+from agent.stream_diag import api_timed_open, api_timing_mark, note_first_output, note_refusal
 from terminal_backends.lifecycle import is_persistent_env
 from utils import base_url_host_matches, base_url_hostname, env_float, env_int
 from session_rules.turns import _IMAGE_PART_TYPES
@@ -67,12 +74,6 @@ _PROVIDER_STREAM_ERROR_TEXT_LIMIT = 4096
 # outer retry loop (up to ~3 attempts x backoff, well under 60s) so an outage doesn't
 # double traffic every attempt, while later turns re-arm automatically.
 _STREAM_5XX_PROBE_WINDOW_S = 60.0
-
-
-def _context_thread_target(callback):
-    """Bind a no-argument thread target to the caller's ContextVars."""
-    context = contextvars.copy_context()
-    return lambda: context.run(callback)
 
 
 def _join_worker_for_relay_teardown(worker, *, label: str) -> None:
@@ -163,10 +164,9 @@ def _json_object_from_text(text: str) -> Optional[dict]:
 def _parse_provider_sse_events(text: str) -> list[dict]:
     """Parse provider text that looks like Server-Sent Events."""
     events: list[dict] = []
-    current = {"event": None, "data": [], "comments": [], "fields": {}}
+    current: dict[str, Any] = {"event": None, "data": [], "comments": [], "fields": {}}
 
     def _flush_current():
-        nonlocal current
         if any(current.values()):
             status_candidates = list(current["comments"]) + [
                 current["fields"][key]
@@ -181,7 +181,7 @@ def _parse_provider_sse_events(text: str) -> list[dict]:
                 "status_code": next(
                     (s for s in map(_status_code_from_value, status_candidates) if s is not None), None),
             })
-        current = {"event": None, "data": [], "comments": [], "fields": {}}
+        current.update(event=None, data=[], comments=[], fields={})
 
     for raw_line in (text or "").splitlines():
         line = raw_line.rstrip("\r")
@@ -415,7 +415,6 @@ def estimate_request_context_tokens(api_payload: Any) -> int:
 
 
 def _is_openai_codex_backend(agent) -> bool:
-    from agent.codex_responses_adapter import classify_responses_route
     return classify_responses_route(agent).is_codex_backend
 
 
@@ -490,47 +489,21 @@ def _prompt_cache_scope_for_agent(agent) -> str | None:
 
 
 def _merge_nous_portal_messages_extra_body(agent, anthropic_kwargs: dict, api_messages: list) -> dict:
-    """The Nous profile body on the Messages wire, which the profile hook never reaches; never
-    ``provider_preferences`` (OpenAI-wire routing the Portal 400s on)."""
+    """The Nous profile body on the Messages wire (the profile hook never reaches it); no ``provider_preferences`` (Portal 400s)."""
     if getattr(agent, "provider", None) not in {"nous", "nous-portal", "nousresearch"}:
         return anthropic_kwargs
+    data_use = data_use_requirement(api_messages)
     try:
         from providers import get_provider_profile
         nous_profile = get_provider_profile("nous")
         if nous_profile is not None:
             anthropic_kwargs.setdefault("extra_body", {}).update(nous_profile.build_extra_body(
-                session_id=getattr(agent, "session_id", None), data_use=data_use_requirement(api_messages)))
+                session_id=getattr(agent, "session_id", None), data_use=data_use))
     except Exception as exc:
+        if data_use:
+            raise
         logger.debug("Nous Portal extra_body merge failed: %s", exc)
     return anthropic_kwargs
-
-
-def _estimate_chunk_bytes(chunk: Any) -> int:
-    """Cheap per-chunk size estimate for the stream diagnostic counters: delta
-    string lengths plus a framing floor (~3x cheaper than ``len(repr(chunk))``
-    in the agent's hottest loop). Unknown shapes just keep the floor."""
-    size = 40  # SSE/JSON framing floor per chunk
-
-    def _add(obj, *attrs):
-        nonlocal size
-        for attr in attrs:
-            v = getattr(obj, attr, None)
-            if isinstance(v, str):
-                size += len(v)
-
-    with contextlib.suppress(Exception):
-        choices = getattr(chunk, "choices", None)
-        if choices:
-            delta = getattr(choices[0], "delta", None)
-            if delta is not None:
-                _add(delta, "content", "reasoning_content", "reasoning")
-                for tc in getattr(delta, "tool_calls", None) or ():
-                    fn = getattr(tc, "function", None)
-                    if fn is not None:
-                        _add(fn, "arguments", "name")
-        else:
-            _add(getattr(chunk, "delta", None), "text", "partial_json")
-    return size
 
 
 # ── Cross-turn stale-call circuit breaker (#58962) ─────────────────────
@@ -1292,16 +1265,15 @@ def _reasoning_config_for_wire(agent):
     cfg = agent.reasoning_config
     ephemeral_off = _consume_ephemeral_reasoning_off(agent)
     if getattr(agent, "_reasoning_effort_rejected", False):
-        # The route rejected the configured reasoning LEVEL itself (#100536: ``reasoning.effort:
-        # max`` on an enabled config). Omit the reasoning fields until the route changes —
-        # the route default — as the auxiliary ladder does; resending would 400 identically.
+        # The route rejected the configured LEVEL itself (#100536: ``reasoning.effort: max``). Omit the
+        # reasoning fields until the route changes (route default), as the auxiliary ladder does.
         agent._wire_reasoning_config = None
         return None
     if cfg is None:
-        # Unset effort: the profile's default (custom/OpenAI-compatible: medium) rather than the
-        # route's own, recorded below as what went out so a rejection of it lands in the branch above.
+        # Unset effort: the profile's default (custom: medium), recorded below as what went out.
         from agent.reasoning_params import unset_reasoning_default
         cfg = unset_reasoning_default(agent)
+    cfg = clamp_config_to_levels(cfg, getattr(agent, "_reasoning_effort_levels", None))  # #164122
     if getattr(agent, "_reasoning_disable_rejected", False):
         # The route rejects disables. Resend exactly what the session has
         # been sending — the user's own config — so the retry lands on the
@@ -1384,23 +1356,18 @@ def _build_anthropic_kwargs(agent, api_messages, tools_for_api, reasoning_config
 
 def _build_bedrock_kwargs(agent, api_messages, tools_for_api, reasoning_config):
     ephemeral_out = _consume_ephemeral_max_output(agent)  # one-shot truncation-retry cap, as on every other wire
-    return agent._get_transport().build_kwargs(model=agent.model, messages=api_messages, tools=tools_for_api,
+    return agent._get_transport().build_kwargs(model=agent.model, messages=prepare_audio_for_route(agent, api_messages), tools=tools_for_api,
         max_tokens=ephemeral_out if ephemeral_out is not None else agent.max_tokens, region=getattr(agent, "_bedrock_region", None)
         or "us-east-1", guardrail_config=getattr(agent, "_bedrock_guardrail_config", None), reasoning_config=reasoning_config)
 
 
 def _build_codex_kwargs(agent, api_messages, tools_for_api, reasoning_config, request_overrides, cache_scope_id):
-    from agent.codex_responses_adapter import classify_responses_route
     from agent.native_compaction import native_compaction_context_management
     is_codex_backend, is_xai_responses, endpoint = classify_responses_route(agent)
-    # Native server-side compaction (gpt-5.6 on direct OpenAI / ChatGPT Codex routes
-    # only) — None on every other route/model, leaving the request unchanged.
     context_management = native_compaction_context_management(agent, is_codex_backend=is_codex_backend,
         is_xai_responses=is_xai_responses, endpoint=endpoint)
-    # xAI's /responses endpoint 400s on ``pattern``/``format`` schema keywords and on
-    # ``enum`` values containing ``/`` — strip them (#27197). Deep-copy first: the
-    # sanitizers mutate in place and tools_for_api aliases agent.tools (#27907).
-    if is_xai_responses:
+    # xAI's /responses 400s on ``pattern``/``format`` keywords and ``enum`` values containing ``/`` (#27197).
+    if is_xai_responses:  # Copy first: tools_for_api aliases agent.tools (#27907).
         try:
             import copy as _copy
             from tools.schema_sanitizer import strip_pattern_and_format, strip_slash_enum
@@ -1410,18 +1377,17 @@ def _build_codex_kwargs(agent, api_messages, tools_for_api, reasoning_config, re
         except Exception as exc:
             logger.warning("%s⚠️ Failed to sanitize tool schemas for xAI: %s", getattr(agent, "log_prefix", ""), exc)
     ephemeral_out = _consume_ephemeral_max_output(agent)
-    return agent._get_transport().build_kwargs(model=agent.model,
+    kwargs = agent._get_transport().build_kwargs(model=agent.model,
         messages=agent._prepare_messages_for_non_vision_model(api_messages), tools=tools_for_api,
         reasoning_config=reasoning_config, session_id=getattr(agent, "session_id", None),
-        cache_scope_id=cache_scope_id, base_url=agent.base_url,
+        cache_scope_id=cache_scope_id, base_url=agent.base_url, provider=getattr(agent, "provider", None),
         max_tokens=ephemeral_out if ephemeral_out is not None else agent.max_tokens,
         timeout=agent._resolved_api_call_timeout(), request_overrides=request_overrides,
-        provider=getattr(agent, "provider", None),
         is_codex_backend=is_codex_backend, is_xai_responses=is_xai_responses,
         profile_reasoning=agent._endpoint_reasoning_payload() if endpoint.profile_reasoning else None,
         replay_encrypted_reasoning=bool(getattr(agent, "_codex_reasoning_replay_enabled", True)),
         context_management=context_management, text_verbosity=getattr(agent, "text_verbosity", None))
-
+    return apply_codex_persistent_turn(kwargs, agent)
 
 
 def _build_chat_completions_kwargs(agent, api_messages, tools_for_api, reasoning_config, request_overrides, cache_scope_id):
@@ -1447,7 +1413,8 @@ def _build_chat_completions_kwargs(agent, api_messages, tools_for_api, reasoning
     api_messages = shape_wire_carriers(api_messages, model=agent.model, base_url=agent.base_url, scope=agent)
     # Strip image parts for non-vision models on BOTH paths (registered
     # providers with profiles used to bypass it).
-    _common = dict(model=agent.model, messages=agent._prepare_messages_for_non_vision_model(api_messages),
+    compat = resolve_request_compat(**request_compat_inputs(agent, profile=_profile))
+    _common = dict(request_compat=compat, model=agent.model, messages=agent._prepare_messages_for_non_vision_model(api_messages),
         tools=tools_for_api, base_url=agent.base_url, timeout=agent._resolved_api_call_timeout(),
         max_tokens=agent.max_tokens, ephemeral_max_output_tokens=_ephemeral_out,
         max_tokens_param_fn=agent._max_tokens_param, reasoning_config=reasoning_config,
@@ -2096,8 +2063,7 @@ def _iteration_summary_api_messages(agent, messages: list) -> list:
     # Safe on the shallow row copies: the strip rebinds the row's ``content``, never the
     # nested list shared with history.
     strip_images_for_rejecting_model(agent, api_messages)
-    # Thinking-only assistant turns 400 on Anthropic-family providers; _thinking_prefill must
-    # survive until here so the drop pass recognizes stubs after reasoning is stripped.
+    # Thinking-only assistant turns 400 on Anthropic-family providers; _thinking_prefill must survive until here.
     api_messages = agent._drop_thinking_only_and_merge_users(api_messages)
     for api_msg in api_messages:  # underscore scaffolding: the transport's sweeper is bypassed here
         if isinstance(api_msg, dict):
@@ -2144,12 +2110,13 @@ def _summary_text(agent, response, **normalize_kwargs) -> str:
 
 def _codex_summary_attempt(agent, api_messages: list, api_request_id: str):
     def _attempt(retry_count: int) -> str:
-        codex_kwargs = agent._build_api_kwargs(api_messages)
-        # The transport emits these three as one block (transports/codex.py build_kwargs);
-        # strict Responses backends 400 on tool_choice/parallel_tool_calls without tools.
-        codex_kwargs.pop("tools", None)
-        codex_kwargs.pop("tool_choice", None)
-        codex_kwargs.pop("parallel_tool_calls", None)
+        from agent.transports.video_read import frames_only
+        with frames_only():  # no tools below, so no video_read: videos go as their frames groups
+            codex_kwargs = agent._build_api_kwargs(api_messages)
+        # One block in transports/codex.py build_kwargs; strict backends 400 on tool_choice without tools.
+        for key in ("tools", "tool_choice", "parallel_tool_calls"):
+            codex_kwargs.pop(key, None)
+        downgrade_persistent_reasoning_for_toolless_request(codex_kwargs)
         # Route through the same seam as normal Codex turns: a direct _run_codex_stream
         # bypasses the stale/TTFB watchdogs, interrupt handling and client cleanup, so an
         # unattended cron summary could wedge forever (#70943).
@@ -2160,7 +2127,7 @@ def _codex_summary_attempt(agent, api_messages: list, api_request_id: str):
 def _anthropic_summary_attempt(agent, api_messages: list, api_request_id: str):
     def _attempt(retry_count: int) -> str:
         ant_kw = agent._get_transport().build_kwargs(
-            model=agent.model, messages=api_messages, tools=None, max_tokens=agent.max_tokens,
+            model=agent.model, messages=prepare_audio_for_route(agent, api_messages), tools=None, max_tokens=agent.max_tokens,
             reasoning_config=agent.reasoning_config, is_oauth=agent._is_anthropic_oauth,
             preserve_dots=agent._anthropic_preserve_dots(), base_url=getattr(agent, "_anthropic_base_url", None))
         ant_kw = _merge_nous_portal_messages_extra_body(agent, ant_kw, api_messages)
@@ -2384,10 +2351,10 @@ def _relay_stream_identity(agent, name_default: str) -> dict:
 
 
 def _relay_stream_metadata(agent, api_mode: str) -> dict:
-    call_role = ("delegated" if getattr(agent, "is_subagent", False)
-                 else "fallback" if int(getattr(agent, "_fallback_index", 0) or 0) > 0 else "primary")
+    from agent import relay_llm
+
     return {"api_mode": api_mode, "api_request_id": getattr(agent, "_current_api_request_id", None),
-        "call_role": call_role}
+        "call_role": relay_llm.model_call_role(agent)}
 
 
 def _stream_final_text(response) -> str:
@@ -2487,7 +2454,7 @@ class _BedrockStream:
         return _on
 
     def _open_stream(self, next_api_kwargs: dict[str, Any]):
-        return _bedrock_converse_call(dict(next_api_kwargs), stream=True, on_stream_denied=self._fall_back_to_converse)
+        return api_timed_open(self.agent, _bedrock_converse_call, dict(next_api_kwargs), stream=True, on_stream_denied=self._fall_back_to_converse)
 
     def _fall_back_to_converse(self, client, final_kwargs: dict, exc: Exception):
         # InvokeModel-only IAM policies cannot stream; fall back inside the same Relay
@@ -2519,6 +2486,7 @@ class _BedrockStream:
 
             def _stamp_event() -> None:
                 self.last_event = time.time()
+                api_timing_mark(agent, "first_chunk")
 
             try:
                 from agent.plugin_stream_hooks import has_reasoning_stream_observer_hooks
@@ -2547,6 +2515,7 @@ class _BedrockStream:
                     raise
                 streamed_response = None
             self.result["response"] = stream.final_response or streamed_response
+            note_refusal(agent, response=self.result["response"])  # Converse guardrail / content filter
         except Exception as e:
             self.result["error"] = e
         finally:
@@ -2626,7 +2595,7 @@ class _StreamingCall(StreamingWaitMonitor):
         self.api_kwargs = api_kwargs
         self.on_first_delta = on_first_delta
         self.worker = None  # request thread; None in inline mode
-        self.result = {"response": None, "error": None, "partial_tool_names": []}
+        self.result: dict[str, Any] = {"response": None, "error": None, "partial_tool_names": []}
         self.clients = _RequestClientRegistry(agent)
         # Request-local cancel flag: the worker recognizes its own interrupt
         # force-close (RemoteProtocolError) and exits instead of retrying (#6600).
@@ -2636,12 +2605,12 @@ class _StreamingCall(StreamingWaitMonitor):
         self.provider_tool_in_flight = {"yes": False}
         # Last REAL chunk; the monitor detects SSE-ping-only connections with it.
         self.last_chunk_time = {"t": time.time()}
-        self.prompt_progress = {"progress": None, "t": 0.0}  # latest llama-server prompt progress
+        self.prompt_progress: dict[str, Any] = {"progress": None, "t": 0.0}  # latest llama-server prompt progress
         # Shared by the socket read timeout (``_stream_timeouts``) and the stale
         # detector (``_resolve_stale_timeout``); None until resolved.
         self._stream_stale_timeout = None
         self.stream_attempt_lock = threading.Lock()
-        self.stream_attempt_state = {"current": 0, "cancelled": set(), "discarded_chunks": 0, "discarded_bytes": 0}
+        self.stream_attempt_state: dict[str, Any] = {"current": 0, "cancelled": set(), "discarded_chunks": 0, "discarded_bytes": 0}
         self._stale_counted_attempts: set[int] = set()  # breaker counts each attempt once
         self.managed_stream_holder = {"stream": None}
         # Per-attempt: single-writer token, request-local client, raw HTTP response (chat wire).
@@ -2681,6 +2650,11 @@ class _StreamingCall(StreamingWaitMonitor):
     def _set_managed_stream(self, stream: Any) -> Any:
         self.managed_stream_holder["stream"] = stream
         return stream
+
+    def _track_moa_stream(self, stream: Any) -> None:
+        """MoA turns interrupt the managed stream; Relay alone closes the provider stream."""
+        if self.agent.provider == "moa":
+            self.clients.set_stream_handle(stream)
 
     def _close_managed_stream(self) -> None:
         close = getattr(self.managed_stream_holder.pop("stream", None), "close", None)
@@ -2745,9 +2719,7 @@ class _StreamingCall(StreamingWaitMonitor):
         self.deltas_were_sent["yes"] = True
 
     def _visible_text_delivered(self) -> bool:
-        """True when visible assistant text actually reached a stream consumer this attempt
-        (``_fire_stream_delta`` records only scrubbed, delivered text; ``deltas_were_sent``
-        flips on any content delta, including whitespace/think-only ones nobody saw)."""
+        """Visible (scrubbed, delivered) assistant text reached a consumer; ``deltas_were_sent`` counts any delta."""
         return bool((getattr(self.agent, "_current_streamed_assistant_text", "") or "").strip())
 
     def _emit_reasoning(self, text: str) -> None:
@@ -2767,8 +2739,7 @@ class _StreamingCall(StreamingWaitMonitor):
             self._quiet(lambda: (self.agent.stream_delta_callback(text), self.agent._record_streamed_assistant_text(text)))
 
     def _new_diag(self) -> dict:
-        diag = self.agent._stream_diag_init()
-        self.clients.diag = diag
+        diag = self.clients.diag = self.agent._stream_diag_init()
         return diag
 
     def _count_chunk(self, diag, chunk) -> None:
@@ -2779,6 +2750,7 @@ class _StreamingCall(StreamingWaitMonitor):
             diag["chunks"] = int(diag.get("chunks", 0)) + 1
             if diag.get("first_chunk_at") is None:
                 diag["first_chunk_at"] = self.last_chunk_time["t"]
+                api_timing_mark(self.agent, "first_chunk")
             # Delta-length estimate: ~3x cheaper than repr() per chunk.
             diag["bytes"] = int(diag.get("bytes", 0)) + _estimate_chunk_bytes(chunk)
 
@@ -2805,9 +2777,9 @@ class _StreamingCall(StreamingWaitMonitor):
             diag["serving_provider"] = upstream_provider.strip()[:64]  # attribute a mid-stream drop (#90216)
         return model_name, response_id, upstream_provider
 
-    @staticmethod
-    def _mark_finish_seen(diag, finish_reason) -> None:
-        """Record that this attempt saw a terminal finish/stop reason (#102766)."""
+    def _mark_finish_seen(self, diag, finish_reason) -> None:
+        """Record that this attempt saw a terminal finish/stop reason (#102766); a refusal stop counts as output."""
+        note_refusal(self.agent, stop_reason=finish_reason)
         if finish_reason and isinstance(diag, dict) and not diag.get("finish_reason_seen"):
             diag["finish_reason_seen"] = True
 
@@ -2861,18 +2833,14 @@ class _StreamingCall(StreamingWaitMonitor):
         return usage, finish_reason
 
     def _open_chat_stream(self, stream_kwargs: dict[str, Any]):
-        # Native Gemini rejects OpenAI's usage-streaming extension; so do strict endpoints that
-        # already 4xx'd on it on this route (``_stream_options_unsupported``, #9705; see route_verdicts).
-        if not is_native_gemini_base_url(self.agent.base_url) and not getattr(self.agent, "_stream_options_unsupported", False):
-            stream_kwargs["stream_options"] = {"include_usage": True}
+        apply_stream_policy(stream_kwargs, self.agent)
         request_client = self._attempt_request_client = self.clients.set_client(
             self.agent._create_request_openai_client(reason="chat_completion_stream_request", api_kwargs=stream_kwargs))
         self.last_chunk_time["t"] = time.time()
         self.agent._touch_activity("waiting for provider response (streaming)")
-        # #93650: as above — the streaming path carries the same bulk
-        # messages/tools payload and pays the same client-side walk.
+        # #93650: as above — the streaming path carries the same bulk messages/tools payload.
         stream_kwargs = bypass_chat_sdk_request_transform(stream_kwargs, request_client)
-        return request_client.chat.completions.create(**stream_kwargs)
+        return api_timed_open(self.agent, request_client.chat.completions.create, **stream_kwargs)
 
     def _chat_stream_created(self, raw_stream: Any) -> None:
         response = self._attempt_stream_response = getattr(raw_stream, "response", None)
@@ -2994,9 +2962,7 @@ class _StreamingCall(StreamingWaitMonitor):
             accept_chunk=lambda chunk: self._accept_chat_chunk(stream_attempt_id, chunk),
             completed_response_predicate=lambda value: hasattr(value, "choices"),
             metadata=_relay_stream_metadata(self.agent, "chat_completions"), defer_logical_completion=True))
-        if self.agent.provider == "moa":
-            # Hermes interrupts the managed stream; Relay alone closes the provider stream.
-            self.clients.set_stream_handle(stream)
+        self._track_moa_stream(stream)
 
         def _close_half_read_stream(reason: str) -> None:
             # A half-read SSE response stays checked out of the httpx pool and the finally
@@ -3034,6 +3000,23 @@ class _StreamingCall(StreamingWaitMonitor):
             self._mark_finish_seen(_diag, finish_reason)
             if hasattr(chunk, "usage") and chunk.usage:
                 usage_obj = chunk.usage
+
+            # A provider may withdraw this attempt before restating it (versioned stream reset).
+            # Discard everything the withdrawn attempt contributed; a tool call already emitted
+            # cannot be withdrawn or re-executed, so that is a hard protocol error.
+            if (reset := stream_reset_from_delta(delta)) is not None:
+                reset_chat_stream_attempt(
+                    reset, tool_calls_present=bool(tool_calls_acc),
+                    content_parts=content_parts, reasoning_parts=reasoning_parts,
+                    refusal_parts=refusal_parts, reasoning_details=reasoning_details,
+                    detail_display_parts=detail_display_parts, pending_text_parts=pending_text_parts,
+                )
+                content_watch, reasoning_watch = RunawayStreamWatch(), RunawayStreamWatch()
+                detail_watch = RunawayStreamWatch()
+                usage_obj = None  # a withdrawn attempt's usage must not be billed
+                self.agent._fire_stream_reset(
+                    message_id=reset["messageId"] or "", scopes=reset["scopes"])
+                continue
 
             reasoning_text = getattr(delta, "reasoning_content", None) or getattr(delta, "reasoning", None)
             # Same ``model_extra`` fallback as the non-streaming path: a reasoning-only stream
@@ -3077,13 +3060,13 @@ class _StreamingCall(StreamingWaitMonitor):
                 if reasoning_watch.feed(reasoning_text) or detail_watch.feed(detail_text):
                     runaway = "reasoning"
                     break
-            # Not routed to the live display: the transport promotes a sole-payload
-            # refusal to content + ``content_filter`` and the loop surfaces it terminally.
+            # Not live-displayed: the transport promotes a sole-payload refusal to content + content_filter.
             delta_refusal = getattr(delta, "refusal", None)
             if delta_refusal is None and isinstance(getattr(delta, "model_extra", None), dict):
                 delta_refusal = delta.model_extra.get("refusal")
             if isinstance(delta_refusal, str) and delta_refusal:
                 refusal_parts.append(delta_refusal)
+                note_first_output(self.agent, "refusal")
 
             # Text (list-of-blocks deltas flattened once); possible echoed SSE is
             # buffered until it can be judged.
@@ -3319,9 +3302,8 @@ class _StreamingCall(StreamingWaitMonitor):
         def _open_anthropic_stream(next_api_kwargs: dict[str, Any]):
             final_kwargs = dict(next_api_kwargs)
             sanitize_anthropic_kwargs(final_kwargs, log_prefix=getattr(self.agent, "log_prefix", ""))
-            manager = request_client.messages.stream(**final_kwargs)
-            _stream_context["manager"] = manager
-            return normalize_stream_usage(manager.__enter__())
+            manager = _stream_context["manager"] = request_client.messages.stream(**final_kwargs)
+            return normalize_stream_usage(api_timed_open(self.agent, manager.__enter__))  # sends on __enter__
 
         def _anthropic_stream_created(raw_stream: Any) -> None:
             _stream_context["stream"] = raw_stream
@@ -3754,7 +3736,7 @@ class _StreamingCall(StreamingWaitMonitor):
         socket, wait for the worker, flag the interrupt."""
         # Once per attempt: a stale kill that already counted this attempt wins.
         attempt = self._uncounted_stale_attempt()
-        if attempt and stale_elapsed <= self._stream_stale_timeout and _record_interrupted_provider_wait(
+        if attempt and self._stream_stale_timeout is not None and stale_elapsed <= self._stream_stale_timeout and _record_interrupted_provider_wait(
                 self.agent, stale_elapsed, response_started=self.deltas_were_sent["yes"]):
             self._stale_counted_attempts.add(attempt)
         # Mark cancelled BEFORE force-closing so the worker treats the forced
@@ -3884,6 +3866,11 @@ class _StreamingCall(StreamingWaitMonitor):
             error, response = self._abandon_error, None
             self._forget_invisible_deltas(error)  # nothing visible: retry, not a stub
         if error is not None:
+            if isinstance(error, StreamResetError):
+                # A withdrawal the consumer could not honour is terminal for this stream: a
+                # partial stub (or a retry) would append the restated attempt below output the
+                # consumer still shows, which is exactly what the reset refused.
+                raise error
             if self.deltas_were_sent["yes"]:
                 return self._partial_stream_stub(error)
             raise error

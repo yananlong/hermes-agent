@@ -31,7 +31,15 @@ import { bootSeededPin, invalidateBootBackground, writeBootTheme } from '../lib/
 import { defaultThemeForCurrentBackground, fromSkin, skinIsLight, type Theme, themeToneHex } from '../theme.js'
 import type { Msg, SubagentProgress } from '../types.js'
 
+import {
+  applySubagentReasoning,
+  applySubagentText,
+  noteSubagentSettled,
+  noteSubagentToolCompleted,
+  noteSubagentToolStart
+} from './childChatEvents.js'
 import { applyConnectionRequest, applyConnectionUpdate } from './connectionOperationStore.js'
+import { applyCorrectionFanout } from './correctionFanout.js'
 import { applyDelegationStatus, getDelegationState } from './delegationStore.js'
 import { createBillingVerificationPresenter, createFreeTierChallengePresenter } from './gatewayBrowserLinks.js'
 import {
@@ -46,7 +54,7 @@ import type { GatewayEventHandlerContext, NoticeLevel } from './interfaces.js'
 import { applyControlSnapshot } from './loopStatus.js'
 import { getOverlayState, patchOverlayState, SENSITIVE_PROMPTS } from './overlayStore.js'
 import { takePastes } from './pasteStore.js'
-import { markBubbleShown, newlyStartedRows } from './pendingBubbles.js'
+import { markAdmissionPainted, markBubbleShown, newlyStartedRows } from './pendingBubbles.js'
 import { flashGoodVibes, flashPet } from './petFlashStore.js'
 import { forgetServerRequest } from './serverRequestStore.js'
 import { noteCanonicalCompletion } from './slash/canonicalSessionCommands.js'
@@ -71,7 +79,9 @@ import {
   stderrLooksLikeProblem,
   stderrProblemActivity
 } from './userMessages.js'
+import { writeActiveSessionFile } from './useSessionLifecycle.js'
 import { handleVoiceCapture } from './voicePartialStore.js'
+import { readReplyAloud } from './voiceReadAloud.js'
 import { isWakeUserDisabled } from './wakeState.js'
 
 const NO_PROVIDER_RE = /\bNo (?:LLM|inference) provider configured\b/i
@@ -121,6 +131,19 @@ export const mergeUsageStable = (prev: Usage, patch: Partial<Usage> | undefined)
 // review: …"). plugin.card: a plugin posted a card (ctx.post_card, no model
 // turn); the terminal shows its text.
 const SYSTEM_LINE_EVENTS: ReadonlySet<string> = new Set(['review.summary', 'plugin.card'])
+
+// The turn's warning line; a reply the store did not take also marks the session for the shell
+// epilogue (no resume command). Sticky: the next turn reloads history from the store, so a lost
+// reply never comes back.
+const noteCompletionWarning = (payload?: { unsaved?: null | string; warning?: null | string } | null) => {
+  if (payload?.warning) {
+    turnController.pushActivity(payload.warning, 'warn')
+  }
+
+  if (payload?.unsaved) {
+    writeActiveSessionFile(getUiState().storedSid, undefined, payload.unsaved)
+  }
+}
 
 const statusFromBusy = () => (getUiState().busy ? 'running…' : 'ready')
 
@@ -603,6 +626,12 @@ function applyUsageTick(payload: Extract<AnyGatewayEvent, { type: 'session.usage
   }
 }
 
+function reportDeferredEffort(update: Record<string, unknown> | undefined, sys: (text: string) => void) {
+  if (update?.operation === 'reasoning' && update.status === 'refused') {
+    sys(`error: ${String(update.detail ?? update.reason ?? 'refused')}`)
+  }
+}
+
 /** A model pick made during a turn resolves at the next turn boundary. The owner announces a pick
  *  that did not apply on `session.updated`: a refusal is named and the committed model shown again;
  *  a guarded target asks with the same dialog as `/model`. Applied picks arrive as session.info. */
@@ -613,6 +642,8 @@ function applyDeferredPickOutcome(
   sys: (text: string) => void
 ): void {
   if (update?.operation !== 'model' || !sid) {
+    reportDeferredEffort(update, sys)
+
     return
   }
 
@@ -620,10 +651,18 @@ function applyDeferredPickOutcome(
     const info = getUiState().info
 
     if (info && typeof update.model === 'string' && update.model) {
-      patchUiState({ info: { ...info, model: update.model, ...(typeof update.provider === 'string' ? { provider: update.provider } : {}) } })
+      patchUiState({
+        info: {
+          ...info,
+          model: update.model,
+          ...(typeof update.provider === 'string' ? { provider: update.provider } : {})
+        }
+      })
     }
 
-    sys(t('slashCmd.session.model.deferredRefused', String(update.target_model ?? ''), String(update.reason ?? 'refused')))
+    sys(
+      t('slashCmd.session.model.deferredRefused', String(update.target_model ?? ''), String(update.reason ?? 'refused'))
+    )
 
     return
   }
@@ -642,7 +681,7 @@ function applyDeferredPickOutcome(
             sys(t('slashCmd.session.model.confirmStale'))
           }
         },
-        (error: unknown) => sys(`error: ${error instanceof Error ? error.message : String(error)}`)
+        (error: unknown) => sys(`error: ${rpcErrorMessage(error)}`)
       )
     )
   }
@@ -672,6 +711,9 @@ function applySessionInfo(payload: unknown, { appendMessage, setHistoryItems, se
   // authority starts it, so it lands after the previous assistant reply.
   for (const started of newlyStartedRows(current?.pending_submissions, incoming.pending_submissions)) {
     markBubbleShown(started.input_id)
+    // A requeued correction deferred its bubble here (this client never painted it): the
+    // start paints it now, and the ticket closes so a replayed accepted frame cannot.
+    markAdmissionPainted(started.admission_id)
     // Submitted here: show it as it was typed, chips and their sections.
     const pastes = started.user ? takePastes(started.user) : undefined
     appendMessage({ role: 'user', text: pastes?.display ?? started.user, ...(pastes && { pastes: pastes.pastes }) })
@@ -825,6 +867,14 @@ export function createGatewayEventHandler(ctx: GatewayEventHandlerContext): (ev:
 
   // display.bell_on_prompt — BEL whenever a blocking prompt modal opens
   // (same mechanism as bell_on_complete; works over SSH, triggers tmux bell-action).
+  const ringCompleteBell = () => {
+    if (bellOnComplete && stdout?.isTTY) {
+      stdout.write('\x07')
+    }
+  }
+
+  const onVoiceError = (e: unknown) => sys(t('session.input.voiceError', rpcErrorMessage(e)))
+
   const ringPromptBell = () => {
     if (bellOnPrompt && stdout?.isTTY) {
       stdout.write('\x07')
@@ -1072,6 +1122,107 @@ export function createGatewayEventHandler(ctx: GatewayEventHandlerContext): (ev:
 
   const keepTerminalElseRunning = (s: SubagentProgress['status']) => (isTerminalStatus(s) ? s : 'running')
 
+  /** A child's lifecycle frames: the spawn slot, the start, and the terminal rollup. */
+  const handleSubagentLifecycle = (ev: Extract<AnyGatewayEvent, { type: `subagent.${string}` }>) => {
+    const p = ev.payload
+
+    if (!p) {
+      return
+    }
+
+    if (ev.type === 'subagent.complete') {
+      noteSubagentSettled(p)
+      turnController.upsertSubagent(
+        p,
+        c => ({
+          durationSeconds: p.duration_seconds ?? c.durationSeconds,
+          status: normalizeSubagentStatus(p.status, 'completed'),
+          summary: p.summary || p.text || c.summary
+        }),
+        { createIfMissing: false }
+      )
+
+      return
+    }
+
+    // Child built but not yet running (waiting on a ThreadPoolExecutor slot): preserve a
+    // terminal state a later event already set.
+    turnController.upsertSubagent(
+      p,
+      c => (isTerminalStatus(c.status) ? {} : { status: ev.type === 'subagent.spawn_requested' ? 'queued' : 'running' })
+    )
+
+    // `subagent.start` is the first delegation event the TUI reliably receives (the delegate
+    // callback drops `spawn_requested` in the CLI→gateway path), so nudge there too; the
+    // once-per-turn guard makes hooking both safe.
+    maybeNudgeAgents()
+
+    // Prime the status-bar HUD: fetch caps (once every 5s) so we can warn as depth/concurrency
+    // approaches the configured ceiling.
+    refreshDelegationStatus(getDelegationState().maxSpawnDepth === null)
+  }
+
+  /** A child's activity frames: the preview, its tools, its reply and its reasoning. */
+  const handleSubagentActivity = (ev: Extract<AnyGatewayEvent, { type: `subagent.${string}` }>) => {
+    if (ev.type === 'subagent.reasoning') {
+      applySubagentReasoning(ev.payload)
+
+      return
+    }
+
+    if (ev.type === 'subagent.text') {
+      // Never gated by the reasoning display; distinct from the `subagent.thinking` activity
+      // preview. Without an open chat the transcript poll delivers the same text on flush.
+      applySubagentText(ev.payload)
+
+      return
+    }
+
+    if (ev.type === 'subagent.tool.completed') {
+      noteSubagentToolCompleted(ev.payload)
+
+      return
+    }
+
+    if (!ev.payload) {
+      return
+    }
+
+    if (ev.type === 'subagent.tool') {
+      noteSubagentToolStart(ev.payload)
+      turnController.upsertSubagent(
+        ev.payload,
+        c => ({
+          status: keepTerminalElseRunning(c.status),
+          tools: pushTool(
+            c.tools,
+            formatToolCall(ev.payload?.tool_name ?? 'delegate_task', ev.payload?.tool_preview ?? ev.payload?.text ?? '')
+          )
+        }),
+        { createIfMissing: false }
+      )
+
+      return
+    }
+
+    const text = String(ev.payload.text ?? '').trim()
+
+    if (!text) {
+      return
+    }
+
+    // Update-only: never resurrect subagents whose spawn_requested/start we missed or that
+    // already flushed via message.complete.
+    turnController.upsertSubagent(
+      ev.payload,
+      c =>
+        ev.type === 'subagent.thinking'
+          ? { status: keepTerminalElseRunning(c.status), thinking: pushThinking(c.thinking, text) }
+          : { notes: pushNote(c.notes, text), status: keepTerminalElseRunning(c.status) },
+      { createIfMissing: false }
+    )
+  }
+
   const handleReady = (skin?: GatewaySkin) => {
     if (skin) {
       applySkin(skin)
@@ -1134,7 +1285,7 @@ export function createGatewayEventHandler(ctx: GatewayEventHandlerContext): (ev:
       .then(cfg => {
         if (!cfg?.config?.display?.tui_auto_resume_recent) {
           patchUiState({ status: t('gatewayMsg.status.forgingSession') })
-          newSession()
+          void newSession()
           scheduleStartupPrompt()
 
           return
@@ -1152,13 +1303,13 @@ export function createGatewayEventHandler(ctx: GatewayEventHandlerContext): (ev:
           }
 
           patchUiState({ status: t('gatewayMsg.status.forgingSession') })
-          newSession()
+          void newSession()
           scheduleStartupPrompt()
         })
       })
       .catch(() => {
         patchUiState({ status: t('gatewayMsg.status.forgingSession') })
-        newSession()
+        void newSession()
         scheduleStartupPrompt()
       })
   }
@@ -1309,6 +1460,28 @@ export function createGatewayEventHandler(ctx: GatewayEventHandlerContext): (ev:
         applyControlSnapshot(sid, ev.payload?.control)
 
         return
+
+      case 'correction': {
+        // The authority's journaled fanout for an accepted steer/redirect (re-delivered to the
+        // submitter too, deduped by ticket). Only an ACCEPTED frame paints, and never one from a
+        // generation that already settled; a `requeued` frame just names the admission now
+        // owning the words.
+        const p = ev.payload
+        const current = getUiState().info
+
+        if (
+          p?.status === 'accepted' &&
+          typeof p.execution_generation === 'number' &&
+          typeof current?.execution_generation === 'number' &&
+          p.execution_generation < current.execution_generation
+        ) {
+          return
+        }
+
+        applyCorrectionFanout(p, appendMessage)
+
+        return
+      }
 
       case 'message.start':
         resetAgentsNudgeTurnState()
@@ -1695,130 +1868,23 @@ export function createGatewayEventHandler(ctx: GatewayEventHandlerContext): (ev:
         return
 
       case 'subagent.spawn_requested':
-        // Child built but not yet running (waiting on ThreadPoolExecutor slot).
-        // Preserve completed state if a later event races in before this one.
-        if (!ev.payload) {
-          return
-        }
-
-        turnController.upsertSubagent(ev.payload, c => (isTerminalStatus(c.status) ? {} : { status: 'queued' }))
-
-        // First sign of delegation this turn → nudge toward /agents.
-        maybeNudgeAgents()
-
-        // Prime the status-bar HUD: fetch caps (once every 5s) so we can
-        // warn as depth/concurrency approaches the configured ceiling.
-        if (getDelegationState().maxSpawnDepth === null) {
-          refreshDelegationStatus(true)
-        } else {
-          refreshDelegationStatus()
-        }
-
-        return
-
       case 'subagent.start':
-        if (!ev.payload) {
-          return
-        }
-
-        turnController.upsertSubagent(ev.payload, c => (isTerminalStatus(c.status) ? {} : { status: 'running' }))
-
-        // `subagent.start` is the first delegation event the TUI reliably
-        // receives (the delegate callback drops `spawn_requested` in the
-        // CLI→gateway path), so nudge here too.  Once-per-turn guarded, so
-        // hooking both events is safe.
-        maybeNudgeAgents()
+      case 'subagent.complete':
+        // Child lifecycle: spawn slot, start, terminal rollup (shared with `noteSubagentSettled`).
+        handleSubagentLifecycle(ev)
 
         return
-      case 'subagent.thinking': {
-        if (!ev.payload) {
-          return
-        }
 
-        const text = String(ev.payload.text ?? '').trim()
-
-        if (!text) {
-          return
-        }
-
-        // Update-only: never resurrect subagents whose spawn_requested/start
-        // we missed or that already flushed via message.complete.
-        turnController.upsertSubagent(
-          ev.payload,
-          c => ({
-            status: keepTerminalElseRunning(c.status),
-            thinking: pushThinking(c.thinking, text)
-          }),
-          { createIfMissing: false }
-        )
+      case 'subagent.thinking':
+      case 'subagent.tool':
+      case 'subagent.reasoning':
+      case 'subagent.text':
+      case 'subagent.tool.completed':
+      case 'subagent.progress':
+        // Child activity: the preview, tools, the reply stream and real reasoning.
+        handleSubagentActivity(ev)
 
         return
-      }
-
-      case 'subagent.tool': {
-        if (!ev.payload) {
-          return
-        }
-
-        const line = formatToolCall(
-          ev.payload.tool_name ?? 'delegate_task',
-          ev.payload.tool_preview ?? ev.payload.text ?? ''
-        )
-
-        turnController.upsertSubagent(
-          ev.payload,
-          c => ({
-            status: keepTerminalElseRunning(c.status),
-            tools: pushTool(c.tools, line)
-          }),
-          { createIfMissing: false }
-        )
-
-        return
-      }
-
-      case 'subagent.progress': {
-        if (!ev.payload) {
-          return
-        }
-
-        const text = String(ev.payload.text ?? '').trim()
-
-        if (!text) {
-          return
-        }
-
-        turnController.upsertSubagent(
-          ev.payload,
-          c => ({
-            notes: pushNote(c.notes, text),
-            status: keepTerminalElseRunning(c.status)
-          }),
-          { createIfMissing: false }
-        )
-
-        return
-      }
-
-      case 'subagent.complete': {
-        const done = ev.payload
-
-        if (!done) {
-          return
-        }
-
-        turnController.upsertSubagent(
-          done,
-          c => ({
-            durationSeconds: done.duration_seconds ?? c.durationSeconds,
-            status: normalizeSubagentStatus(done.status, 'completed'),
-            summary: done.summary || done.text || c.summary
-          }),
-          { createIfMissing: false }
-        )
-
-        return
-      }
 
       case 'message.delta':
         turnController.recordMessageDelta(ev.payload ?? ({} as MessageDeltaPayload))
@@ -1838,9 +1904,8 @@ export function createGatewayEventHandler(ctx: GatewayEventHandlerContext): (ev:
         // `/usage` on the shared gateway reads this admission's committed result.
         noteCanonicalCompletion(ev.session_id, (ev.payload as { admission_id?: unknown } | undefined)?.admission_id)
 
-        const { finalMessages, finalText, interruptedReply, wasInterrupted } = turnController.recordMessageComplete(
-          ev.payload ?? {}
-        )
+        const { finalMessages, finalText, interruptedReply, spokenText, wasInterrupted } =
+          turnController.recordMessageComplete(ev.payload ?? {})
 
         // Ctrl+C sealed the reply before the agent stopped streaming: take the
         // persisted partial so the screen shows what state.db (and the next
@@ -1885,19 +1950,17 @@ export function createGatewayEventHandler(ctx: GatewayEventHandlerContext): (ev:
 
           msgs.forEach(appendMessage)
 
+          readReplyAloud(gw, rpc, failed ? '' : spokenText, onVoiceError)
+
           // Pet beat: celebrate a finished plan, otherwise a clean-finish wave.
           flashPet(isTodoDone(getTurnState().todos) ? 'jump' : 'wave')
 
-          if (bellOnComplete && stdout?.isTTY) {
-            stdout.write('\x07')
-          }
+          ringCompleteBell()
         }
 
         setStatus('ready')
 
-        if (ev.payload?.warning) {
-          turnController.pushActivity(ev.payload.warning, 'warn')
-        }
+        noteCompletionWarning(ev.payload)
 
         if (ev.payload?.usage) {
           patchUiState(state => ({ ...state, usage: mergeUsageStable(state.usage, ev.payload!.usage ?? undefined) }))

@@ -12,7 +12,7 @@
  * transcript refresh.
  */
 
-import { type ChatMessage, toChatMessages } from '@/lib/chat-messages'
+import { type ChatMessage, rearmRunningToolTail, toChatMessages } from '@/lib/chat-messages'
 import type { SessionMessage, SessionResumeResult } from '@/types/hermes'
 
 import { reconcilePersistedLiveTurn } from './persisted-live-turn'
@@ -48,7 +48,9 @@ export function reconcileAuthoritativeChatMessages(
   }
 
   return reconcileDurableHistory(
-    liveProjection ? appendLiveSessionProjection(authoritativeMessages, liveProjection) : authoritativeMessages,
+    liveProjection
+      ? appendLiveSessionProjection(authoritativeMessages, liveProjection, previousMessages)
+      : authoritativeMessages,
     previousMessages
   )
 }
@@ -73,6 +75,22 @@ export function livePromptStreamId(
   const live = projections.find(Boolean)
 
   return live ? { awaitingResponse: false, sawAssistantPayload: true, streamId: live.streamId } : {}
+}
+
+/**
+ * What a resumed chat shows: the first pending-prompt projection that applies,
+ * else the stored transcript, and on a running session its last unanswered
+ * tool call re-armed. A projection only, like the clarify row: the durable
+ * tail cache keeps stored truth.
+ */
+export function resumedViewMessages(
+  stored: ChatMessage[],
+  running: boolean,
+  projections: ({ messages: ChatMessage[] } | null)[]
+): ChatMessage[] {
+  const settled = projections.find(Boolean)?.messages ?? stored
+
+  return running ? rearmRunningToolTail(settled) : settled
 }
 
 /**

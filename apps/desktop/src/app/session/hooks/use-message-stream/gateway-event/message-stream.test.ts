@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const { refreshSupportedSessionControlAfterTurn } = vi.hoisted(() => ({
@@ -22,6 +23,7 @@ import {
 } from '@/store/session'
 import { $sessionStates, publishSessionState } from '@/store/session-states'
 import { $unreadFinishedMarkers, noteDesktopAdmission } from '@/store/session-unread'
+import { $subagentsBySession, subagentsForComposer, upsertSubagent } from '@/store/subagents'
 import { makeSessionInfo } from '@/test/session-info'
 
 import { handleMessageStreamEvent } from './message-stream'
@@ -63,6 +65,10 @@ function context(type: GatewayEventName): GatewayEventContext {
 }
 
 describe('handleMessageStreamEvent session-control integration', () => {
+  beforeEach(() => {
+    refreshSupportedSessionControlAfterTurn.mockClear()
+  })
+
   it('refreshes only after message.complete, through the store seam', () => {
     expect(handleMessageStreamEvent(context('message.delta'))).toBe(true)
     expect(refreshSupportedSessionControlAfterTurn).not.toHaveBeenCalled()
@@ -71,6 +77,24 @@ describe('handleMessageStreamEvent session-control integration', () => {
     expect(refreshSupportedSessionControlAfterTurn).toHaveBeenCalledTimes(1)
     expect(refreshSupportedSessionControlAfterTurn).toHaveBeenCalledWith('s1')
   })
+})
+
+it('retains completed and live child records when a new turn starts', () => {
+  $subagentsBySession.set({})
+  upsertSubagent('s1', { goal: 'Previous child', status: 'completed', subagent_id: 'done' })
+  upsertSubagent('s1', { goal: 'Background child', status: 'running', subagent_id: 'live' })
+
+  expect(handleMessageStreamEvent(context('message.start'))).toBe(true)
+  expect(subagentsForComposer($subagentsBySession.get().s1).map(row => [row.id, row.status])).toEqual([
+    ['done', 'completed'],
+    ['live', 'running']
+  ])
+
+  // Replayed live frames must not resurrect a completed child.
+  upsertSubagent('s1', { status: 'running', subagent_id: 'done' }, true, 'subagent.start')
+  expect($subagentsBySession.get().s1.map(row => row.id)).toEqual(['live'])
+  expect(subagentsForComposer($subagentsBySession.get().s1)[0].status).toBe('completed')
+  $subagentsBySession.set({})
 })
 
 describe('unread dot for a messaging turn Desktop sent', () => {
@@ -243,5 +267,27 @@ describe('message.complete and open approvals', () => {
     ).toEqual(['folder', 'site'])
 
     clearAllPrompts()
+  })
+})
+
+describe('message.complete auth error surface enrichment', () => {
+  it('enriches a bare older-backend auth surface for a signed-out Nous turn from its error text', () => {
+    const ctx = context('message.complete')
+    ctx.payload = {
+      error: '⚠️ Hermes is not logged into Nous Portal.',
+      error_surface: { code: 'auth_permanent', layer: 'auth', retryable: false },
+      status: 'error',
+      text: '⚠️ Hermes is not logged into Nous Portal.'
+    }
+
+    expect(handleMessageStreamEvent(ctx)).toBe(true)
+    const failureArg = vi.mocked(ctx.deps.completeAssistantMessage).mock.calls[0]?.[3]
+    expect(failureArg?.surface).toMatchObject({
+      authKind: 'oauth',
+      code: 'auth_permanent',
+      layer: 'auth',
+      provider: 'nous',
+      providerLabel: 'Nous Portal'
+    })
   })
 })

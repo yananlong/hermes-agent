@@ -22,6 +22,10 @@ export interface SubagentProgress {
    *  so concurrent/nested batches never merge into one group. */
   delegationId?: string
   model?: string
+  provider?: string
+  reasoningEffort?: string
+  /** A route object (including one with unknown fields) owns identity for this run. */
+  routeAuthoritative?: boolean
   status: SubagentStatus
   taskCount: number
   taskIndex: number
@@ -32,6 +36,9 @@ export interface SubagentProgress {
   inputTokens?: number
   outputTokens?: number
   toolCount?: number
+  /** Verbatim child reasoning deltas, bounded to the most recent 8 Ki UTF-16 code units. */
+  reasoning?: string
+  reasoningTruncated?: boolean
   filesRead: string[]
   filesWritten: string[]
   stream: SubagentStreamEntry[]
@@ -50,6 +57,8 @@ const TERMINAL: ReadonlySet<SubagentStatus> = new Set(['completed', 'failed', 'i
 const MAX_STREAM = 24
 const PREVIEW_MAX = 220
 const TOOL_PREVIEW_MAX = 96
+const MAX_REASONING_CHARS = 8 * 1024
+const MAX_COMPOSER_HISTORY = 100
 
 export const $subagentsBySession = atom<Record<string, SubagentProgress[]>>({})
 
@@ -57,8 +66,17 @@ export const $subagentsBySession = atom<Record<string, SubagentProgress[]>>({})
 // session's current list so late starts/rosters cannot recreate completed work.
 // Clearing the session (or resetting the store) releases this history too.
 const retiredSubagents = new WeakMap<SubagentProgress[], Set<string>>()
+// The live roster retires terminal rows at a turn boundary. Keep a bounded,
+// session-local view for the composer, tied to the same array lifetime as the
+// roster and its tombstones so reset/deletion releases it automatically.
+const composerHistory = new WeakMap<SubagentProgress[], SubagentProgress[]>()
 
-function setSessionSubagents(sid: string, previous: SubagentProgress[], next: SubagentProgress[]) {
+function setSessionSubagents(
+  sid: string,
+  previous: SubagentProgress[],
+  next: SubagentProgress[],
+  retainFinished = false
+) {
   const retired = retiredSubagents.get(previous) ?? new Set<string>()
 
   for (const item of previous) {
@@ -71,21 +89,56 @@ function setSessionSubagents(sid: string, previous: SubagentProgress[], next: Su
     retiredSubagents.set(next, retired)
   }
 
+  const history = composerHistory.get(previous) ?? []
+  const retained = retainFinished
+    ? [...history, ...previous.filter(item => TERMINAL.has(item.status))].slice(-MAX_COMPOSER_HISTORY)
+    : history
+
+  if (retained.length) {
+    composerHistory.set(next, retained)
+  }
+
   $subagentsBySession.set({ ...$subagentsBySession.get(), [sid]: next })
+}
+
+/** Composer history does not re-enter the live roster or accept late events. */
+export function subagentsForComposer(items: SubagentProgress[]): SubagentProgress[] {
+  const history = composerHistory.get(items)
+
+  return history?.length ? [...history, ...items] : items
 }
 
 const hasSubagentsForSession = (map: Record<string, SubagentProgress[]>, sid: string): boolean =>
   Object.hasOwn(map, sid)
 
-const getSubagentsForSession = (
-  map: Record<string, SubagentProgress[]>,
-  sid: string
-): SubagentProgress[] | undefined => (hasSubagentsForSession(map, sid) ? map[sid] : undefined)
+const getSubagentsForSession = (map: Record<string, SubagentProgress[]>, sid: string): SubagentProgress[] | undefined =>
+  hasSubagentsForSession(map, sid) ? map[sid] : undefined
 
 const isStr = (v: unknown): v is string => typeof v === 'string'
 const str = (v: unknown) => (isStr(v) ? v : '')
+const routeRecord = (v: unknown): Record<string, unknown> | null =>
+  v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null
+const asRecord = (v: unknown): Record<string, unknown> => routeRecord(v) ?? {}
 const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : undefined)
 const strList = (v: unknown) => (Array.isArray(v) ? v.filter(isStr) : [])
+
+/** Resolve the child's display identity once, at the event/roster boundary. The nested route is
+ *  authoritative when present; older producers may only carry flat model/effort fields. */
+export function subagentRouteIdentity(payload: SubagentPayload): {
+  model?: string
+  provider?: string
+  reasoningEffort?: string
+} {
+  const route = routeRecord(payload.route)
+  const source = route ?? payload
+
+  return {
+    model: str(source.model) || undefined,
+    provider: str(source.provider) || undefined,
+    reasoningEffort:
+      str(source.reasoning_effort) || str(source.reasoningEffort) || (!route ? str(payload.effort) : '') || undefined
+  }
+}
 
 const asStatus = (v: unknown, terminalEvent = false): SubagentStatus => {
   if (v === 'completed' || v === 'failed' || v === 'interrupted') {
@@ -208,6 +261,50 @@ function streamFromPayload(
   return out
 }
 
+/** The child's verbatim reasoning after one frame, bounded to its most recent window.
+ *  Reasoning keeps its own lane: the activity preview and the reply never enter it. */
+const withReasoning = (prev: SubagentProgress | undefined, eventType: string, text: string) => {
+  const delta = eventType === 'subagent.reasoning' ? text : ''
+  const combined = `${prev?.reasoning ?? ''}${delta}`
+  const truncated = prev?.reasoningTruncated === true || combined.length > MAX_REASONING_CHARS
+
+  return {
+    reasoning: truncated ? combined.slice(-MAX_REASONING_CHARS) : combined,
+    reasoningTruncated: truncated
+  }
+}
+
+interface ProgressRouteIdentity {
+  authoritative: boolean
+  model?: string
+  provider?: string
+  reasoningEffort?: string
+}
+
+function progressRouteIdentity(payload: SubagentPayload, prev: SubagentProgress | undefined): ProgressRouteIdentity {
+  const route = routeRecord(payload.route)
+  const identity = subagentRouteIdentity(payload)
+
+  if (route) {
+    return { ...identity, authoritative: true }
+  }
+  if (prev?.routeAuthoritative) {
+    return {
+      model: prev.model,
+      provider: prev.provider,
+      reasoningEffort: prev.reasoningEffort,
+      authoritative: true
+    }
+  }
+
+  return {
+    model: identity.model ?? prev?.model,
+    provider: identity.provider ?? prev?.provider,
+    reasoningEffort: identity.reasoningEffort ?? prev?.reasoningEffort,
+    authoritative: false
+  }
+}
+
 function toProgress(payload: SubagentPayload, prev: SubagentProgress | undefined, eventType = ''): SubagentProgress {
   const at = Date.now()
   const status = asStatus(payload.status, eventType === 'subagent.complete')
@@ -215,6 +312,7 @@ function toProgress(payload: SubagentPayload, prev: SubagentProgress | undefined
   const stream = streamFromPayload(payload, status, eventType, at).reduce(appendStream, prev?.stream ?? [])
   const filesRead = strList(payload.files_read)
   const filesWritten = strList(payload.files_written)
+  const identity = progressRouteIdentity(payload, prev)
 
   return {
     id: prev?.id ?? idOf(payload),
@@ -222,7 +320,10 @@ function toProgress(payload: SubagentPayload, prev: SubagentProgress | undefined
     goal: str(payload.goal) || prev?.goal || 'Subagent',
     sessionId: str(payload.child_session_id) || prev?.sessionId,
     delegationId: str(payload.delegation_id) || prev?.delegationId,
-    model: str(payload.model) || prev?.model,
+    model: identity.model,
+    provider: identity.provider,
+    reasoningEffort: identity.reasoningEffort,
+    routeAuthoritative: identity.authoritative || undefined,
     status,
     taskCount: num(payload.task_count) ?? prev?.taskCount ?? 1,
     taskIndex: num(payload.task_index) ?? prev?.taskIndex ?? 0,
@@ -233,6 +334,7 @@ function toProgress(payload: SubagentPayload, prev: SubagentProgress | undefined
     inputTokens: num(payload.input_tokens) ?? prev?.inputTokens,
     outputTokens: num(payload.output_tokens) ?? prev?.outputTokens,
     toolCount: num(payload.tool_count) ?? prev?.toolCount,
+    ...withReasoning(prev, eventType, str(payload.text)),
     filesRead: filesRead.length ? filesRead : (prev?.filesRead ?? []),
     filesWritten: filesWritten.length ? filesWritten : (prev?.filesWritten ?? []),
     stream,
@@ -243,24 +345,44 @@ function toProgress(payload: SubagentPayload, prev: SubagentProgress | undefined
 
 const failedDelegationId = (p: SubagentPayload) => `delegation:${str(p.delegation_id)}:${num(p.task_index) ?? 0}`
 
-/** Reconcile a scoped, race-checked snapshot without replacing stream history.
- *  `failedDelegations` are durable failed tasks the live roster no longer holds
- *  (ended, or a renderer reload dropped them): they land as terminal failed rows
- *  unless a live row already covers that task or a turn already retired it. */
-export function reconcileSubagentSnapshot(
-  sid: string,
-  children: SubagentPayload[],
-  failedDelegations: SubagentPayload[] = []
-) {
-  const map = $subagentsBySession.get()
-  const previous = getSubagentsForSession(map, sid) ?? []
-  const ids = new Set(children.map(p => str(p.subagent_id)).filter(Boolean))
-  const next = previous.filter(item => TERMINAL.has(item.status) || ids.has(item.id))
+/** A child this chat already ran, as the profile's store records it (`subagent.list`'s `stored`
+ *  rows). It carries no activity — the run is over — but it does carry the child's own session id,
+ *  the handle its panel reads the stored transcript with, and that is the only thing left once a
+ *  reload has emptied the live roster. The row lands terminal: the live roster is the single live
+ *  view of a running child, so anything only the store remembers has no live state to claim. */
+function storedProgress(payload: SubagentPayload): SubagentProgress {
+  const projected = toProgress(payload, undefined, 'subagent.complete')
+  projected.startedAt = (num(payload.started_at) ?? 0) * 1000 || projected.startedAt
+  projected.updatedAt = (num(payload.ended_at) ?? 0) * 1000 || projected.startedAt
 
+  return projected
+}
+
+function enrichTerminalIdentity(prev: SubagentProgress, payload: SubagentPayload): SubagentProgress {
+  if (!routeRecord(payload.route)) {
+    return prev
+  }
+
+  const identity = subagentRouteIdentity(payload)
+  const enriched = {
+    ...prev,
+    delegationId: str(payload.delegation_id) || prev.delegationId,
+    model: identity.model,
+    provider: identity.provider,
+    reasoningEffort: identity.reasoningEffort,
+    routeAuthoritative: true,
+    sessionId: str(payload.child_session_id) || prev.sessionId
+  }
+
+  return JSON.stringify(prev) === JSON.stringify(enriched) ? prev : enriched
+}
+
+/** Merge the roster's live children into `next` without replacing stream history. */
+function mergeRosterChildren(next: SubagentProgress[], children: SubagentPayload[], retired: Set<string> | undefined) {
   for (const payload of children) {
     const id = str(payload.subagent_id)
 
-    if (!id || retiredSubagents.get(previous)?.has(id)) {
+    if (!id) {
       continue
     }
 
@@ -268,6 +390,10 @@ export function reconcileSubagentSnapshot(
     const prev = next[index]
 
     if (prev && TERMINAL.has(prev.status)) {
+      next[index] = enrichTerminalIdentity(prev, payload)
+      continue
+    }
+    if (retired?.has(id)) {
       continue
     }
 
@@ -287,17 +413,72 @@ export function reconcileSubagentSnapshot(
       next[index] = JSON.stringify(prev) === JSON.stringify(projected) ? prev : projected
     }
   }
+}
 
+/** Stored rows land terminal, and only when no live or event-fed row already covers the
+ *  child — those are the richer view of the same run, and a child a turn already
+ *  retired stays gone. */
+function mergeStoredChildren(
+  next: SubagentProgress[],
+  stored: SubagentPayload[],
+  ids: Set<string>,
+  retired: Set<string> | undefined
+) {
+  for (const payload of stored) {
+    const id = str(payload.subagent_id)
+
+    if (!id) {
+      continue
+    }
+
+    const index = next.findIndex(item => item.id === id)
+    if (index >= 0) {
+      const prev = next[index]
+      if (TERMINAL.has(prev.status)) {
+        next[index] = enrichTerminalIdentity(prev, payload)
+      }
+      continue
+    }
+
+    if (ids.has(id) || retired?.has(id)) {
+      continue
+    }
+
+    next.push(storedProgress(payload))
+  }
+}
+
+/** Durable failed tasks the live roster no longer holds: terminal failed rows unless
+ *  a live row already covers that task or a turn already retired it. */
+function mergeFailedDelegations(
+  next: SubagentProgress[],
+  failedDelegations: SubagentPayload[],
+  retired: Set<string> | undefined
+) {
   for (const payload of failedDelegations) {
     const id = failedDelegationId(payload)
     const delegationId = str(payload.delegation_id)
     const taskIndex = num(payload.task_index) ?? 0
 
-    if (
-      !delegationId ||
-      retiredSubagents.get(previous)?.has(id) ||
-      next.some(item => item.id === id || (item.delegationId === delegationId && item.taskIndex === taskIndex))
-    ) {
+    if (!delegationId || retired?.has(id)) {
+      continue
+    }
+
+    const existingIndex = next.findIndex(
+      item => item.id === id || (item.delegationId === delegationId && item.taskIndex === taskIndex)
+    )
+
+    if (existingIndex >= 0) {
+      const existing = next[existingIndex]!
+
+      if (retired?.has(existing.id)) {
+        continue
+      }
+      if (TERMINAL.has(existing.status)) {
+        next[existingIndex] = enrichTerminalIdentity(existing, payload)
+      }
+      // A live row remains authoritative; durable failure data may only enrich a
+      // terminal row's identity, never replace its status or activity.
       continue
     }
 
@@ -312,6 +493,29 @@ export function reconcileSubagentSnapshot(
       updatedAt: at
     })
   }
+}
+
+/** Reconcile a scoped, race-checked snapshot without replacing stream history.
+ *  `failedDelegations` are durable failed tasks the live roster no longer holds
+ *  (ended, or a renderer reload dropped them): they land as terminal failed rows
+ *  unless a live row already covers that task or a turn already retired it.
+ *  `stored` are the same store's finished children — the roster forgets those the
+ *  moment they end, so this is what keeps a reloaded chat's rows openable. */
+export function reconcileSubagentSnapshot(
+  sid: string,
+  children: SubagentPayload[],
+  failedDelegations: SubagentPayload[] = [],
+  stored: SubagentPayload[] = []
+) {
+  const map = $subagentsBySession.get()
+  const previous = getSubagentsForSession(map, sid) ?? []
+  const ids = new Set(children.map(p => str(p.subagent_id)).filter(Boolean))
+  const next = previous.filter(item => TERMINAL.has(item.status) || ids.has(item.id))
+  const retired = retiredSubagents.get(previous)
+
+  mergeRosterChildren(next, children, retired)
+  mergeStoredChildren(next, stored, ids, retired)
+  mergeFailedDelegations(next, failedDelegations, retired)
 
   if (next.length !== previous.length || next.some((item, index) => item !== previous[index])) {
     setSessionSubagents(sid, previous, next)
@@ -332,9 +536,10 @@ export function clearSessionSubagents(sid: string) {
 /**
  * Prune terminal-status subagent rows for a session, leaving running/queued
  * entries untouched. Used at the `message.start` boundary in the desktop
- * message-stream hook so that the *previous* turn's finished rows get flushed
- * from the display while background subagents that outlived the spawning turn
- * remain visible (and still accept late progress/complete events).
+ * message-stream hook so that the *previous* turn's finished rows leave the
+ * live roster while background subagents that outlived the spawning turn
+ * remain live (and still accept late progress/complete events). The composer
+ * keeps a bounded history of those terminal rows.
  *
  * Also what the Stop action uses: Stop ends the turn, not the background
  * subagents it spawned. Distinct from `clearSessionSubagents` (drops every row) and from
@@ -355,7 +560,7 @@ export function pruneFinishedSessionSubagents(sid: string) {
     return
   }
 
-  setSessionSubagents(sid, list, next)
+  setSessionSubagents(sid, list, next, true)
 }
 
 export function pruneDelegateFallbackSubagents(sid: string) {
@@ -388,6 +593,18 @@ export function upsertSubagent(sid: string, payload: SubagentPayload, createIfMi
   const prev = idx >= 0 ? list[idx] : undefined
 
   if (prev && TERMINAL.has(prev.status)) {
+    const terminalPayload =
+      eventType === 'subagent.complete' || TERMINAL.has(asStatus(payload.status, eventType === 'subagent.complete'))
+
+    if (terminalPayload) {
+      const enriched = enrichTerminalIdentity(prev, payload)
+
+      if (enriched !== prev) {
+        const nextList = list.map(item => (item.id === id ? enriched : item))
+        setSessionSubagents(sid, list, nextList)
+      }
+    }
+
     return
   }
 

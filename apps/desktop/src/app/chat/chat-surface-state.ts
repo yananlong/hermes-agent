@@ -1,49 +1,30 @@
-import { useRef } from 'react'
+import { useStore } from '@nanostores/react'
 
+import { $webappSignedOut } from '@/store/boot'
 import { isWatchWindow } from '@/store/windows'
 
 import type { DragKind } from './hooks/use-file-drop-zone'
-import { composerStaysMounted } from './thread-loading'
 
 interface ShowChatBarOptions {
   /** True when the surface's session is a linked foreign (Codex / Claude /
    *  Mistral) pointer row: the transcript is read-only, so there is nothing
    *  to compose into. */
-  linkedReadOnly: boolean
-  loadingSession: boolean
+  linkedReadOnly?: boolean
   resumeExhausted: boolean
-  routedSessionId: null | string
-  routedSessionView: boolean
 }
 
-// Hide the composer in the exhausted error state too: there's no live runtime
-// to send to until a retry rebinds one. Watch windows are pure spectators of a
-// subagent run driven elsewhere — no composer, transcript is read-only.
-//
-// Once this route has rendered with its composer, a later transient loader
-// (periodic list/status refresh, hydrate through an empty frame) must not
-// unmount it again — see composerStaysMounted (#117375).
-export function useShowChatBar({
-  linkedReadOnly,
-  loadingSession,
-  resumeExhausted,
-  routedSessionId,
-  routedSessionView
-}: ShowChatBarOptions): boolean {
-  const settledRoutedSessionRef = useRef<null | string>(null)
+// Hide the composer only in the exhausted error state (no live runtime to send
+// to until a retry rebinds one), in watch windows (pure spectators of a
+// subagent run driven elsewhere), in a signed-out Webapp tab (its sign-in
+// view covers the page and nothing it typed could reach the gateway; the thread
+// drops its messages there too), and on a linked foreign row whose native app
+// owns the transcript (there is nothing here to append to). A chat switch keeps
+// it: the docked bar must not unmount and pop back in while the next transcript
+// loads — that was the HADESK-620 flicker.
+export function useShowChatBar({ linkedReadOnly = false, resumeExhausted }: ShowChatBarOptions): boolean {
+  const signedOut = useStore($webappSignedOut)
 
-  if (!loadingSession && routedSessionView) {
-    settledRoutedSessionRef.current = routedSessionId
-  } else if (!routedSessionView) {
-    settledRoutedSessionRef.current = null
-  }
-
-  return composerStaysMounted({
-    hideComposer: linkedReadOnly || resumeExhausted || isWatchWindow(),
-    loadingSession,
-    routedSessionId,
-    settledRoutedSessionId: settledRoutedSessionRef.current
-  })
+  return !(resumeExhausted || signedOut || isWatchWindow() || linkedReadOnly)
 }
 
 // While a session drag targets one of the surface's EDGES or a tab strip, the

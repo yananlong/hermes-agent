@@ -15,6 +15,7 @@ import { persistedTurnsEquivalent } from './pending-turn-identity'
 //   serverRowSpan — backend rows the folded message covers; the older-page offset
 //                   accounting reads it, the transcript never paints it
 //   submissionId — a stored prompt's send id; hydration sets it with the compared rowId
+//   resolvedError — paint-only (error-cards.ts derives it at render); never in session state
 //
 // If your new field affects what the user sees in the transcript, add it to
 // COMPARED. If it's metadata that shouldn't trigger a re-render, add it to
@@ -25,6 +26,7 @@ const _chatMessageFieldsExhaustive: {
 
 const COMPARED_FIELDS = [
   'rowId',
+  'nativeRowIds',
   'persistedTurn',
   'durableComplete',
   'recovered',
@@ -41,12 +43,20 @@ const COMPARED_FIELDS = [
   // Safety-refused display block — drives the greyed notice, so attaching or
   // changing it (resume replay) must repaint, like errorSurface.
   'contentRefused',
+  // A voice aside's row continues the voice turn: a refresh that learns the flag must reach the
+  // voice speech and caption selectors that read it.
+  'voiceAside',
+  // The inline resend offer and its payload: a refresh that learns or loses it
+  // changes whether the notice is actionable.
+  'failedTurnRetry',
   'hidden',
   'branchGroupId',
   'interim',
   'interrupted',
   // Hides the stopped mark of a reply the next turn went on with.
   'continued',
+  // Starts a work-fold stretch, so the answer before it stays out of the fold.
+  'afterHiddenPrompt',
   // Not painted, but the view's copy can seed session state again (resume
   // reads $messages), so a started queued turn must reach it.
   'queuedTurnStarted',
@@ -55,10 +65,15 @@ const COMPARED_FIELDS = [
   'completedAt',
   // Turn wall-clock duration — stamps the visible "⏱ 38s" badge, so a change
   // must re-render (set once at completion; stable afterwards).
-  'durationS'
+  'durationS',
+  // A correction row's mark and the authority's journal id: the id is what tells a replayed
+  // `correction` frame or a resume projection that this row already is that correction, so the
+  // view's copy must carry the tag the moment an ACK or frame names it.
+  'correction',
+  'correctionId'
 ] as const
 
-const IGNORED_FIELDS = ['attachmentRefs', 'parts', 'serverRowSpan', 'submissionId'] as const
+const IGNORED_FIELDS = ['attachmentRefs', 'parts', 'resolvedError', 'serverRowSpan', 'submissionId'] as const
 
 // Compile-time check: every ChatMessagePart discriminant must be handled by
 // chatPartsEquivalent. If @assistant-ui adds a new part type, this fails tsc.
@@ -97,6 +112,10 @@ export function chatPartsEquivalent(aPart: ChatMessage['parts'][number], bPart: 
   }
 
   if (aPart.timestamp !== bPart.timestamp || aPart.completedAt !== bPart.completedAt) {
+    return false
+  }
+
+  if (aPart.sourceNativeRowId !== bPart.sourceNativeRowId) {
     return false
   }
 
@@ -162,12 +181,18 @@ export function chatReactionsEquivalent(a: ChatMessage['reactions'], b: ChatMess
   )
 }
 
+function nativeRowIdsEquivalent(a: ChatMessage['nativeRowIds'], b: ChatMessage['nativeRowIds']): boolean {
+  const first = a ?? []
+  const second = b ?? []
+
+  return first.length === second.length && first.every((rowId, index) => rowId === second[index])
+}
+
 // Optional flags, unset meaning false. `interim` gates the action footer, so
 // flipping it must repaint (e.g. a previewed final settling onto a sealed
 // interim bubble restores the bar); `queuedTurnStarted` must reach the view's
 // copy because resume seeds session state from it; `continued` is set once, at
-// the continuation's start, so a resume waiting meanwhile must keep it.
-const FLAG_FIELDS = ['interim', 'queuedTurnStarted', 'continued'] as const
+const FLAG_FIELDS = ['correction', 'interim', 'queuedTurnStarted', 'continued', 'voiceAside', 'afterHiddenPrompt'] as const
 
 const flagsDiffer = (a: ChatMessage, b: ChatMessage) =>
   a.pluginCard?.cardId !== b.pluginCard?.cardId ||
@@ -190,6 +215,7 @@ export function chatMessagesEquivalent(a: ChatMessage, b: ChatMessage): boolean 
   if (
     a.id !== b.id ||
     a.rowId !== b.rowId ||
+    !nativeRowIdsEquivalent(a.nativeRowIds, b.nativeRowIds) ||
     !persistedTurnsEquivalent(a.persistedTurn, b.persistedTurn) ||
     a.role !== b.role ||
     a.durableComplete !== b.durableComplete ||
@@ -199,6 +225,7 @@ export function chatMessagesEquivalent(a: ChatMessage, b: ChatMessage): boolean 
     displayDescriptorsDiffer(a, b) ||
     a.hidden !== b.hidden ||
     a.branchGroupId !== b.branchGroupId ||
+    a.correctionId !== b.correctionId ||
     a.timestamp !== b.timestamp ||
     a.completedAt !== b.completedAt ||
     flagsDiffer(a, b) ||

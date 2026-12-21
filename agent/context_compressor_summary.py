@@ -103,7 +103,7 @@ class SummaryDispatchMixin:
         if take_deterministic_summary_pin():
             # A detached stale attempt must not stamp error state or mutate the shared telemetry dict
             # the fallback owns; unwind as a cancellation before any write lands.
-            from agent.conversation_compression import _raise_if_stale_attempt
+            from agent.conversation_compression_attempts import _raise_if_stale_attempt
 
             _raise_if_stale_attempt(self)
             # Surfaces through the fallback summary's reason line and the host's one-shot user warning.
@@ -130,7 +130,7 @@ class SummaryDispatchMixin:
             # The caller's own generation rides a ContextVar because shared compressor attributes can
             # only name the current owner, never the caller's attempt. Working-attempt comparison (not
             # the entry generation) so a no-op claim does not suppress the owning attempt's rollback.
-            from agent.conversation_compression import _caller_attempt_is_current
+            from agent.conversation_compression_attempts import _caller_attempt_is_current
 
             if _caller_attempt_is_current(self):
                 self._previous_summary = scan.previous_summary_before

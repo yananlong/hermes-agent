@@ -361,8 +361,11 @@ def _wait_for(proc: subprocess.Popen, timeout: float, cancel_event: Any):
 def _terminate(proc: subprocess.Popen) -> tuple[str, str]:
     """SIGTERM the child's process group, escalate to SIGKILL, and reap it."""
     if proc.poll() is not None:
-        stdout, stderr = proc.communicate()
-        return stdout or "", stderr or ""
+        try:
+            stdout, stderr = proc.communicate(timeout=_TERM_GRACE_SECONDS)
+            return stdout or "", stderr or ""
+        except subprocess.TimeoutExpired:  # a grandchild still holds the pipe
+            return "", ""
     _signal_group(proc, getattr(signal, "SIGTERM", signal.SIGINT))
     try:
         return proc.communicate(timeout=_TERM_GRACE_SECONDS)
@@ -377,7 +380,7 @@ def _terminate(proc: subprocess.Popen) -> tuple[str, str]:
 def _signal_group(proc: subprocess.Popen, sig: int) -> None:
     with suppress(ProcessLookupError, PermissionError, OSError, AttributeError):
         if os.name == "posix":
-            os.killpg(os.getpgid(proc.pid), sig)
+            os.killpg(os.getpgid(proc.pid), sig)  # windows-footgun: ok — inside os.name == "posix"
         elif sig == getattr(signal, "SIGKILL", None):  # pragma: no cover - windows
             proc.kill()
         else:  # pragma: no cover - windows
@@ -387,7 +390,7 @@ def _signal_group(proc: subprocess.Popen, sig: int) -> None:
 def _spawn_isolation_kwargs() -> dict[str, Any]:
     """Own process group on POSIX (so a kill takes the tree) / hidden console on Windows."""
     if os.name == "posix":
-        return {"start_new_session": True}
+        return {"start_new_session": True}  # detached-spawn: ok — the spawn site kills the group with the child
     return {"creationflags": _hide_flags().get("creationflags", 0)}  # pragma: no cover - windows
 
 
@@ -395,9 +398,8 @@ def _hide_flags() -> dict[str, Any]:
     try:
         from hermes_cli._subprocess_compat import windows_hide_flags
         return {"creationflags": windows_hide_flags()}
-    except Exception:  # pragma: no cover - optional nicety
+    except ImportError:  # pragma: no cover - the compat module is part of every install
         return {}
-
 
 def _stderr_tail(stderr: str | None) -> str:
     """Capped, redacted child stderr: safe to put in an error a surface may render."""
@@ -518,7 +520,7 @@ def parse_vibe_output(stdout: str) -> VibeTurnOutput:
     if not entries:
         raise VibeOutputUnreadable("Vibe returned no message entries")
     if all(entry.created_at is not None for entry in entries):
-        entries.sort(key=lambda entry: entry.created_at)
+        entries.sort(key=lambda entry: entry.created_at or 0)
     turn_ids = [entry.turn_id for entry in entries if entry.turn_id]
     return VibeTurnOutput(entries=tuple(entries), session_ids=tuple(dict.fromkeys(session_ids)),
                           turn_id=turn_ids[-1] if turn_ids else None, shape=shape)

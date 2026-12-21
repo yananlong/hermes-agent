@@ -66,6 +66,20 @@ export interface CanonicalClarifyPrompt extends CanonicalSharedPrompt {
   questions?: Array<{ choices?: null | string[]; multi_select?: boolean; qid: string; question: string }>
 }
 
+/** The authority's live fanout for an accepted mid-turn correction
+ *  (`gateway/session_corrections.py::publish_accepted` / `settle`): every attached viewer paints
+ *  `text` as the user's row; the submitting client dedupes by `correction_id`. A `requeued`
+ *  frame says the turn ended before delivering the words, which now run as the named queued
+ *  admission instead. */
+export interface CanonicalCorrection {
+  admission_id?: null | string
+  correction_id: string
+  execution_generation: number
+  status: 'accepted' | 'requeued'
+  text: string
+  verb: 'redirect' | 'steer'
+}
+
 /** Events the canonical gateway publishes that the generated `tui_gateway` contract does not
  *  declare (it has no server→client prompt frames; controls ride the event stream). */
 export interface CanonicalGatewayEventMap {
@@ -73,6 +87,7 @@ export interface CanonicalGatewayEventMap {
   'approval.settled': Pick<CanonicalSharedPrompt, 'execution_generation' | 'prompt_id'>
   'clarify.request': CanonicalClarifyPrompt
   'clarify.settled': Pick<CanonicalSharedPrompt, 'execution_generation' | 'prompt_id'>
+  'correction': CanonicalCorrection
 }
 
 export type AnyGatewayEventMap = CanonicalGatewayEventMap & GatewayEventMap
@@ -199,6 +214,7 @@ export interface ConfigVoiceConfig {
   // Callers must normalize/validate at runtime.
   record_key?: unknown
   submit_mode?: unknown
+  auto_tts?: unknown
 }
 
 export interface ConfigApprovalsConfig {
@@ -510,6 +526,8 @@ export interface VoiceRecordResponse {
 export interface WakeStartResponse {
   enabled_persisted?: boolean
   hint?: string
+  /** Started, but `wake_word.enabled: true` could not be written: why. */
+  persist_error?: null | string
   owner_surface?: null | string
   phrase?: string
   provider?: string
@@ -529,6 +547,8 @@ export interface WakeStatusResponse {
   available?: boolean
   /** Config truth (wake_word.enabled). */
   enabled?: boolean
+  /** Armed, but the engine fails on every frame (see `hint`). */
+  engine_error?: string
   hint?: string
   listening?: boolean
   owned_by_caller?: boolean
@@ -554,15 +574,6 @@ export interface SessionExportResponse {
   content: string
   filename?: string
   format: string
-}
-
-export interface ReloadMcpResponse {
-  status?: string
-  message?: string
-  /** The mcp_rev the server actually loaded (re-hashed after discovery).
-   *  The client records THIS as its accepted revision, not the one it
-   *  requested — a reload that raced a config edit reports the newer rev. */
-  loaded_rev?: string
 }
 
 export interface ReloadEnvResponse {
@@ -636,6 +647,7 @@ export interface AsyncDelegationRecord {
   goal?: string | null
   role?: string | null
   model?: string | null
+  route?: Record<string, unknown> | null
   status?: string | null
   dispatched_at?: number | null
   completed_at?: number | null
@@ -650,10 +662,29 @@ export interface SubagentListResponse {
     depth?: number | null
     goal?: string | null
     model?: string | null
+    route?: Record<string, unknown> | null
+    child_session_id?: string | null
     started_at?: number | null
     status?: string | null
     tool_count?: number | null
     last_tool?: string | null
+  }[]
+  /** Finished delegate children this session already ran, enumerated from the
+   * profile's store (the live registry forgets ended children and dies with a
+   * renderer reload). A child still in `subagents` is never repeated here;
+   * optional because older gateways omit the field. */
+  stored?: {
+    subagent_id: string
+    child_session_id?: string | null
+    parent_id?: string | null
+    delegation_id?: string | null
+    depth?: number | null
+    goal?: string | null
+    model?: string | null
+    route?: Record<string, unknown> | null
+    started_at?: number | null
+    ended_at?: number | null
+    status?: string | null
   }[]
   delegations: AsyncDelegationRecord[]
 }

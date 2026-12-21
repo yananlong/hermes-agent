@@ -33,7 +33,7 @@ function Harness({ onSubmit, wedgeComposing }: { onSubmit: (text: string) => voi
       return
     }
 
-    if (event.key === 'Enter' && !event.shiftKey) {
+    if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && !event.shiftKey) {
       event.preventDefault()
       submitDraft()
     }
@@ -74,14 +74,14 @@ function Harness({ onSubmit, wedgeComposing }: { onSubmit: (text: string) => voi
 }
 
 describe('composer Enter — stale IME composition flag recovery (#44135)', () => {
-  it('sends on Enter despite a wedged composing flag when the native event says not composing', async () => {
+  it('sends on explicit Enter despite a wedged composing flag when the native event says not composing', async () => {
     const onSubmit = vi.fn()
     const { getByTestId } = render(<Harness onSubmit={onSubmit} wedgeComposing />)
     const editor = getByTestId('editor')
 
     await act(async () => {
       editor.textContent = 'hello after wedge'
-      fireEvent.keyDown(editor, { key: 'Enter', isComposing: false })
+      fireEvent.keyDown(editor, { key: 'Enter', ctrlKey: true, isComposing: false })
     })
 
     expect(onSubmit).toHaveBeenCalledWith('hello after wedge')
@@ -101,10 +101,10 @@ describe('composer Enter — stale IME composition flag recovery (#44135)', () =
 
     expect(onSubmit).not.toHaveBeenCalled()
 
-    // After compositionend, the next Enter sends normally.
+    // After compositionend, the next explicit Enter sends normally.
     await act(async () => {
       fireEvent.compositionEnd(editor)
-      fireEvent.keyDown(editor, { key: 'Enter', isComposing: false })
+      fireEvent.keyDown(editor, { key: 'Enter', ctrlKey: true, isComposing: false })
     })
 
     expect(onSubmit).toHaveBeenCalledWith('你好')

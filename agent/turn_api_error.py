@@ -16,8 +16,10 @@ import time
 from typing import Any, Dict, Optional
 
 from agent.api_error_summary import is_provider_stream_parse_error
+from agent.errors import StreamResetError
 from agent.error_classifier import RETRYABLE_CLIENT_REASONS, FailoverReason, classify_api_error
-from agent.route_verdicts import route_visit
+from agent.route_verdicts import count_failed_route_attempt, route_visit
+from agent.turn_retry_state import RouteAttemptTally
 from agent.turn_overflow import recover_from_overflow
 from agent.turn_failure_copy import _NONRETRYABLE_LABELS
 from agent.turn_recovery import (
@@ -57,14 +59,18 @@ def handle_api_error(
     conversation_history: Any, approx_tokens: Any, retry_count: Any, max_retries: Any,
     compression_attempts: Any, max_compression_attempts: Any, api_call_count: Any,
     api_request_id: Any, api_start_time: Any, effective_task_id: Any, turn_id: Any,
-    current_turn_user_idx: Any = None,
+    current_turn_user_idx: Any = None, route_attempts: Optional[RouteAttemptTally] = None,
 ) -> ApiErrorVerdict:
     """Recover from ``api_error`` in the original order. Every fallback activation must leave
     the retry loop with ``restart_with_rebuilt_messages`` armed (``"break"``) so the pre-API
     preflight re-runs against the fallback's context window (#84733)."""
     _provider_overflow_recovery_pending = False
+    failed_on_route = count_failed_route_attempt(agent, route_attempts)
 
     def _verdict(action: str, result: Optional[dict[str, Any]] = None) -> ApiErrorVerdict:
+        if action == "return" and isinstance(result, dict) and result.get("failed"):
+            # Every terminal exit, classified early returns included (on_session_end).
+            result = result | {"failure_attempts": failed_on_route}
         return ApiErrorVerdict(
             action=action, thinking_spinner=thinking_spinner, messages=messages,
             active_system_prompt=active_system_prompt, conversation_history=conversation_history,
@@ -80,6 +86,14 @@ def handle_api_error(
         thinking_spinner = None
     if agent.thinking_callback:
         agent.thinking_callback("")
+
+    # A provider restated an attempt this display already showed and could not withdraw. No
+    # retry or fallback can un-send what the surface kept, and re-streaming would append the
+    # restated attempt below it (the stream layer has already fenced this turn's deltas), so
+    # end the turn with the withdrawal's own message instead of retrying blind.
+    if isinstance(api_error, StreamResetError):
+        return _verdict("return", _stream_reset_terminal(
+            agent, api_error, messages, conversation_history, api_call_count))
 
     _recovered, active_system_prompt = recover_before_classification(
         agent, api_error, messages=messages, api_messages=api_messages, api_kwargs=api_kwargs,
@@ -240,6 +254,26 @@ def handle_api_error(
     return _verdict(_ue.action, _ue.result)
 
 
+def _stream_reset_terminal(
+    agent: Any, api_error: Exception, messages: Any, conversation_history: Any, api_call_count: Any,
+) -> dict[str, Any]:
+    """Terminal result for a withdrawal the display refused: the message *is* the error copy.
+
+    Retrying or falling back would re-stream a restated attempt below output the surface still
+    shows; the honest outcome is to stop and say why, so the user can retry deliberately.
+    """
+    from gateway.warning_notifications import TerminalFailureText  # the chat filter drops its copy
+    text = str(api_error).strip() or (
+        "The provider restarted this answer and the display could not withdraw the first attempt.")
+    agent._flush_status_buffer()
+    agent._emit_diagnostic_status(TerminalFailureText(f"❌ {text}"))
+    agent._persist_session(messages, conversation_history)
+    return {
+        "final_response": text, "messages": messages, "api_calls": api_call_count,
+        "completed": False, "failed": True, "error": text,
+    }
+
+
 def _is_local_validation_error(api_error: Any) -> bool:
     """ValueError/TypeError are local bugs, except: UnicodeEncodeError (surrogate recovery
     path), json.JSONDecodeError / provider stream-parse ValueErrors (transient provider/network failure, must retry),
@@ -254,6 +288,35 @@ def _is_local_validation_error(api_error: Any) -> bool:
     if is_provider_stream_parse_error(api_error):
         return False  # corrupted provider SSE chunk (jiter), transient — not a local bug (#65147)
     return not (isinstance(api_error, TypeError) and "nonetype" in _text and "not iterable" in _text)
+
+
+def rebuild_primary_before_fallback(agent: Any, api_error: BaseException) -> bool:
+    """False when the socket never opened (httpx ``ConnectError``/``ConnectTimeout`` in the cause
+    chain; the SDK wrapper is shared with read-side failures) and a fallback is pending: a rebuilt
+    client on the same dead endpoint repeats the failure after a 3-8 s sleep, so the chain goes
+    first (#165075). With no chain pending, the rebuild is the only recovery left."""
+    seen: set[int] = set()
+    exc: Optional[BaseException] = api_error
+    while exc is not None and id(exc) not in seen:
+        if type(exc).__name__ in ("ConnectError", "ConnectTimeout"):
+            return not agent._has_pending_fallback()
+        seen.add(id(exc))
+        exc = exc.__cause__ or exc.__context__
+    return True
+
+
+def _rebuild_primary_once(agent: Any, api_error: Any, _retry: Any, retry_count: int, max_retries: int) -> bool:
+    """Rebuild the primary client once per API call block; True opens a fresh attempt cycle."""
+    if _retry.primary_recovery_attempted or not agent._try_recover_primary_transport(
+        api_error, retry_count=retry_count, max_retries=max_retries,
+    ):
+        return False
+    _retry.primary_recovery_attempted = True
+    # Fresh attempt cycle: re-open fallback state so a follow-on 429 can still activate fallback_providers.
+    _retry.has_retried_429 = False
+    agent._fallback_index = 0
+    agent._fallback_activated = False
+    return True
 
 
 @dataclass
@@ -384,18 +447,12 @@ def settle_unrecovered_error(
                     agent.log_prefix, retry_count)
         retry_count = max_retries
     if retry_count >= max_retries:
-        # Before fallback, rebuild the primary client once per API call block for
-        # transient transport errors (stale pool, TCP reset).
-        if not _retry.primary_recovery_attempted and agent._try_recover_primary_transport(
-            api_error, retry_count=retry_count, max_retries=max_retries,
-        ):
-            _retry.primary_recovery_attempted = True
+        # Before fallback, rebuild the primary client once per API call block for transient
+        # transport errors (stale pool, TCP reset). A socket that never opened defers the rebuild
+        # behind a pending fallback chain; it is still owed when no fallback activates.
+        defer_rebuild = not _retry.primary_recovery_attempted and not rebuild_primary_before_fallback(agent, api_error)
+        if not defer_rebuild and _rebuild_primary_once(agent, api_error, _retry, retry_count, max_retries):
             retry_count = 0
-            # Fresh attempt cycle: re-open fallback state so a follow-on 429 can still
-            # activate fallback_providers.
-            _retry.has_retried_429 = False
-            agent._fallback_index = 0
-            agent._fallback_activated = False
             return _verdict("continue")
         if not _hook_declines_fallback:
             if agent._has_pending_fallback():
@@ -407,6 +464,9 @@ def settle_unrecovered_error(
                 active_system_prompt = _arm_fallback_restart(agent, api_messages, active_system_prompt, _retry)
                 retry_count = compression_attempts = 0
                 return _verdict("break")
+        if defer_rebuild and _rebuild_primary_once(agent, api_error, _retry, retry_count, max_retries):
+            retry_count = 0
+            return _verdict("continue")
         # Fallback first (above); only with nothing left to move to does the bounded auto-recovery
         # ladder park the turn on a transient outage instead of ending it (#85426, #107307).
         from agent.turn_recovery_autorecover import auto_recover_after_exhaustion

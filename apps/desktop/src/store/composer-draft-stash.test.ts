@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { afterEach, expect, it, vi } from 'vitest'
 
 import type * as ComposerStore from './composer'
@@ -52,6 +53,33 @@ afterEach(() => {
   clearSessionDraft(ALPHA)
   clearSessionDraft(GAMMA)
   window.localStorage.clear()
+})
+
+it.each([
+  ['newline-only', '\n'],
+  ['repeated-newline', '\n\n'],
+  ['trailing-newline', 'first line\n'],
+  ['spaces-only', '   ']
+])('persists %s through the real v4 store and reload', async (_label, text) => {
+  window.localStorage.clear()
+  let store = await reopen()
+  store.stashSessionDraft(ALPHA, text, [])
+
+  const stored = JSON.parse(window.localStorage.getItem(DRAFT_STASH_STORAGE_KEY) ?? '{}')
+  expect(stored.drafts?.[ALPHA]?.text).toBe(text)
+
+  store = await reopen()
+  expect(store.takeSessionDraft(ALPHA).text).toBe(text)
+})
+
+it('control: truly empty drafts do not create a v4 text entry', async () => {
+  window.localStorage.clear()
+  const store = await reopen()
+  store.stashSessionDraft(ALPHA, '', [])
+
+  const stored = JSON.parse(window.localStorage.getItem(DRAFT_STASH_STORAGE_KEY) ?? '{}')
+  expect(stored.drafts?.[ALPHA]).toBeUndefined()
+  expect((await reopen()).takeSessionDraft(ALPHA).text).toBe('')
 })
 
 it("another window's write from a stale copy neither drops nor revives this window's draft", async () => {

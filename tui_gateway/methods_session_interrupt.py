@@ -8,6 +8,11 @@ from the parent's ``register()`` via ``HandlerRegistry``.
 
 from .method_ctx import HandlerRegistry, bind_module
 
+# Underscore alias keeps this module's binding off the server namespace. The name is its own:
+# methods_tools.py imports the same helper, and bind_module refuses two split modules that
+# publish one function object under one name (the second install raised a RuntimeError).
+from gateway.session_busy_controls import steer_active_children as _deliver_steer_to_active_children
+
 _registry = HandlerRegistry()
 method = _registry.method
 
@@ -123,14 +128,20 @@ def _(rid, params: dict) -> dict:
                 logger.debug("session.interrupt wake resume failed", exc_info=True)
 
 
-def _apply_correction(rid, session: dict, verb: str, text: str, accepted_status: str) -> dict:
+def _apply_correction(rid, session: dict, verb: str, text: str, accepted_status: str,
+                      voice: str | None = None) -> dict:
     """``agent.<verb>(text)``; on acceptance record it on the live turn (mid-turn resume rebuilds the bubble)
-    and purge queued self-copies so post-turn drain cannot re-fire the old prompt."""
+    and purge queued self-copies so post-turn drain cannot re-fire the old prompt. ``voice``: the client
+    heard it said aloud (``params.voice_aside``, agent/voice_turn_route.py)."""
     try:
-        accepted = getattr(session["agent"], verb)(text)
+        accepted = getattr(session["agent"], verb)(text, **({"voice": voice} if voice else {}))
     except Exception as exc:
         return _err(rid, 5000, f"{verb} failed: {exc}")
     if accepted:
+        # A parent inside delegate_task drains its own buffer only after the tool returns: the words
+        # must also reach the children it is blocked on (the same rule the authoritative handler
+        # applies, gateway/session_busy_controls.py::steer_active_children, #112095).
+        _deliver_steer_to_active_children(session["agent"], text)
         with session["history_lock"]:
             _record_inflight_correction(session, text)
             # #84417: steer does not cancel the live original, but a server queue self-copy of that original
@@ -170,6 +181,8 @@ def _correction_method(name: str, verb: str, accepted_status: str, supported, un
     def _(rid, params: dict) -> dict:
         if not (text := (params.get("text") or "").strip()):
             return _err(rid, 4002, "text is required")
+        from agent.voice_turn_route import voice_aside_mode  # bodies run on server.py's globals
+        voice = voice_aside_mode(params.get("voice_aside"))
         session, err = _sess_nowait(params, rid)
         if err:
             return err
@@ -192,7 +205,7 @@ def _correction_method(name: str, verb: str, accepted_status: str, supported, un
         # row (#64578). 'rejected' makes the client queue it as a normal next prompt.
         if verb == "steer" and not session.get("running"):
             return _ok(rid, {"status": "rejected", "text": text})
-        return _apply_correction(rid, session, verb, text, accepted_status)
+        return _apply_correction(rid, session, verb, text, accepted_status, voice)
 
 
 # Inject text into the next tool result without interrupting (AIAgent.steer(): no new user turn, no role

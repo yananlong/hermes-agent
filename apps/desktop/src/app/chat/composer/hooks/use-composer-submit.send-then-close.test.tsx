@@ -57,6 +57,8 @@ interface Handles {
   attach: (id: string) => void
   detach: (id: string) => void
   editor: () => string
+  rawEditor: () => string
+  setEditorText: (text: string) => void
   submitDraft: () => void
 }
 
@@ -114,11 +116,17 @@ async function openPage(onSubmit: ChatBarProps['onSubmit'], pending: unknown[] =
         attach: id => mainComposerScope.add({ id, kind: 'url', label: id, refText: `@url:${id}` }),
         detach: id => mainComposerScope.remove(id),
         editor: () => composerPlainText(draft.editorRef.current!).trim(),
+        rawEditor: () => composerPlainText(draft.editorRef.current!),
+        setEditorText: text => {
+          const node = draft.editorRef.current!
+          node.replaceChildren(node.ownerDocument.createTextNode(text))
+          draft.syncDraftFromEditor()
+        },
         submitDraft: submit.submitDraft
       }
     })
 
-    return <div contentEditable data-testid="editor" ref={draft.editorRef} />
+    return <div contentEditable data-slot="composer-rich-input" data-testid="editor" ref={draft.editorRef} />
   }
 
   const page = render(<Page />)
@@ -146,6 +154,14 @@ const outboxKeys = () =>
   Array.from({ length: window.localStorage.length }, (_, index) => window.localStorage.key(index) ?? '').filter(key =>
     key.startsWith('hermes:composer-outbox:')
   )
+
+const storedText = () => {
+  const stored = JSON.parse(window.localStorage.getItem('hermes:composer-drafts:v4') ?? '{}') as {
+    drafts?: Record<string, { text?: string | null }>
+  }
+
+  return stored.drafts?.['stored-B']?.text
+}
 
 // The notice that a restored send came back without its attachments (this page's notification store).
 const attachmentsNotice = async () =>
@@ -398,3 +414,68 @@ it('a file removed from a given-back draft is never resent under the old send', 
   expect(reopened.mock.calls[0][1]?.submission_id).not.toBe(timedOut.mock.calls[0][1]?.submission_id)
   expect(await attachmentsNotice()).toBeUndefined()
 }, 30_000)
+
+async function journalTextOnlyInterruptedSend() {
+  saveDraft('original words')
+  const cutOff = vi.fn<ChatBarProps['onSubmit']>(() => new Promise<boolean>(() => {}))
+  await openPage(cutOff)
+  act(() => handles.submitDraft())
+  expect(cutOff).toHaveBeenCalledTimes(1)
+  closeWindow()
+  expect(outboxKeys()).toHaveLength(1)
+}
+
+it.each([
+  ['newline-only', '\n'],
+  ['spaces-only', '   ']
+] as const)('draft-presence: a stored %s draft survives interrupted-send recovery', async (_label, text) => {
+  await journalTextOnlyInterruptedSend()
+  const { stashSessionDraft } = await import('@/store/composer')
+  stashSessionDraft('stored-B', text, [])
+  expect(storedText()).toBe(text)
+
+  await openPage(vi.fn<ChatBarProps['onSubmit']>(async () => true))
+  await act(async () => {
+    await new Promise(resolve => setTimeout(resolve, 600))
+  })
+
+  expect({
+    rawEditor: handles.rawEditor(),
+    storedText: storedText(),
+    outboxCount: outboxKeys().length
+  }).toEqual({ rawEditor: text, storedText: text, outboxCount: 1 })
+})
+
+it.each([
+  ['newline-only', '\n'],
+  ['spaces-only', '   ']
+] as const)('draft-presence: %s typed during the owner check is not replaced', async (_label, text) => {
+  await journalTextOnlyInterruptedSend()
+  let answer = () => {}
+  transcript.gate = new Promise<void>(resolve => (answer = resolve))
+  await openPage(vi.fn<ChatBarProps['onSubmit']>(async () => true))
+
+  act(() => handles.setEditorText(text))
+  expect(handles.rawEditor()).toBe(text)
+  await act(async () => {
+    answer()
+    await new Promise(resolve => setTimeout(resolve, 600))
+  })
+
+  expect({
+    rawEditor: handles.rawEditor(),
+    storedText: storedText(),
+    outboxCount: outboxKeys().length
+  }).toEqual({ rawEditor: text, storedText: text, outboxCount: 1 })
+})
+
+it('draft-presence control: a truly empty draft still recovers and drains an interrupted send', async () => {
+  await journalTextOnlyInterruptedSend()
+  await openPage(vi.fn<ChatBarProps['onSubmit']>(async () => true))
+  await waitFor(() => expect(handles.editor()).toBe('original words'))
+
+  expect({
+    editor: handles.editor(),
+    outboxCount: outboxKeys().length
+  }).toEqual({ editor: 'original words', outboxCount: 0 })
+})

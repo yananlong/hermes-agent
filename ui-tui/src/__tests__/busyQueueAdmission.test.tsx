@@ -54,6 +54,7 @@ function mount(busyInputMode: 'queue' | 'interrupt' | 'steer' = 'queue', cancel:
   const gw = { request, isCanonical: true } as any
   let queue!: ReturnType<typeof useQueue>
   let submission!: ReturnType<typeof useSubmission>
+  const painted: Array<{ role: string; text: string }> = []
 
   const noop = () => {}
 
@@ -75,7 +76,7 @@ function mount(busyInputMode: 'queue' | 'interrupt' | 'steer' = 'queue', cancel:
     const ui = useStore($uiState)
     queue = useQueue(gw)
     submission = useSubmission({
-      appendMessage: noop,
+      appendMessage: (msg: any) => { painted.push({ role: msg.role, text: msg.text }) },
       composerActions: { ...queue, prependQueue: queue.prependQ, takeQueue: queue.takeQ, removeQueue: queue.removeQ,
         pushHistory: noop, clearIn: noop } as any,
       composerRefs: { queueRef: queue.queueRef, queueEditRef: queue.queueEditRef, tokensRef: { current: [] } } as any,
@@ -94,7 +95,7 @@ function mount(busyInputMode: 'queue' | 'interrupt' | 'steer' = 'queue', cancel:
   })
 
   return {
-    calls, request, fanout,
+    calls, request, fanout, painted,
     get queue() { return queue }, get submission() { return submission },
     cleanup() { instance.unmount(); turnController.fullReset(); resetUiState(); vi.unstubAllEnvs(); rmSync(home, { recursive: true, force: true }) }
   }
@@ -200,6 +201,8 @@ it('never replays an ambiguous non-idempotent busy correction or falls back to q
     expect(h.calls).toEqual([{ method: 'session.steer', params: first }])
     expect(first).not.toHaveProperty('submission_id')
     expect(loadPendingInputs(captureDestination())[0]).toMatchObject({ controlMethod: 'session.steer', executionGeneration: 1 })
+    // A refused correction never paints as accepted words.
+    expect(h.painted.filter(msg => msg.role === 'user')).toEqual([])
   } finally { h.cleanup() }
 })
 
@@ -210,7 +213,7 @@ it('retires a generation-matched redirect acknowledgement without resetting the 
     h.request.mockImplementation(async (method, params) => {
       h.calls.push({method, params});
 
- return { status: 'redirected', execution_generation: params.execution_generation } as any
+      return { status: 'redirected', execution_generation: params.execution_generation } as any
     })
     h.submission.dispatchSubmission('redirect correction')
     await expect.poll(() => h.calls.length).toBe(1)
@@ -218,6 +221,8 @@ it('retires a generation-matched redirect acknowledgement without resetting the 
     await expect.poll(() => h.queue.queueRef.current.length).toBe(0)
     expect(loadPendingInputs(captureDestination())).toEqual([])
     expect($uiState.get()).toMatchObject({ busy: true, status: 'running…' })
+    // The accepted words are the user's message on screen, not only a receipt line.
+    await expect.poll(() => h.painted.filter(msg => msg.role === 'user')).toEqual([{ role: 'user', text: 'redirect correction' }])
   } finally { h.cleanup() }
 })
 

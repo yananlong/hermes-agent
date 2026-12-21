@@ -1,11 +1,15 @@
 import { atom, computed } from 'nanostores'
 
-import { findGroup, findGroupOfPane } from '@/components/pane-shell/tree/model'
-import { $activeTreeGroup, $layoutTree } from '@/components/pane-shell/tree/store'
-import { $workspaceMode } from '@/components/pane-shell/workspace-scope'
+import { findGroup, findGroupOfPane, type LayoutNode } from '@/components/pane-shell/tree/model'
+import { resolveDisplayedGroupPanes } from '@/components/pane-shell/tree/renderer/strip-visibility'
+import { $activeTreeGroup, $hiddenTreePanes, $layoutTree, $narrowViewport } from '@/components/pane-shell/tree/store'
+import { $routeCollapsedPanes } from '@/components/pane-shell/tree/store-route-collapse'
+import { $workspaceMode, $workspaceOwnerKey, workspaceScopeKey } from '@/components/pane-shell/workspace-scope'
+import { registry } from '@/contrib/registry'
+import type { Contribution } from '@/contrib/types'
 
 import { $selectedStoredSessionId } from './session'
-
+import { isRegisteredToolPanelPane } from './tool-panel-panes'
 // A chat surface: the primary's workspace or a session tile. Everything else a
 // zone can show — the sessions list, Files, Terminal, a preview tab — is chrome.
 export const TILE_PANE_PREFIX = 'session-tile:'
@@ -22,7 +26,7 @@ const $lastContentPane = atom<null | string>(null)
 export const $lastApprovalContentPane = atom<null | string>(null)
 
 export const isApprovalContentPane = (paneId?: string): paneId is string =>
-  isChatPane(paneId) || Boolean(paneId?.startsWith(PLUGIN_PANE_PREFIX))
+  isChatPane(paneId) || Boolean(paneId?.startsWith(PLUGIN_PANE_PREFIX) && !isRegisteredToolPanelPane(paneId))
 
 // Chrome owns focus: follow the remembered group when it fronts another
 // content pane (⌘1..9, drag-to-split) so a preview covering it later keeps it.
@@ -106,4 +110,90 @@ export const $focusedSessionIsTile = computed($focusedTreePaneId, active =>
 
 export const $focusedStoredSessionId = computed([$focusedTreePaneId, $selectedStoredSessionId], (active, selected) =>
   active?.startsWith(TILE_PANE_PREFIX) ? active.slice(TILE_PANE_PREFIX.length) : selected
+)
+
+/** The `paneFor` the count feeds the renderer's resolver. Every ordinary pane answers from the
+ *  registry, so a stale tool pane the strip cannot paint is never taken for the zone's front tab.
+ *  A CHAT pane answers by its id: `workspace` and the `session-tile:`s the mirror owns ARE the
+ *  chats, and their contribution is registered with the pane — a tree that still names one for the
+ *  beat after its entry left is a teardown, not a chat that vanished from the screen, and reading it
+ *  as one would drop that chat's previews mid-sweep. */
+function paneFor(registered: readonly Contribution[], id: string): Contribution | undefined {
+  return registered.find(contribution => contribution.id === id) ?? (isChatPane(id) ? { area: 'panes', id } : undefined)
+}
+
+/** The chat panes on screen in the layout tree, in tree order: `workspace` (the primary chat) and
+ *  any `session-tile:` tiles. A zone answers with the pane it PAINTS — its front tab while that tab
+ *  can show, else the pane the renderer falls back to — and "can show" is the RENDERER's rule: it
+ *  comes from the renderer's own resolver (`resolveDisplayedGroupPanes`) with the inputs the
+ *  renderer passes, never a copy of it. A pane the strip does not paint — unregistered (a pane left
+ *  over from another profile's tree), chrome-hidden, route-collapsed, narrow-collapsed, or not the
+ *  zone's remembered front tab — is not the chat on screen. Shared by the tool panel (it belongs to
+ *  the chats on screen) and the preview drawer (it lists their tabs). A minimized zone paints
+ *  nothing and the renderer never mounts it, so it is skipped here. */
+function chatPaneIds(tree: LayoutNode, hidden: ReadonlySet<string>, routeCollapsed: ReadonlySet<string>): string[] {
+  const panes: string[] = []
+  const narrow = $narrowViewport.get()
+  const memoryKey = workspaceScopeKey($workspaceMode.get(), $workspaceOwnerKey.get())
+  const registered = registry.getArea('panes')
+
+  const visit = (node: LayoutNode) => {
+    if (node.type === 'split') {
+      node.children.forEach(visit)
+
+      return
+    }
+
+    if (node.minimized) {
+      return
+    }
+
+    const { activeId } = resolveDisplayedGroupPanes(node, {
+      hiddenPanes: hidden,
+      memoryKey,
+      narrow,
+      paneFor: id => paneFor(registered, id),
+      routeCollapsed
+    })
+
+    if (activeId && isChatPane(activeId)) {
+      panes.push(activeId)
+    }
+  }
+
+  visit(tree)
+
+  return panes
+}
+
+// Kept referentially stable while the shape holds: a sash drag rewrites the tree every frame, and a
+// fresh array per write would re-run every subscriber (the preview drawer's mirror included).
+let lastChatPanesKey = ''
+let lastChatPanes: string[] = []
+
+export const $visibleChatPaneIds = computed(
+  [$layoutTree, $hiddenTreePanes, $routeCollapsedPanes, $narrowViewport, $workspaceMode, $workspaceOwnerKey],
+  (tree, hidden, routeCollapsed) => {
+    const next = tree ? chatPaneIds(tree, hidden, routeCollapsed) : []
+    const key = next.join('\n')
+
+    if (key !== lastChatPanesKey) {
+      lastChatPanesKey = key
+      lastChatPanes = next
+    }
+
+    return lastChatPanes
+  }
+)
+
+/** The stored session each chat pane on screen shows: a tile's own id, or the primary selection
+ *  behind `workspace`. */
+export const $visibleChatSessionIds = computed([$visibleChatPaneIds, $selectedStoredSessionId], (paneIds, selected) =>
+  [
+    ...new Set(
+      paneIds
+        .map(paneId => (paneId.startsWith(TILE_PANE_PREFIX) ? paneId.slice(TILE_PANE_PREFIX.length) : selected))
+        .filter((id): id is string => Boolean(id))
+    )
+  ]
 )

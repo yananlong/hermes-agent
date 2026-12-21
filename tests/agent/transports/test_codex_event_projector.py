@@ -73,6 +73,22 @@ class TestProjectionInvariants:
         r = p.project({"method": "totally/unknown", "params": {}})
         assert r.messages == []
 
+    def test_native_compaction_is_not_assistant_text_or_a_reasoning_boundary(self) -> None:
+        p = CodexEventProjector()
+        p.project({"method": "item/completed", "params": {"item": {
+            "type": "reasoning", "id": "reason", "summary": ["Reviewing the task."]
+        }}})
+        result = p.project({"method": "item/completed", "params": {"item": {
+            "type": "contextCompaction", "id": "compact", "startedAtMs": 123, "completedAtMs": 456
+        }}})
+        assert result.messages == []
+        assert result.is_tool_iteration is False
+        response = p.project({"method": "item/completed", "params": {"item": {
+            "type": "agentMessage", "id": "answer", "text": "Done."
+        }}})
+        assert response.messages[0]["content"] == "Done."
+        assert response.messages[0]["reasoning"] == "Reviewing the task."
+
 
 class TestCommandExecutionProjection:
     """Real captured notification → assistant tool_call + tool result."""
@@ -440,6 +456,25 @@ class TestUserAndOpaqueProjection:
         assert msgs[0]["role"] == "user"
         assert "hello" in msgs[0]["content"]
         assert "world" in msgs[0]["content"]
+        assert "[image]" in msgs[0]["content"]
+
+    def test_attachment_only_user_message_remains_visible_without_private_data(self) -> None:
+        item = {
+            "type": "userMessage", "id": "u2",
+            "content": [
+                {"type": "localImage", "path": "/private/work/secret.png"},
+                {"type": "input_audio", "data": "private-audio-payload"},
+                {"type": "localFile", "path": "/private/work/secret.txt"},
+            ],
+        }
+        message = CodexEventProjector().project(
+            {"method": "item/completed", "params": {"item": item}}
+        ).messages[0]
+
+        assert message["role"] == "user"
+        assert message["content"] == "[image]\n[audio]\n[file]"
+        assert "/private/" not in message["content"]
+        assert "private-audio-payload" not in message["content"]
 
     def test_opaque_item_recorded_without_fabricated_tool_calls(self) -> None:
         item = {"type": "plan", "id": "p1", "text": "do the thing"}
@@ -530,6 +565,61 @@ class TestSubagentActivityProjection:
         assert tool["tool_name"] == "codex_subagent_activity" and tool["content"] == ""
         assert assistant["display_metadata"]["codex_native"] is True
         assert tool["display_metadata"]["codex_native"] is True
+
+    def test_activity_preserves_genuine_nested_route_and_provider_metadata(self) -> None:
+        secret = "«redacted:ghp_…»"
+        item = {
+            "type": "subAgentActivity", "id": "activity-route", "kind": "completed",
+            "agentThreadId": "019e1a94-352b-71e1-b214-e5c67c9ec190",
+            "model": "requested-model", "provider": "requested-provider", "reasoningEffort": "low",
+            "route": {
+                "backend": "advanced-delegation", "label": "deep", "provider": "resolved-provider",
+                "model": "resolved-model", "reasoning_effort": None, "api_key": secret,
+            },
+        }
+        assistant, _tool = CodexEventProjector().project(
+            {"method": "item/completed", "params": {"item": item}}
+        ).messages
+        args = json.loads(assistant["tool_calls"][0]["function"]["arguments"])
+
+        assert args["provider"] == "requested-provider"
+        assert args["route"] == {
+            "backend": "advanced-delegation", "label": "deep", "provider": "resolved-provider",
+            "model": "resolved-model", "reasoning_effort": None,
+        }
+        assert secret not in json.dumps(assistant)
+
+    def test_activity_does_not_invent_a_route_for_flat_thread_metadata(self) -> None:
+        item = {
+            "type": "subAgentActivity", "id": "activity-flat", "kind": "started",
+            "agentThreadId": "019e1a94-352b-71e1-b214-e5c67c9ec190",
+            "model": "requested-model", "provider": "requested-provider",
+        }
+        assistant, _tool = CodexEventProjector().project(
+            {"method": "item/completed", "params": {"item": item}}
+        ).messages
+        args = json.loads(assistant["tool_calls"][0]["function"]["arguments"])
+
+        assert args["provider"] == "requested-provider"
+        assert "route" not in args
+
+    def test_activity_route_metadata_is_bounded_and_drops_private_fields(self) -> None:
+        item = {
+            "type": "subAgentActivity", "id": "activity-route-bounds", "kind": "started",
+            "agentThreadId": "019e1a94-352b-71e1-b214-e5c67c9ec190",
+            "route": {
+                "provider": "resolved-provider", "model": "m" * 70_000,
+                "reasoning_effort": "r" * 200, "private": "«redacted:ghp_…»",
+            },
+        }
+        assistant, _tool = CodexEventProjector().project(
+            {"method": "item/completed", "params": {"item": item}}
+        ).messages
+        args = json.loads(assistant["tool_calls"][0]["function"]["arguments"])
+
+        assert args["route"] == {"provider": "resolved-provider"}
+        assert len(json.dumps(args)) <= 64 * 1024
+        assert "«redacted:ghp_…»" not in json.dumps(assistant)
 
     def test_activity_sanitizes_local_paths_and_redacts_fields(self) -> None:
         item = {

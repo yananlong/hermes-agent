@@ -10,6 +10,8 @@ import {
   pruneDelegateFallbackSubagents,
   pruneFinishedSessionSubagents,
   reconcileSubagentSnapshot,
+  subagentRouteIdentity,
+  subagentsForComposer,
   subagentsForPanel,
   upsertSubagent
 } from './subagents'
@@ -27,6 +29,86 @@ describe('subagent store', () => {
     const item = listFor('s1')[0]
     expect(item?.status).toBe('completed')
     expect(item?.summary).toBe('done')
+  })
+
+  it('normalizes the resolved route and flat effort at the consumer boundary', () => {
+    upsertSubagent('s1', {
+      goal: 'routed work',
+      status: 'running',
+      subagent_id: 'routed',
+      task_index: 0,
+      model: 'requested-model',
+      reasoning_effort: 'low',
+      route: { provider: 'openai-codex', model: 'resolved-model', reasoning_effort: 'high' }
+    })
+
+    expect(listFor('s1')[0]).toMatchObject({
+      model: 'resolved-model',
+      provider: 'openai-codex',
+      reasoningEffort: 'high'
+    })
+
+    upsertSubagent('s1', {
+      subagent_id: 'routed',
+      task_index: 0,
+      model: 'flat-model',
+      reasoningEffort: 'medium'
+    })
+    expect(listFor('s1')[0]).toMatchObject({ model: 'resolved-model', reasoningEffort: 'high' })
+  })
+
+  it('keeps null route fields unknown and never resurrects flat or previous metadata', () => {
+    expect(
+      subagentRouteIdentity({
+        model: 'requested-model',
+        provider: 'requested-provider',
+        reasoning_effort: 'low',
+        route: { model: null, provider: null, reasoning_effort: null }
+      })
+    ).toEqual({})
+
+    upsertSubagent('s1', {
+      goal: 'unknown route',
+      status: 'running',
+      subagent_id: 'unknown-route',
+      task_index: 0,
+      model: 'requested-model',
+      provider: 'requested-provider',
+      reasoning_effort: 'low',
+      route: { model: null, provider: null, reasoning_effort: null }
+    })
+    expect(listFor('s1')[0]?.model).toBeUndefined()
+    expect(listFor('s1')[0]?.provider).toBeUndefined()
+    expect(listFor('s1')[0]?.reasoningEffort).toBeUndefined()
+
+    upsertSubagent('s1', {
+      subagent_id: 'unknown-route',
+      task_index: 0,
+      model: 'later-flat-model',
+      provider: 'later-flat-provider',
+      reasoningEffort: 'medium'
+    })
+    expect(listFor('s1')[0]?.model).toBeUndefined()
+    expect(listFor('s1')[0]?.provider).toBeUndefined()
+    expect(listFor('s1')[0]?.reasoningEffort).toBeUndefined()
+  })
+
+  it('uses flat identity only when no route object exists', () => {
+    upsertSubagent('s1', {
+      goal: 'flat work',
+      status: 'running',
+      subagent_id: 'flat',
+      task_index: 0,
+      model: 'flat-model',
+      provider: 'flat-provider',
+      reasoningEffort: 'medium'
+    })
+
+    expect(listFor('s1')[0]).toMatchObject({
+      model: 'flat-model',
+      provider: 'flat-provider',
+      reasoningEffort: 'medium'
+    })
   })
 
   it('accepts a terminal subagent.complete for an interrupted session, and still drops live progress', () => {
@@ -124,6 +206,91 @@ describe('subagent store', () => {
     expect(listFor('live').map(item => item.id)).toEqual(['sa-1'])
   })
 
+  it('enriches a terminal row from a later route-bearing completion without resurrecting it', () => {
+    upsertSubagent('owner', {
+      child_session_id: 'old-child',
+      goal: 'terminal route',
+      status: 'completed',
+      subagent_id: 'terminal-route',
+      task_index: 0,
+      model: 'requested-old',
+      provider: 'provider-old',
+      reasoningEffort: 'low'
+    })
+    const before = listFor('owner')[0]
+
+    upsertSubagent(
+      'owner',
+      {
+        child_session_id: 'new-child',
+        goal: 'terminal route',
+        status: 'completed',
+        subagent_id: 'terminal-route',
+        task_index: 0,
+        model: 'requested-new',
+        route: { provider: 'provider-b', model: 'model-b', reasoning_effort: 'high' }
+      },
+      false,
+      'subagent.complete'
+    )
+
+    const after = listFor('owner')[0]
+    expect(after).toMatchObject({
+      status: 'completed',
+      model: 'model-b',
+      provider: 'provider-b',
+      reasoningEffort: 'high',
+      sessionId: 'new-child'
+    })
+    expect(after?.stream).toBe(before?.stream)
+
+    upsertSubagent(
+      'owner',
+      { goal: 'terminal route', status: 'running', subagent_id: 'terminal-route', task_index: 0, text: 'late' },
+      false,
+      'subagent.progress'
+    )
+    expect(listFor('owner')[0]?.status).toBe('completed')
+    expect(listFor('owner')[0]?.stream).toBe(before?.stream)
+  })
+
+  it('enriches an existing terminal row from a later durable failed delegation', () => {
+    upsertSubagent('owner', {
+      goal: 'Audit billing',
+      status: 'failed',
+      subagent_id: 'sa-1',
+      delegation_id: 'd1',
+      task_index: 0,
+      model: 'requested-old'
+    })
+
+    reconcileSubagentSnapshot(
+      'owner',
+      [],
+      [
+        {
+          completed_at: 1_700_000_000,
+          delegation_id: 'd1',
+          dispatched_at: 1_699_999_700,
+          error: 'boom',
+          goal: 'Audit billing',
+          status: 'error',
+          task_index: 0,
+          route: { provider: 'provider-b', model: 'model-b', reasoning_effort: 'high' }
+        }
+      ]
+    )
+
+    expect(listFor('owner')).toHaveLength(1)
+    expect(listFor('owner')[0]).toMatchObject({
+      id: 'sa-1',
+      status: 'failed',
+      model: 'model-b',
+      provider: 'provider-b',
+      reasoningEffort: 'high'
+    })
+  })
+
   it('builds parent/child trees', () => {
     upsertSubagent('s1', { goal: 'parent', status: 'running', subagent_id: 'p', task_index: 0 })
     upsertSubagent('s1', { goal: 'child', parent_id: 'p', status: 'queued', subagent_id: 'c', task_index: 1 })
@@ -188,6 +355,59 @@ describe('subagent store', () => {
     expect(item?.stream.find(e => e.kind === 'tool')?.text).toContain('Search Files')
     expect(item?.stream.find(e => e.kind === 'thinking')?.text).toBe('plan the search order')
     expect(item?.stream.find(e => e.kind === 'summary')?.text).toBe('search complete')
+  })
+
+  it('keeps verbatim reasoning per child, separate from reply preview, and bounds retained text', () => {
+    upsertSubagent('s1', { goal: 'first', status: 'running', subagent_id: 'a', task_index: 0 }, true, 'subagent.start')
+    upsertSubagent('s1', { goal: 'second', status: 'running', subagent_id: 'b', task_index: 1 }, true, 'subagent.start')
+    upsertSubagent('s1', { subagent_id: 'a', task_index: 0, text: '  first line\n' }, false, 'subagent.reasoning')
+    upsertSubagent('s1', { subagent_id: 'a', task_index: 0, text: ' reply preview ' }, false, 'subagent.thinking')
+    upsertSubagent('s1', { subagent_id: 'b', task_index: 1, text: 'other child' }, false, 'subagent.reasoning')
+    upsertSubagent('s1', { subagent_id: 'a', task_index: 0, text: '\tsecond line  ' }, false, 'subagent.reasoning')
+
+    const first = listFor('s1').find(item => item.id === 'a')
+    const second = listFor('s1').find(item => item.id === 'b')
+    expect(first?.reasoning).toBe('  first line\n\tsecond line  ')
+    expect(first?.stream.find(entry => entry.kind === 'thinking')?.text).toBe('reply preview')
+    expect(first?.stream.some(entry => entry.text.includes('first line'))).toBe(false)
+    expect(second?.reasoning).toBe('other child')
+
+    upsertSubagent('s1', { subagent_id: 'a', task_index: 0, text: 'x'.repeat(9000) }, false, 'subagent.reasoning')
+    const bounded = listFor('s1').find(item => item.id === 'a')
+    expect(bounded?.reasoning).toHaveLength(8 * 1024)
+    expect(bounded?.reasoning?.endsWith('x'.repeat(8 * 1024))).toBe(true)
+    expect(bounded?.reasoningTruncated).toBe(true)
+  })
+
+  it('renders a tool call as a readable label and keeps the structured arguments out of the row', () => {
+    upsertSubagent(
+      's1',
+      { goal: 'inspect', status: 'running', subagent_id: 'a', task_index: 0 },
+      true,
+      'subagent.start'
+    )
+    upsertSubagent(
+      's1',
+      {
+        subagent_id: 'a',
+        task_index: 0,
+        tool_args: { path: 'src/app.ts', pattern: 'subagent' },
+        tool_call_id: 'c1',
+        tool_name: 'search_files',
+        tool_preview: 'subagent in src/app.ts'
+      },
+      false,
+      'subagent.tool'
+    )
+
+    const row = listFor('s1').find(item => item.id === 'a')
+    const line = row?.stream.at(-1)
+    expect(line?.kind).toBe('tool')
+    // One readable label line — the argument object itself never reaches the view.
+    expect(line?.text).toBe('Search Files("subagent in src/app.ts")')
+    expect(line?.text).not.toContain('{')
+    expect(JSON.stringify(row)).not.toContain('tool_args')
+    expect(JSON.stringify(row)).not.toContain('[object Object]')
   })
 
   it('prunes delegate fallback rows once native events arrive', () => {
@@ -272,6 +492,24 @@ describe('subagent store', () => {
 
     expect(ids).toEqual(['live-a', 'live-b'])
     expect(activeSubagentCount(listFor('s1'))).toBe(2)
+  })
+
+  it('bounds retained composer history across turns without reviving retired children', () => {
+    for (let index = 0; index < 105; index += 1) {
+      upsertSubagent('s1', { goal: `Task ${index}`, status: 'completed', subagent_id: `done-${index}` })
+      pruneFinishedSessionSubagents('s1')
+    }
+
+    const retained = subagentsForComposer(listFor('s1'))
+    expect(retained).toHaveLength(100)
+    expect(retained[0].id).toBe('done-5')
+    expect(retained.at(-1)?.id).toBe('done-104')
+    upsertSubagent('s1', { status: 'running', subagent_id: 'done-0' }, true, 'subagent.start')
+    expect(listFor('s1')).toEqual([])
+    expect(subagentsForComposer(listFor('s1'))).toHaveLength(100)
+
+    clearSessionSubagents('s1')
+    expect(subagentsForComposer(listFor('s1'))).toEqual([])
   })
 
   // Companion test: after prune, a late `subagent.complete` event for a

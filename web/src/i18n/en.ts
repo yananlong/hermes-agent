@@ -112,6 +112,8 @@ export const en: Translations = {
       "Your agent's disk is filling up. Consider clearing old sessions or expanding its storage.",
     multiplexStandaloneBanner:
       "Your gateway serves only one profile. Not served: {profiles}. Why: {reason}. Fix: hermes gateway migrate --multiplex",
+    dashboardDeprecatedBanner:
+      "The Web Dashboard is deprecated: the gateway's Webapp (`hermes webapp`) and Hermes Desktop replace it. See what a move would do with `hermes gateway migrate --backends --apply --dry-run`.",
     dismiss: "Dismiss",
     sharedMetricsTitle: "Help improve Hermes?",
     sharedMetricsBody:
@@ -244,6 +246,8 @@ export const en: Translations = {
       `This host can append to ${label} threads, so new turns from here continue the same one.`,
     linkedHostUnnamed: "the gateway host",
     newChat: "New chat",
+    loadOlder: "Load older history",
+    loadOlderFailed: "Could not load older history",
     workspace: "workspace",
     workspaceDefault: "Default",
     workspaceRescan: "Rescan repositories",
@@ -428,6 +432,7 @@ export const en: Translations = {
     editDescription: "Edit description",
     descriptionSaved: "Description saved",
     reviewBadge: "review",
+    unfinishedDelete: "Delete did not finish",
     autoGenerate: "Auto-generate",
     generating: "Generating…",
     describeFailed: "Could not generate description",

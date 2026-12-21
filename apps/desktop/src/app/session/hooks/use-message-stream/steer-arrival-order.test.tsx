@@ -380,6 +380,139 @@ describe('steer mid-turn keeps arrival order (user bubble never above prior outp
     }
   })
 
+  it('keeps one row when a tile correction fanout arrives before its ACK', async () => {
+    await mountHarness(true)
+    emit({ authority_epoch: 1, execution_generation: 1, payload: {}, session_id: SID, type: 'message.start' })
+    emit({ payload: { text: 'tile output' }, session_id: SID, type: 'message.delta' })
+    await flushDeltas()
+
+    let accept!: (result: { correction_id: string; status: string }) => void
+    requestGatewayMock.mockImplementationOnce(
+      () => new Promise(resolve => { accept = resolve })
+    )
+    let pending!: Promise<boolean>
+    act(() => { pending = redirect!('tile correction') })
+
+    // The authority fans the acceptance out before answering the submitting RPC.
+    emit({
+      authority_epoch: 1,
+      execution_generation: 1,
+      payload: {
+        correction_id: 'c-tile',
+        execution_generation: 1,
+        status: 'accepted',
+        text: 'tile correction',
+        verb: 'redirect'
+      },
+      session_id: SID,
+      type: 'correction' as GatewayEvent['type']
+    })
+    await act(async () => {
+      accept({ correction_id: 'c-tile', status: 'redirected' })
+      await expect(pending).resolves.toBe(true)
+    })
+
+    const rows = states.get(SID)!.messages.filter(
+      message => message.role === 'user' && chatMessageText(message) === 'tile correction'
+    )
+    expect(rows).toHaveLength(1)
+    expect(rows[0]?.correctionId).toBe('c-tile')
+  })
+
+  it('claims a tile correction ACK identity before a later fanout', async () => {
+    await mountHarness(true)
+    emit({ authority_epoch: 1, execution_generation: 1, payload: {}, session_id: SID, type: 'message.start' })
+    requestGatewayMock.mockImplementationOnce(async () => ({
+      correction_id: 'c-tile-ack',
+      status: 'redirected'
+    }))
+
+    await act(async () => {
+      await expect(redirect!('tile ACK correction')).resolves.toBe(true)
+    })
+
+    const claimed = states.get(SID)!.messages.find(
+      message => message.role === 'user' && chatMessageText(message) === 'tile ACK correction'
+    )
+    expect(claimed?.correctionId).toBe('c-tile-ack')
+    expect(states.get(SID)!.correctionLedger?.painted.has('c-tile-ack')).toBe(true)
+
+    emit({
+      authority_epoch: 1,
+      execution_generation: 1,
+      payload: {
+        correction_id: 'c-tile-ack',
+        execution_generation: 1,
+        status: 'accepted',
+        text: 'tile ACK correction',
+        verb: 'redirect'
+      },
+      session_id: SID,
+      type: 'correction' as GatewayEvent['type']
+    })
+
+    const rows = states.get(SID)!.messages.filter(
+      message => message.role === 'user' && chatMessageText(message) === 'tile ACK correction'
+    )
+    expect(rows).toHaveLength(1)
+  })
+
+  it('keeps a tile correction visible when its optimistic row disappears before the ACK', async () => {
+    await mountHarness(true)
+    emit({ authority_epoch: 1, execution_generation: 1, payload: {}, session_id: SID, type: 'message.start' })
+
+    const text = 'tile missing-row correction'
+    let accept!: (result: { correction_id: string; status: string }) => void
+    requestGatewayMock.mockImplementationOnce(
+      () => new Promise(resolve => { accept = resolve })
+    )
+    let pending!: Promise<boolean>
+    act(() => { pending = redirect!(text) })
+
+    const optimistic = states.get(SID)!.messages.find(
+      message => message.role === 'user' && message.correction === true && chatMessageText(message) === text
+    )
+    expect(optimistic).toBeDefined()
+
+    // The optimistic row disappeared while the RPC was still in flight.
+    act(() => {
+      const current = states.get(SID)!
+      states.set(SID, {
+        ...current,
+        messages: current.messages.filter(message => message.id !== optimistic!.id)
+      })
+    })
+
+    await act(async () => {
+      accept({ correction_id: 'c-tile-missing', status: 'redirected' })
+      await expect(pending).resolves.toBe(true)
+    })
+
+    emit({
+      authority_epoch: 1,
+      execution_generation: 1,
+      payload: {
+        correction_id: 'c-tile-missing',
+        execution_generation: 1,
+        status: 'accepted',
+        text,
+        verb: 'redirect'
+      },
+      session_id: SID,
+      type: 'correction' as GatewayEvent['type']
+    })
+
+    const rows = states.get(SID)!.messages.filter(
+      message =>
+        message.role === 'user' &&
+        message.correction === true &&
+        message.hidden !== true &&
+        chatMessageText(message) === text
+    )
+    expect(rows).toHaveLength(1)
+    expect(rows[0]?.correctionId).toBe('c-tile-missing')
+  })
+
   it.each([false, true])('a delayed accepted redirect does not move its correction past a new reply (tile=%s)', async tile => {
     await mountHarness(tile)
     emit({ payload: {}, session_id: SID, type: 'message.start' })

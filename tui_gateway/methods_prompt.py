@@ -4,7 +4,10 @@ Bodies are rebound onto server.py's globals at install time (see
 method_ctx.bind_module), so they reference server.py globals bare.
 """
 
+from typing import Any
 import contextlib
+
+from tui_gateway import user_device_sidecar
 
 from .method_ctx import HandlerRegistry, bind_module
 
@@ -484,18 +487,112 @@ def _archived_user_turns(session, sid, history, cut_index, survivor_ids) -> int:
     return archived
 
 
+def _proven_linked_kind(store, session_id: str) -> str | None:
+    """The linked agent when the stored row PROVABLY carries a pointer marker, else ``None``.
+
+    ``row_model_config`` answers ``{}`` when no row reader is available, which proves nothing
+    either way; only a readable row's markers may short-circuit the truncation-consent gate. A
+    row it refuses as unreadable is handled by the caller's fail-closed re-check.
+    """
+    from hermes_cli.foreign_linked_store import LinkedConfigUnreadable, linked_foreign_kind, row_model_config
+
+    try:
+        row_model_config(store, session_id)
+    except LinkedConfigUnreadable:
+        return None
+    return linked_foreign_kind(store, session_id)
+
+
+def _linked_truncation_refusal(rid, kind: str) -> dict:
+    """The one refusal for any truncation-shaped request on a pointer row."""
+    from hermes_cli.foreign_linked_store import linked_foreign_label
+
+    return _err(rid, 4008, f"Editing or regenerating a linked {linked_foreign_label(kind)} thread is not supported")  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
+
+
+@contextlib.contextmanager
+def _admission_read_store(session):
+    """This session's store opened WITHOUT creating, migrating or repairing it, or None.
+
+    The unconfirmed-truncation refusal runs before any consent, so proving whether the row is a
+    pointer must cost no durable write: a read-only reader never creates ``state.db``, its schema
+    cache or its locks. A profile with no store yet holds no rows, hence no pointer; the launch
+    store is already open in this process, so reading it adds nothing.
+    """
+    profile_home = session.get("profile_home")
+    if not profile_home:
+        with _session_db(session) as db:  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
+            yield db
+        return
+    from pathlib import Path
+
+    from persistence_assembly import open_persistence_reader, profile_scope, store_exists
+
+    reader = None
+    try:
+        home = Path(str(profile_home))
+        if not store_exists(profile_scope(home=home)):
+            yield None
+            return
+        reader = open_persistence_reader(home)
+        handle = reader.__enter__()
+    except Exception:  # health: allow BLE001 -- an unreadable store proves nothing either way
+        logger.debug("truncation admission could not read the profile store read-only", exc_info=True)  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
+        yield None
+        return
+    try:
+        yield handle
+    finally:
+        with contextlib.suppress(Exception):
+            reader.__exit__(None, None, None)
+
+
+def _truncation_admission(rid, sid, session, params, history):
+    """Refuse a linked pointer or an unconfirmed/malformed cut before row-id resolution.
+
+    A rewind/regenerate on a pointer row would rewrite a transcript the native tool owns and
+    leave the two copies disagreeing: refuse for EVERY linked agent, not just Codex. That verdict
+    outranks the consent gate — a client told to retry with ``confirm_truncate=true`` would
+    resubmit a cut the row can never allow. Only a PROVABLE pointer short-circuits first: a store
+    that cannot answer is not proof either way, so an unconfirmed (leaked-state) request still
+    refuses without resolving row ids or healing live history with row stamps. A confirmed cut
+    then re-checks through the fail-closed reader.
+
+    The consent gate itself runs BEFORE writable persistence: an unconfirmed cut is refused
+    without opening (and so creating, migrating or repairing) the profile's store, while the
+    pointer proof above still uses a read-only reader. Only a CONFIRMED cut opens the store.
+    """
+    from hermes_cli.foreign_linked_store import linked_foreign_kind
+    from utils import is_truthy_value  # the same object server.py rebinds; imported for typing
+
+    session_key = session.get("session_key") or sid
+    if not is_truthy_value(params.get("confirm_truncate")):
+        with _admission_read_store(session) as store:
+            if kind := _proven_linked_kind(store, session_key):
+                return _linked_truncation_refusal(rid, kind)
+        # ``_parse_truncation_params`` IS the consent gate: without ``confirm_truncate`` it
+        # always answers 4004/4029, so this branch can never reach a durable write.
+        _, _, admission_error = _parse_truncation_params(rid, sid, session, params, history)
+        return admission_error
+    with _session_db(session) as db, _persistence_for(db) as store:  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
+        if store is None:
+            return _err(rid, 5008, "session database is unavailable")  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
+        if kind := _proven_linked_kind(store, session_key):
+            return _linked_truncation_refusal(rid, kind)
+        _, _, admission_error = _parse_truncation_params(rid, sid, session, params, history)
+        if admission_error is not None:
+            return admission_error
+        if kind := linked_foreign_kind(store, session_key):
+            return _linked_truncation_refusal(rid, kind)
+    return None
+
+
 def _truncate_history_for_submit(rid, sid, session, params, requested_rebind_ids):
     """Rewind/regenerate cut under ``history_lock``: ``(err, survivor_fields)``; the fields
     are the client rowId-rebind payload."""
-    # A rewind/regenerate on a pointer row would rewrite a transcript the native tool owns and
-    # leave the two copies disagreeing: refuse for EVERY linked agent, not just Codex.
-    from hermes_cli.foreign_linked_store import linked_foreign_kind, linked_foreign_label
-    with _session_db(session) as db, _persistence_for(db) as store:
-        if store is None:
-            return _err(rid, 5008, "session database is unavailable"), {}
-        if kind := linked_foreign_kind(store, session.get("session_key") or sid):
-            return _err(rid, 4008, f"Editing or regenerating a linked {linked_foreign_label(kind)} thread is not supported"), {}
     history = _history_without_ephemeral_scaffolding(session.get("history", []))
+    if (admission_error := _truncation_admission(rid, sid, session, params, history)) is not None:
+        return admission_error, {}
     resolved = _resolve_truncation_ordinal(rid, sid, session, params, history)
     ordinal, cut_index, err = resolved[0], resolved[1], resolved[2]
     if err is not None:
@@ -546,7 +643,7 @@ def _truncate_history_for_submit(rid, sid, session, params, requested_rebind_ids
     # Write the truncated transcript BEFORE touching memory (fail closed: a failed write
     # after the in-memory rewrite would stack the new exchange on the "undone" turns).
     # Writes through _session_db (profile sessions own their state.db).
-    fields = {}
+    fields: dict[str, Any] = {}
     from persistence.conversation.messages import ReplaceMode
     with _session_db(session) as db, _persistence_for(db) as persistence:
         if persistence is not None:
@@ -709,7 +806,7 @@ def _run_after_agent_ready(
         # the only way resume shows this to a disconnected client.
         _emit_terminal_turn_error(
             sid, session, (err.get("error") or {}).get("message", "agent initialization failed"),
-            error_surface={"layer": "runtime", "code": "agent_init_failed", "retryable": True})
+            error_surface=session.get("agent_error_surface") or {"layer": "runtime", "code": "agent_init_failed", "retryable": True})
         with session["history_lock"]:
             session["running"] = False
             session["last_active"] = time.time()
@@ -798,8 +895,9 @@ def _unstage_refused_images(session) -> int:
     behind an image the composer may no longer show. The refusal names the removal, so the user re-attaches
     it knowingly instead of losing it silently."""
     with session["history_lock"]:
-        dropped = len(session.get("attached_images") or ())
+        dropped = len(session.get("attached_images") or ()) + len(session.get("attached_media") or ())
         session["attached_images"] = []
+        session["attached_media"] = []
     return dropped
 
 
@@ -878,7 +976,7 @@ def _linked_foreign_submit_refusal(rid, session: dict):
     if not key:
         return None
     try:
-        with _session_db(session) as db:
+        with _session_db(session) as db:  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
             # No readable row -> cannot be a linked pointer; the store-unavailable case is
             # already refused loudly later by the persist path (5072), so fail open here.
             if db is None:
@@ -894,7 +992,7 @@ def _linked_foreign_submit_refusal(rid, session: dict):
                 record = getter(key) if callable(getter) else None
                 raw_config = getattr(record, "model_config", None) if record is not None else None
     except Exception:
-        logger.warning("prompt.submit: linked-row check failed for session %s", key, exc_info=True)
+        logger.warning("prompt.submit: linked-row check failed for session %s", key, exc_info=True)  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
         return None
     if not is_linked_foreign_config(raw_config):
         return None
@@ -907,17 +1005,80 @@ def _linked_foreign_submit_refusal(rid, session: dict):
     refusal = linked_send_refusal(agent)
     if refusal is None:
         return None
-    logger.warning("prompt.submit: REFUSED send on linked %s session %s (read-only pointer row).",
+    logger.warning("prompt.submit: REFUSED send on linked %s session %s (read-only pointer row).",  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
                    agent, key)
     # ``reason`` is the desktop's error-card key for exactly this refusal (error-surface.ts
     # maps it to a "continue it in the native app" card instead of a generic gateway error).
-    return _err(rid, 4008, refusal,
+    return _err(rid, 4008, refusal,  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
                 data={"linked_agent": agent, "reason": "linked_session_read_only"})
+
+
+def _admitted_submit_session(rid, params: dict):
+    """The session prompt.submit may start, or the refusal to return instead.
+
+    The linked-pointer verdict is checked before the busy queue, db row and agent build, so
+    a refusal leaves the session untouched.
+    """
+    session, err = _sess_nowait(params, rid)  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
+    if err:
+        return session, err
+    return session, _linked_foreign_submit_refusal(rid, session)
 
 
 # Per-turn client surfaces that carry a model-bound note (session_notifications._hud_surface_note);
 # the canonical admission path shares the same set (gateway.session_surface).
 from gateway.session_surface import SURFACES as _CLIENT_SURFACES
+
+
+# ── prompt.submit: isolated compute-host dispatch ──────────────────────────
+
+
+def _try_isolated_dispatch(rid, sid, session, text, *, turn_isolation, turn_author, has_truncation,
+                            display_kind, display_metadata, survivor_fields):
+    """Try to hand an isolated compute worker this turn before the inline path runs.
+
+    Returns an error-free JSON-RPC reply to return to the client (already updated with the
+    survivor fields), or ``None`` when the turn must continue inline — ``turn_isolation`` off,
+    an inline logistical refusal, or a compute-host dispatch that failed (then logged; the
+    ordinary inline submit below is the fallback, and its ordinal-consent refusal is a
+    deliberate later check, not this one).
+    """
+    if not turn_isolation:
+        return None
+    if turn_author:
+        logger.debug("isolated compute turns carry no author yet; the turn from %s runs unattributed",
+                     turn_author.get("id"))
+    # The isolated dispatch returns to the caller before the inline persist, so the reopen
+    # cannot live only in _persist_session_row_for_submit: the turn is already
+    # admitted here (running, in flight, active-slot lease claimed, truncation
+    # applied inline), and the child's transcript writes must land in a live row
+    # (#85303 review: the early return made _reopen_if_finalized unreachable on
+    # this path). Best-effort like the helper: a failed read never blocks the send.
+    try:
+        with _session_db(session) as db:
+            if db is not None:
+                _reopen_if_finalized(db, str(session.get("session_key") or ""))
+    except Exception:
+        logger.debug("finalized-session reopen before isolated dispatch failed for %s",
+                     sid, exc_info=True)
+    isolated_response = _submit_prompt_to_compute_host(
+        rid, sid, session, text, display_kind=display_kind, display_metadata=display_metadata)
+    if not isolated_response.get("error"):
+        # The truncation already happened inline above (memory + DB).
+        isolated_response["result"].update(survivor_fields)
+        return isolated_response
+    # An ordinal/id alone is not consent. A client that carries a leftover ordinal into an ORDINARY
+    # submit sends a request that is indistinguishable, field by field, from a real rewind — same
+    # method, same shape, an in-range target — and the cut it asks for is a destructive
+    # replace_messages() the user never requested (#80763: 296 -> 52 messages, 244 durable rows gone).
+    # Only the client knows whether this submit is a rewind/edit/regenerate, so it has to say so; refuse
+    # the cut when it doesn't. Consent is checked BEFORE target resolution: an unconfirmed
+    # (leaked-state) request must refuse with 4029 without paying the durable transcript read or
+    # heal-stamping live history dicts that row-id resolution performs.
+    logger.warning(
+        "compute-host dispatch failed for session %s; falling back inline: %s", sid,
+        isolated_response["error"].get("message", "unknown error"))
+    return None
 
 
 @method("prompt.submit")
@@ -941,13 +1102,9 @@ def _(rid, params: dict) -> dict:
         # Client-side barge-in: latch so this turn's model message carries the note.
         from speech.synthesis.streaming import mark_speech_interrupted
         mark_speech_interrupted()
-    session, err = _sess_nowait(params, rid)
+    session, err = _admitted_submit_session(rid, params)
     if err:
         return err
-    if (linked_refusal := _linked_foreign_submit_refusal(rid, session)) is not None:
-        # An agent this build cannot append to is refused before the busy queue, db row and agent
-        # build, so nothing starts on (or beside) the native thread.
-        return linked_refusal
     from bots.relay import DeliveryAuthor
 
     # Only the relay handler can build a DeliveryAuthor. A dict here is a client claiming a sender.
@@ -975,8 +1132,11 @@ def _(rid, params: dict) -> dict:
     # user row stays the words the user said); anything else clears it.
     voice_context = params.get("voice_context")
     session["voice_live_context"] = (
-        voice_context[:6000] if session["client_surface"] == "voice-live" and isinstance(voice_context, str) else "")
+        voice_context[-6000:] if session["client_surface"] == "voice-live" and isinstance(voice_context, str) else "")
     session["voice_turn"] = params.get("voice_turn") is True
+    # Words said aloud to a voice chat that become this turn (agent/voice_turn_route.py).
+    from agent.voice_turn_route import voice_aside_mode  # bodies run on server.py's globals
+    session["voice_aside"] = voice_aside_mode(params.get("voice_aside"))
     has_truncation = any(params.get(k) is not None for k in _TRUNCATION_PARAMS)
     if has_truncation and isinstance(text, str):
         # A rewind replays what the transcript shows: re-expand a skill invocation or
@@ -993,6 +1153,7 @@ def _(rid, params: dict) -> dict:
             return refusal
         if (t := current_transport()) is not None:
             _rebind_live_transport(sid, session, t)
+            user_device_sidecar.note(sid, t)  # the submitting socket's computer is the chat's device
     # Claim the turn against a possibly-running session (busy/queued reply, else fall
     # through once ``running`` is observed False).  The provider interrupt happens after
     # history_lock is released (a non-interruptible tool may hold it); if the old turn
@@ -1027,40 +1188,12 @@ def _(rid, params: dict) -> dict:
         internal_hosted_submit)
     if err is not None:
         return err
-    if turn_isolation:
-        if turn_author:
-            logger.debug("isolated compute turns carry no author yet; the turn from %s runs unattributed",
-                         turn_author.get("id"))
-        # The isolated dispatch returns BELOW before the inline persist, so the reopen
-        # cannot live only in _persist_session_row_for_submit: the turn is already
-        # admitted here (running, in flight, active-slot lease claimed, truncation
-        # applied inline), and the child's transcript writes must land in a live row
-        # (#85303 review: the early return made _reopen_if_finalized unreachable on
-        # this path). Best-effort like the helper: a failed read never blocks the send.
-        try:
-            with _session_db(session) as db:
-                if db is not None:
-                    _reopen_if_finalized(db, str(session.get("session_key") or ""))
-        except Exception:
-            logger.debug("finalized-session reopen before isolated dispatch failed for %s",
-                         sid, exc_info=True)
-        isolated_response = _submit_prompt_to_compute_host(
-            rid, sid, session, text, display_kind=display_kind, display_metadata=display_metadata)
-        if not isolated_response.get("error"):
-            # The truncation already happened inline above (memory + DB).
-            isolated_response["result"].update(survivor_fields)
-            return isolated_response
-        # An ordinal/id alone is not consent. A client that carries a leftover ordinal into an ORDINARY
-        # submit sends a request that is indistinguishable, field by field, from a real rewind — same
-        # method, same shape, an in-range target — and the cut it asks for is a destructive
-        # replace_messages() the user never requested (#80763: 296 -> 52 messages, 244 durable rows gone).
-        # Only the client knows whether this submit is a rewind/edit/regenerate, so it has to say so; refuse
-        # the cut when it doesn't. Consent is checked BEFORE target resolution: an unconfirmed
-        # (leaked-state) request must refuse with 4029 without paying the durable transcript read or
-        # heal-stamping live history dicts that row-id resolution performs.
-        logger.warning(
-            "compute-host dispatch failed for session %s; falling back inline: %s", sid,
-            isolated_response["error"].get("message", "unknown error"))
+    isolated_reply = _try_isolated_dispatch(
+        rid, sid, session, text, turn_isolation=turn_isolation, turn_author=turn_author,
+        has_truncation=has_truncation, display_kind=display_kind,
+        display_metadata=display_metadata, survivor_fields=survivor_fields)
+    if isolated_reply is not None:
+        return isolated_reply
     if (err := _persist_session_row_for_submit(rid, session, text, display_kind)) is not None:
         return err
     # Capture before starting the worker: it consumes the staging dict and may finish before the RPC returns.
@@ -1164,6 +1297,79 @@ def _(rid, params: dict) -> dict:
         remainder="", text=f"[User attached image: {img_path.name}]", bytes=len(img_bytes)))
 
 
+@method("media.attach")
+def _(rid, params: dict) -> dict:
+    """Queue a host audio file or video (drop syntax accepted, like ``image.attach``)."""
+    from pathlib import Path
+
+    import importlib
+    srv: Any = importlib.import_module("tui_gateway.server")  # handler bodies run on server's globals
+    session, err = srv._sess_building(params, rid)
+    if err:
+        return err
+    raw = str(params.get("path", "") or "").strip()
+    if not raw:
+        return srv._err(rid, 4015, "path required")
+    try:
+        from agent.media_input import media_kind
+        from cli import _detect_file_drop, _resolve_attachment_path, _split_path_input
+        if dropped := _detect_file_drop(raw):
+            media_path, remainder = Path(dropped["path"]), dropped["remainder"]
+        else:
+            path_token, remainder = _split_path_input(raw)
+            found = _resolve_attachment_path(path_token)
+            if found is None:
+                return srv._err(rid, 4016, f"media not found: {path_token}")
+            media_path = Path(found)
+        if (kind := media_kind(media_path)) is None:
+            return srv._err(rid, 4016, f"unsupported media: {media_path.name}")
+        return srv._ok(rid, _queue_attached_media(
+            session, media_path, kind, remainder=remainder,
+            text=remainder or f"[User attached {kind}: {media_path.name}]"))
+    except (OSError, ValueError) as e:
+        return srv._err(rid, 5027, str(e))
+
+
+@method("media.attach_bytes")
+def _(rid, params: dict) -> dict:
+    """Stage base64 audio/video bytes under ``<session home>/media`` and queue them; reply mirrors
+    ``media.attach``. The extension (``filename`` / ``ext``) decides the kind."""
+    from pathlib import Path
+
+    from agent.media_input import AUDIO_EXTENSIONS, VIDEO_EXTENSIONS, media_kind
+    import importlib
+    srv: Any = importlib.import_module("tui_gateway.server")  # handler bodies run on server's globals
+    session, err = srv._sess_building(params, rid)
+    if err:
+        return err
+    raw_b64 = str(params.get("content_base64") or params.get("data") or "").strip()
+    if not raw_b64:
+        return srv._err(rid, 4015, "content_base64 required")
+    if raw_b64[:5].lower() == "data:" and "," in raw_b64:  # any audio/* or video/* data URL
+        raw_b64 = raw_b64.split(",", 1)[1]
+    filename = srv._sanitize_attachment_name(str(params.get("filename", "") or "upload"))
+    ext = str(params.get("ext", "") or "").strip().lower() or Path(filename).suffix.lower()
+    ext = ext if not ext or ext.startswith(".") else "." + ext
+    if ext not in AUDIO_EXTENSIONS | VIDEO_EXTENSIONS:
+        return srv._err(rid, 4016, f"unsupported media: {ext or 'no extension'}")
+    data, err = srv._decode_attach_payload(
+        rid, raw_b64, mime_prefix="", max_bytes=srv._MEDIA_ATTACH_BYTES_MAX_BYTES,
+        label="media", empty_msg="media is empty")
+    if err is not None:
+        return err
+    try:
+        media_path = srv.stage_image_bytes(
+            srv._session_home_dir(session, "media"), data, ext, prefix=Path(filename).stem[:40] or "upload")
+    except OSError as e:
+        return srv._err(rid, 5027, f"write failed: {e}")
+    if (kind := media_kind(media_path)) is None:
+        media_path.unlink(missing_ok=True)
+        return srv._err(rid, 4016, f"unsupported media: {ext}")
+    return srv._ok(rid, _queue_attached_media(
+        session, media_path, kind, remainder="", text=f"[User attached {kind}: {media_path.name}]",
+        bytes=len(data)))
+
+
 @method("pdf.attach")
 def _(rid, params: dict) -> dict:
     """Attach a PDF by rendering each page to PNG (``pdftoppm``; 5028 if missing) and
@@ -1253,10 +1459,16 @@ def _(rid, params: dict) -> dict:
     raw = str(params.get("path", "") or "").strip()
     if not raw:
         return _err(rid, 4015, "path required")
+    # A deleted composer chip drops its file from whichever queue holds it: images or audio/video clips.
     before = len(images := session.setdefault("attached_images", []))
     session["attached_images"] = [path for path in images if path != raw]
+    clips = list(session.get("attached_media") or [])
+    clip_hit = raw in clips
+    if clip_hit:  # one chip, one clip: the same file attached twice keeps its other chip's copy
+        del clips[len(clips) - 1 - clips[::-1].index(raw)]
+    session["attached_media"] = clips
     return _ok(rid, {
-        "detached": len(session["attached_images"]) != before,
+        "detached": len(session["attached_images"]) != before or clip_hit,
         "count": len(session["attached_images"])})
 
 
@@ -1419,9 +1631,14 @@ def _(rid, params: dict) -> dict:
 
 @method("approval.pending")
 def _(rid, params: dict) -> dict:
-    session, err = _sess(params, rid)
+    session, err = _sess_nowait(params, rid)  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
     if err:
-        return err
+        return _owner_approvals(rid, "approval.pending", params, err)
+    # No built agent yet means nothing can be awaiting approval; never park the WS serial lane
+    # on `_wait_agent` (up to 30 s) while a cold agent build is still in flight (#164776).
+    if (session.get("agent") is None and session.get("agent_ready") is not None
+            and not session.get("_compute_host_active")):
+        return _ok(rid, {"approvals": []})  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
     return _approval_reply(
         rid, "approvals", lambda a: a.list_gateway_approvals(session["session_key"]))
 
@@ -1430,7 +1647,7 @@ def _(rid, params: dict) -> dict:
 def _(rid, params: dict) -> dict:
     session, err = _sess(params, rid)
     if err:
-        return err
+        return _owner_approvals(rid, "approval.received", params, err)
     if not isinstance(request_id := params.get("request_id"), str) or not request_id:
         return _err(rid, 4006, "request_id required")
     return _approval_reply(
@@ -1461,6 +1678,14 @@ def _attached_image_result(session, image_path, **extra) -> dict:
     return {
         "attached": True, "path": str(image_path), "count": len(session["attached_images"]),
         **extra, **_image_meta(image_path)}
+
+
+def _queue_attached_media(session, media_path, kind: str, **extra) -> dict:
+    """Queue an audio file or video for the next turn; the ``AttachedMediaResult`` reply."""
+    session.setdefault("attached_media", []).append(str(media_path))
+    return {
+        "attached": True, "kind": kind, "path": str(media_path), "name": media_path.name,
+        "count": len(session["attached_media"]), **extra}
 
 
 def _pdf_attach_source(rid, params, td_path, raw_path, raw_b64):
@@ -1622,6 +1847,24 @@ def _approval_reply(rid, result_key, call):
         return _ok(rid, {result_key: call(approval)})
     except Exception as e:
         return _err(rid, 5004, str(e))
+
+
+def _owner_approvals(rid, method: str, params: dict, err: dict) -> dict:
+    """A gateway-owned chat's ``approval.pending``/``approval.received``, answered by its owner
+    (``gateway.session_ancillary.approvals``). This sidecar's ``session not found`` reads as "no
+    approval pending", so the client dropped a live card while the gateway waited (#166233).
+    ``err`` when no owner serves the profile or it refuses too."""
+    if (err.get("error") or {}).get("code") != 4001:
+        return err
+    from tui_gateway import owner_forward, server
+    from tui_gateway.methods_groups_forward import _home
+    try:  # the contract's params are exactly the owner's: forwarded as they are
+        home = _home(server, params)
+        result = owner_forward.forward_rpc(home, owner_forward.discover_owner(home), method, params)
+    except Exception:  # health: allow BLE001 -- no owner, or it refused: keep this sidecar's answer
+        server.logger.debug("%s: owner fallback unavailable", method, exc_info=True)
+        return err
+    return server._ok(rid, result)
 
 
 def _approval_respond_session_fallback(params: dict):

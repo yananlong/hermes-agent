@@ -76,3 +76,28 @@ def test_dashboard_disconnect_does_not_end_local_shell(capsys):
     assert result == 0
     assert b"STILL RUNNING" in local_output.getvalue()
     assert "local terminal keeps running" in capsys.readouterr().err
+
+
+def test_redraw_control_nudges_the_window_size(monkeypatch):
+    """The server asks for a redraw on attach; SIGWINCH is the only lever a PTY gives us."""
+    import json
+    from typing import cast
+
+    from hermes_cli import byot_bridge
+    from hermes_cli.byot_bridge import _PtyChild
+
+    calls = []
+    monkeypatch.setattr(byot_bridge, "_set_winsize",
+                        lambda fd, cols, rows: calls.append((fd, cols, rows)))
+    child = SimpleNamespace(fd=7, poll=lambda: None)
+    relay = _Relay(SimpleNamespace(), cast(_PtyChild, child), None,
+                   SimpleNamespace(buffer=io.BytesIO()), cols=100, rows=30)
+
+    relay.control(json.dumps({"type": "redraw"}))
+    assert calls == [(7, 99, 30), (7, 100, 30)]
+
+    # A viewer's resize is remembered, so the next redraw restores THAT size, not the shell's.
+    relay.control(json.dumps({"type": "resize", "cols": 120, "rows": 40}))
+    calls.clear()
+    relay.control(json.dumps({"type": "redraw"}))
+    assert calls == [(7, 119, 40), (7, 120, 40)]

@@ -1,7 +1,7 @@
 import { resolveSessionRpcOwner } from '@/app/contrib/wiring-routing'
 import { textWithoutReferenceLines } from '@/components/assistant-ui/reference-kinds'
 import { getSession } from '@/hermes'
-import { concatPartsByToolCall, spliceOlderPreservedRows } from '@/lib/chat-messages'
+import { concatPartsByToolCall, keepWaitingToolCallsRunning, spliceOlderPreservedRows } from '@/lib/chat-messages'
 import {
   assistantTextPart,
   type ChatMessage,
@@ -16,9 +16,9 @@ import { parseErrorSurface } from '@/lib/error-surface'
 import { isMessagingSource, normalizeSessionSource } from '@/lib/session-source'
 import { isLiveTailReplyId } from '@/lib/spoken-reply'
 import { requestDesktopOnboardingForCredentialWarning } from '@/store/onboarding'
-import { pendingSnapshotFence, reconcilePendingSubmissions } from '@/store/pending-submissions'
+import { reconcileRuntimeInfoPending } from '@/store/pending-submissions'
 import { $activeGatewayProfile, $profiles, normalizeProfileKey } from '@/store/profile'
-import { $projectTree } from '@/store/projects'
+import { allProjectTreeSessions } from '@/store/project-tree'
 import {
   $cronSessions,
   $currentCwd,
@@ -57,6 +57,8 @@ import {
 import type { SessionProfileRoute } from '@/store/session-request-router'
 import { $sessionStates, runtimeSessionOwner, sessionTileOwnerRoute } from '@/store/session-states'
 
+import { liveCorrectionEntries, type LiveCorrectionEntry, projectedCorrectionRow, shownCorrection } from './live-corrections'
+
 // Re-exported for the many session-actions/tile call sites that already import
 // it from here; the canonical definition lives in @/store/session.
 export { sessionMatchesStoredId }
@@ -71,15 +73,19 @@ import { fenceRuntimeSnapshotPatch, sessionInfoStatePatch } from '../use-message
 import {
   committedReplyCovers,
   isStrictAnswerTextExtension,
+  lastFoldedResponseText,
   livePlaceOnCommittedPage,
   replyAfterLastTool
 } from './committed-reply'
 import { chatMessageArraysEquivalent, chatMessagesEquivalent } from './message-equivalence'
 import {
+  isGatewaySystemMarker,
+  isInflightUserAlreadyPersisted,
   isLiveTailRow,
+  isPromptMessage as isPrompt,
+  latestPromptRunOf,
   liveOptimisticUserRun,
-  optimisticUserAlreadyRepresented,
-  optimisticUserMatchesCommitted,
+  optimisticUserPersistedOnPage,
   refusedPromptCounterparts
 } from './optimistic-user-dedup'
 import {
@@ -96,7 +102,7 @@ export {
   chatPartsEquivalent,
   chatReactionsEquivalent
 } from './message-equivalence'
-export { goneSessionVerdict, isSessionGoneError, resolveResumedBusy } from './resume-verdicts'
+export { busyChangedDuringResume, goneSessionVerdict, isSessionGoneError, resolveResumedBusy } from './resume-verdicts'
 
 function withAppendedText(message: ChatMessage, suffix: string): ChatMessage {
   let appended = false
@@ -354,8 +360,6 @@ export function reconcileResumeMessages(nextMessages: ChatMessage[], previousMes
  * row misses its committed copy and is appended a second time at the end of the
  * transcript — the duplicated user bubble of #67603.
  */
-const isGatewaySystemMarker = (message: ChatMessage): boolean =>
-  message.role === 'user' && chatMessageText(message).trimStart().startsWith('[System:')
 
 /**
  * Does the row carry anything a viewer would miss — streamed answer text, or
@@ -487,27 +491,6 @@ const settledReplyOverEmptyShell = (local: ChatMessage, authoritative: ChatMessa
 const withAuthoritativeTurnState = (local: ChatMessage, authoritative: ChatMessage): ChatMessage =>
   carryRowIdentity({ ...local, pending: authoritative.pending === true }, authoritative)
 
-/** Text of the response that follows a folded tool round, not the commentary before it. */
-function lastFoldedResponseText(message: ChatMessage): string {
-  let afterTool = false
-  let text = ''
-
-  for (const part of message.parts) {
-    if (part.type === 'tool-call') {
-      afterTool = true
-      text = ''
-
-      continue
-    }
-
-    if (afterTool && part.type === 'text') {
-      text = textWithoutReferenceLines(part.text).trim()
-    }
-  }
-
-  return afterTool ? text : ''
-}
-
 const toolCallIdsOf = (message: ChatMessage) =>
   message.parts.flatMap(part => (part.type === 'tool-call' ? [part.toolCallId] : []))
 
@@ -518,7 +501,8 @@ const textPartsOf = (message: ChatMessage) =>
     return text ? [text] : []
   })
 
-const isPrompt = (message: ChatMessage) => message.role === 'user' && !isGatewaySystemMarker(message)
+const isCommittedPrompt = (message: ChatMessage) =>
+  isPrompt(message) && !message.id.startsWith('user-inflight-') && !message.id.startsWith('user-queued-')
 
 /**
  * Committed rows folding the local turn around `index`, for ANY turn, not just
@@ -577,12 +561,18 @@ const foldCarriesText = (fold: ChatMessage, text: string) =>
  * segment, #119540) or as the final answer, equal or extended (#118670). This
  * holds with a partial or missing completion receipt, where full-bubble
  * equality sees neither.
+ *
+ * A still-streaming bubble with tool calls is that occurrence only through its
+ * answer after the tools: a fold that committed that response (equal or
+ * extended) proves the tools before it finished. A reconnect resume can land
+ * the committed reply ahead of the turn's `message.complete`, and keeping the
+ * live bubble then drew the answer twice until the next refresh.
  */
 function durableFoldCoversLiveResponse(folds: ChatMessage[], live: ChatMessage): boolean {
   const liveToolIds = toolCallIdsOf(live)
   const sealed = live.pending !== true || live.interim === true
 
-  if (!folds.length || (liveToolIds.length && (!sealed || liveToolIds.some(id => !id)))) {
+  if (!folds.length || liveToolIds.some(id => !id)) {
     return false
   }
 
@@ -668,6 +658,7 @@ export function preserveLocalPendingTurnMessages(
   )
 
   const contentRefusedCounterparts = refusedPromptCounterparts(nextMessages)
+  const hasCommittedNextUser = nextMessages.some(isCommittedPrompt)
 
   const preserved: ChatMessage[] = []
   // Authoritative id → richer local pending row. Replacing (not appending)
@@ -744,14 +735,11 @@ export function preserveLocalPendingTurnMessages(
 
     if (
       isOptimisticUser &&
-      optimisticUserAlreadyRepresented(message, liveOptimisticUsers, contentRefusedCounterparts)
+      optimisticUserPersistedOnPage({
+        acknowledgedUserCandidates, hasCommittedNextUser, index, lastStoredRowId, liveOptimisticUsers,
+        message, nextMessages, previousMessages, refusedCounterparts: contentRefusedCounterparts
+      })
     ) {
-      continue
-    }
-
-    // The submit receipt already proved this row was saved. If the newest
-    // page has advanced beyond it, its absence is pagination, not unsent input.
-    if (isOptimisticUser && message.rowId !== undefined && message.rowId <= lastStoredRowId) {
       continue
     }
 
@@ -776,13 +764,6 @@ export function preserveLocalPendingTurnMessages(
       message.pending !== true &&
       receiptRowIds.length > 0 &&
       receiptRowIds.every(rowId => rowId <= lastStoredRowId && !storedRowIds.has(rowId))
-    ) {
-      continue
-    }
-
-    if (
-      isOptimisticUser &&
-      acknowledgedUserCandidates.some(candidate => optimisticUserMatchesCommitted(message, candidate))
     ) {
       continue
     }
@@ -901,7 +882,7 @@ export function preserveLocalPendingTurnMessages(
   // #120978: a kept run whose rowIds predate the whole hydrated page belongs
   // earlier — splice it in front of the first newer row instead of appending it
   // below the newest turn (non-qualifying runs keep the trailing behavior).
-  return preserved.length ? spliceOlderPreservedRows(withReplacements, preserved) : withReplacements
+  return keepWaitingToolCallsRunning(spliceOlderPreservedRows(withReplacements, preserved), previousMessages)
 }
 
 /**
@@ -923,7 +904,12 @@ type ReconciledSessionResumeResult = SessionResumeResult & {
   [safelyPersistedInflightUser]?: true
 }
 
-export function appendLiveSessionProjection(messages: ChatMessage[], projection: LiveSessionProjection): ChatMessage[] {
+export function appendLiveSessionProjection(
+  messages: ChatMessage[],
+  projection: LiveSessionProjection,
+  /** The transcript on screen; a correction it already shows is not painted again. */
+  previousMessages: ChatMessage[] = []
+): ChatMessage[] {
   const inflightUser = projection.inflight?.user?.trim() ?? ''
   const inflightAssistant = projection.inflight?.assistant ?? ''
   const inflightStreaming = Boolean(projection.inflight?.streaming)
@@ -933,12 +919,7 @@ export function appendLiveSessionProjection(messages: ChatMessage[], projection:
   // streamed when they were typed, before the output they redirected.
   // `correction_offsets` (assistant-text length at each accepted correction)
   // carries that boundary; older gateways omit it.
-  const rawCorrections = projection.inflight?.corrections ?? []
-  const rawOffsets = projection.inflight?.correction_offsets
-
-  const inflightCorrectionEntries = rawCorrections
-    .map((correction, index) => ({ text: correction?.trim() ?? '', offset: rawOffsets?.[index] }))
-    .filter(entry => entry.text)
+  const inflightCorrectionEntries = liveCorrectionEntries(projection.inflight)
 
   const inflightCorrections = inflightCorrectionEntries.map(entry => entry.text)
 
@@ -977,31 +958,16 @@ export function appendLiveSessionProjection(messages: ChatMessage[], projection:
   // user rows count, live-tail assistant rows are skipped, and a committed
   // assistant reply ends the turn.
   const latestUserIndex = messages.map(message => message.role).lastIndexOf('user')
-  const latestUserRun: ChatMessage[] = []
+  const { latestPromptIndex, latestPromptRun } = latestPromptRunOf(messages, projection.turn_started_at)
 
-  for (let index = latestUserIndex; index >= 0; index -= 1) {
-    const candidate = messages[index]
-
-    if (candidate.role === 'user') {
-      latestUserRun.unshift(candidate)
-
-      continue
-    }
-
-    if (candidate.role === 'assistant' && isLiveTailRow(candidate)) {
-      continue
-    }
-
-    break
-  }
-
-  const persistedInLatestRun = (text: string): boolean =>
-    latestUserRun.some(
-      message => textWithoutReferenceLines(chatMessageText(message)) === textWithoutReferenceLines(text)
-    )
-
-  const inflightUserAlreadyPersisted =
-    projection[safelyPersistedInflightUser] === true || (Boolean(inflightUser) && persistedInLatestRun(inflightUser))
+  const inflightUserAlreadyPersisted = isInflightUserAlreadyPersisted({
+    inflightUser,
+    latestUserIndex: latestPromptIndex,
+    latestUserRun: latestPromptRun,
+    messages,
+    safelyPersisted: projection[safelyPersistedInflightUser],
+    turnStartedAt: projection.turn_started_at
+  })
 
   if (inflightUser && !inflightUserAlreadyPersisted) {
     // Project the prompt through the same conversion history uses, so the live
@@ -1115,16 +1081,14 @@ export function appendLiveSessionProjection(messages: ChatMessage[], projection:
 
   const foldTarget = turnPartiallyCommitted ? committedPartial : null
 
-  const pushCorrection = (correction: string, index: number): void => {
-    if (persistedInLatestRun(correction)) {
+  // One correction paints once per view: an id this transcript already carries, or the row
+  // already sitting in this correction's ordinal slot of the turn's user run.
+  const pushCorrection = (entry: LiveCorrectionEntry, index: number): void => {
+    if (shownCorrection({ entry, index, inflightUser, messages, previousMessages })) {
       return
     }
 
-    projected.push({
-      id: `user-inflight-correction-${index}-${sessionId}`,
-      role: 'user',
-      parts: [textPart(correction)]
-    })
+    projected.push(projectedCorrectionRow({ correction: entry, index, sessionId }))
   }
 
   // Corrections typed while the turn ran are ordered by ARRIVAL: each lands
@@ -1155,7 +1119,7 @@ export function appendLiveSessionProjection(messages: ChatMessage[], projection:
       }
 
       cursor = boundary
-      pushCorrection(entry.text, index)
+      pushCorrection(entry, index)
     }
 
     const tail = inflightAssistant.slice(cursor)
@@ -1189,8 +1153,8 @@ export function appendLiveSessionProjection(messages: ChatMessage[], projection:
       }
     }
 
-    for (const [index, correction] of inflightCorrections.entries()) {
-      pushCorrection(correction, index)
+    for (const [index, entry] of inflightCorrectionEntries.entries()) {
+      pushCorrection(entry, index)
     }
   }
 
@@ -1640,10 +1604,9 @@ export function upsertOptimisticSession(
   preview: string | null = null,
   parentSessionId: string | null = null,
   lastActive?: number,
-  owner?: null | SessionProfileRoute
+  owner?: null | SessionProfileRoute, forkMessageCount?: number
 ) {
-  const session = buildOptimisticSession(created, id, title, preview, parentSessionId, lastActive, owner)
-
+  const session = buildOptimisticSession(created, id, title, preview, parentSessionId, lastActive, owner, forkMessageCount)
   if (owner) {
     setSessionOwnerHint(id, owner)
   }
@@ -1687,7 +1650,7 @@ function buildOptimisticSession(
   preview: string | null = null,
   parentSessionId: string | null = null,
   lastActive?: number,
-  owner?: null | SessionProfileRoute
+  owner?: null | SessionProfileRoute, forkMessageCount?: number
 ): SessionInfo {
   const now = lastActive ?? Date.now() / 1000
   // Stamp the profile the session was just created on so the scoped sidebar
@@ -1718,7 +1681,7 @@ function buildOptimisticSession(
     model: created.info?.model ?? null,
     output_tokens: 0,
     parent_session_id: parentSessionId,
-    ...(parentSessionId ? { _branched_from: parentSessionId } : {}),
+    ...(parentSessionId ? { _branched_from: parentSessionId, ...(forkMessageCount !== undefined ? { fork_message_count: forkMessageCount } : {}) } : {}),
     preview,
     profile: profileKey,
     source: 'tui',
@@ -1739,9 +1702,7 @@ export function patchSessionWorkspace(sessionId: string, cwd: string | undefined
   setSessions(prev => prev.map(session => (session.id === sessionId ? { ...session, cwd } : session)))
 }
 
-export function sessionShouldHaveTranscript(session: SessionInfo | undefined): boolean {
-  return (session?.message_count ?? 0) > 0
-}
+export { sessionShouldHaveTranscript } from './transcript-expectation'
 
 export type ListedSessionSlice = 'cron' | 'messaging' | 'sessions'
 
@@ -1892,12 +1853,7 @@ function upsertResolvedSession(
 // the only rows guaranteed to name their owning profile (the gateway stamps
 // the request scope onto them), so owner resolution has to see them.
 function projectTreeSessions(): SessionInfo[] {
-  return $projectTree
-    .get()
-    .flatMap(project => [
-      ...(project.previewSessions ?? []),
-      ...project.repos.flatMap(repo => repo.groups.flatMap(group => group.sessions))
-    ])
+  return allProjectTreeSessions()
 }
 
 // The best cached row for a stored id, across every list that can hold one.
@@ -2195,11 +2151,7 @@ function publishRuntimeToComposer(state: SessionRuntimeStatePatch): void {
 /** Session-independent side effects of one runtime info snapshot. */
 function reportRuntimeInfoAppState(info: SessionRuntimeInfo, owner: SessionOwnerScope): void {
   if (info.stored_session_id) {
-    reconcilePendingSubmissions(
-      info.stored_session_id,
-      info.pending_submissions,
-      pendingSnapshotFence(info.replay_epoch, info.last_sequence)
-    )
+    reconcileRuntimeInfoPending(info.stored_session_id, info)
   }
 
   // App/profile-level reporting is session-independent — a tile's runtime

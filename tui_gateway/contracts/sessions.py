@@ -9,7 +9,7 @@ from pydantic import Field
 
 from .base import JsonValue, Params, Result, WireEnum
 from .common import (OpenModel, PendingApproval, ProfileParams, SessionLiveInfo, SessionParams, TranscriptMessage,
-                     UndoRollbackHint, Usage)
+                     UndoRollbackHint, Usage, VoiceAside)
 from .connectors_operation import ConnectionRequestPayload
 from .registry import method
 
@@ -36,6 +36,11 @@ class InflightTurn(Result):
     display_kind: str | None = None
     display_metadata: dict[str, JsonValue] | None = None
     corrections: list[str] | None = None
+    # Parallel to ``corrections``: the journal tickets. A reconnecting client paints the
+    # snapshot's rows and marks these ids shown, so a held/replayed ``accepted`` frame for
+    # a correction accepted between the snapshot watermark and the journal read is a no-op
+    # instead of a second bubble.
+    correction_ids: list[str] | None = None
     correction_offsets: list[int] | None = None
     error: str | None = None
     status: str | None = None
@@ -198,7 +203,6 @@ class SessionResumeResult(LiveSessionSnapshot):
     """The canonical owner's resume snapshot ALSO carries `linked_codex`, but this stdio method
     never sets it: a linked pointer's native transcript is paged by the canonical
     ``session.transcript`` read, which is the only transport that serves one."""
-    pass
 
 
 method("session.resume", params=SessionResumeParams, result=SessionResumeResult,
@@ -312,6 +316,9 @@ method("session.delete", params=SessionDeleteParams, result=SessionDeleteResult,
 
 class SessionTitleParams(SessionParams):
     title: str | None = None  # absent: read; present: set (non-empty)
+    # The chat of a Desktop voice call the voice answered itself: the canonical wire carries it as
+    # ``session.mutate rename`` + ``voice_chat`` (``persistence.authority.runtime.Rename``); this wire sets the title.
+    voice_chat: bool | None = None
 
 
 class SessionTitleResult(Result):
@@ -499,6 +506,7 @@ class SessionHistoryParams(SessionParams):
 class SessionHistoryResult(Result):
     count: int
     messages: list[TranscriptMessage]
+    fork_after_row_id: int | None = None
 
 
 method("session.history", params=SessionHistoryParams, result=SessionHistoryResult,
@@ -662,6 +670,7 @@ class CorrectionStatus(WireEnum):
 
 class SessionCorrectionParams(SessionParams):
     text: str
+    voice_aside: VoiceAside | None = None
 
 
 class SessionCorrectionResult(Result):

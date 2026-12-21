@@ -8,6 +8,8 @@ Tier behaviour ported from #140614 (per-task speed tiers, unsupportedpastels).
 
 import json
 import threading
+import time
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -169,6 +171,64 @@ def test_labelled_route_result_reports_what_the_child_ran_on():
         "reasoning_effort": "none", "service_tier": "normal"}
 
 
+def test_live_completion_relay_carries_the_resolved_route():
+    from agent.subagents.child_run import _register_child
+    from agent.subagents.progress import _build_child_progress_callback
+    from agent.subagents.registry import _unregister_subagent
+
+    parent = _parent()
+    parent._delegate_spinner = None
+    parent.tool_progress_callback = MagicMock()
+    session_ref = {}
+    child = MagicMock()
+    child._subagent_id = "routed-live"
+    child._delegate_depth = 1
+    child._delegate_route = {"backend": "route-fields", "label": "deep"}
+    child._progress_identity_ref = session_ref
+    child._parent_session_id = None
+    child.session_id = "child-live"
+    child.model = "resolved-model"
+    child.provider = "openai-codex"
+    child.reasoning_config = {"enabled": True, "effort": "high"}
+    relay = _build_child_progress_callback(0, "routed task", parent, 1, subagent_id="routed-live",
+                                           model="requested-model", session_ref=session_ref)
+    _register_child(child, parent, "routed task", owner_session_id=None, owner_transport=None, owner_session_record=None)
+    try:
+        assert relay is not None
+        relay("subagent.complete", status="completed")
+        kwargs = parent.tool_progress_callback.call_args.kwargs
+        assert kwargs["route"]["provider"] == "openai-codex"
+        assert kwargs["route"]["model"] == "resolved-model"
+        assert kwargs["route"]["reasoning_effort"] == "high"
+    finally:
+        _unregister_subagent("routed-live")
+
+
+def test_durable_start_spec_keeps_the_resolved_route_for_stored_rosters():
+    from agent.subagents.resumable import _spec
+
+    child = MagicMock()
+    child._delegate_resume = {"goal": "routed", "context": None, "toolsets": [], "endpoint": ("p", "d")}
+    child.session_id = "child-stored"
+    child._delegate_route = {"backend": "route-fields", "label": "deep"}
+    child.model = "resolved-model"
+    child.provider = "openai-codex"
+    child.reasoning_config = {"enabled": True, "effort": "high"}
+
+    spec = _spec(child)
+    assert spec is not None and spec["route"] is not None
+    assert spec["route"]["reasoning_effort"] == "high"
+    assert spec["route"]["model"] == "resolved-model"
+
+
+def test_durable_stop_record_keeps_the_final_resolved_route():
+    from agent.subagents.resumable import _stopped
+
+    route = {"provider": "openai-codex", "model": "resolved-model", "reasoning_effort": "high"}
+    document, _columns = _stopped({}, {"status": "completed", "route": route}, None, cwd=None, pins=[])
+    assert document["route"] == route
+
+
 def test_every_backend_routed_result_names_its_backend_and_the_default_keeps_its_shape():
     """An unlabelled backend route still reports its backend and what ran; the default backend's children leave the
     result entry exactly as before."""
@@ -194,3 +254,203 @@ def test_an_inherited_fast_tier_is_reported_as_what_ran():
     entry = _build_result_entry(child, {"final_response": "ok", "completed": True}, 0, 1.0,
                                 _SchemaOutcome(None, None, [], 0))
     assert entry["route"]["service_tier"] == "fast"
+
+
+@pytest.mark.parametrize("failure", [False, True], ids=["completion", "failure"])
+def test_final_fallback_identity_reaches_live_and_stored_projections(failure):
+    from agent.subagents.child_run import (
+        _ChildRun,
+        _SchemaOutcome,
+        _build_result_entry,
+        _fabricated_entry,
+        _register_child,
+        _route_report,
+    )
+    from agent.subagents.progress import _build_child_progress_callback
+    from agent.subagents.registry import _unregister_subagent, list_active_subagents
+
+    parent = SimpleNamespace(
+        _delegate_spinner=None,
+        _active_children=[],
+        _active_children_lock=threading.Lock(),
+        session_id="parent-session",
+        tool_progress_callback=MagicMock(),
+    )
+    session_ref = {}
+    child = SimpleNamespace(
+        _subagent_id="fallback-child",
+        _delegate_depth=1,
+        _delegate_route={"backend": "route-fields", "label": "initial"},
+        _parent_session_id=None,
+        _progress_identity_ref=session_ref,
+        session_id="child-session",
+        model="model-a",
+        provider="provider-a",
+        reasoning_config={"enabled": True, "effort": "low"},
+        service_tier=None,
+        request_overrides={},
+    )
+    _register_child(child, parent, "fallback task", owner_session_id=None, owner_transport=None, owner_session_record=None)
+    relay = _build_child_progress_callback(
+        0,
+        "fallback task",
+        parent,
+        1,
+        subagent_id="fallback-child",
+        model="requested-model",
+        session_ref=session_ref,
+    )
+    run = _ChildRun(child, parent, 0, "fallback task", "fallback-child", relay)
+    run.child_task_id = "fallback-child-task"
+    run.wall_start = time.time()
+
+    try:
+        initial = next(row for row in list_active_subagents() if row["subagent_id"] == "fallback-child")
+        assert initial["model"] == "model-a"
+        assert initial["route"]["model"] == "model-a"
+
+        child.provider = "provider-b"
+        child.model = "model-b"
+        child.reasoning_config = {"enabled": True, "effort": "high"}
+        child._fallback_activated = True
+        if failure:
+            entry = _fabricated_entry(0, "error", "boom", child, 1.0)
+            run.finish_failed(entry, None, preview="boom", summary="boom", status="failed")
+        else:
+            result = {"final_response": "done", "completed": True}
+            entry = _build_result_entry(child, result, 0, 1.0, _SchemaOutcome(None, None, [], 0))
+            run.emit_complete(result, entry, 1.0)
+        run.settle(entry)
+
+        kwargs = parent.tool_progress_callback.call_args.kwargs
+        live = next(row for row in list_active_subagents() if row["subagent_id"] == "fallback-child")
+        final_entry = run.final_entry
+        assert final_entry is not None
+        assert {
+            "completion_model": kwargs.get("model"),
+            "completion_route": (kwargs.get("route") or {}).get("model"),
+            "live_model": live.get("model"),
+            "live_route": (live.get("route") or {}).get("model"),
+            "progress_route": (session_ref.get("route") or {}).get("model"),
+            "stored_model": final_entry.get("model"),
+            "stored_route": (final_entry.get("route") or {}).get("model"),
+        } == {
+            "completion_model": "model-b",
+            "completion_route": "model-b",
+            "live_model": "model-b",
+            "live_route": "model-b",
+            "progress_route": "model-b",
+            "stored_model": "model-b",
+            "stored_route": "model-b",
+        }
+        assert _route_report(child)["model"] == "model-b"
+    finally:
+        _unregister_subagent("fallback-child")
+
+
+class _AwaitIdentityChild:
+    """A stub child used only to exercise the real await_child failure paths."""
+
+    def __init__(self, mode: str) -> None:
+        self.mode = mode
+        self.tool_progress_callback = None
+        self._subagent_id = None
+        self._delegate_route = {"backend": "route-fields", "label": "initial"}
+        self._delegate_depth = 1
+        self._parent_session_id = None
+        self._progress_identity_ref = {}
+        self._delegate_saved_tool_names = []
+        self._credential_pool = None
+        self.session_id = "child-session"
+        self.model = "model-b"
+        self.provider = "provider-b"
+        self.reasoning_config = {"enabled": True, "effort": "high"}
+        self.service_tier = None
+        self.request_overrides = {}
+        self._activity_ts = time.time()
+        self.interrupted = threading.Event()
+        self.finished = threading.Event()
+        self.release = threading.Event()
+
+    def get_activity_summary(self):
+        return {
+            "api_call_count": 1,
+            "current_tool": None,
+            "last_activity_ts": self._activity_ts,
+            "max_iterations": 5,
+        }
+
+    def run_conversation(self, **_kwargs):
+        try:
+            if self.mode == "exception":
+                raise RuntimeError("await identity boom")
+            self.release.wait()
+            return {"final_response": "late", "completed": True, "api_calls": 1, "messages": []}
+        finally:
+            self.finished.set()
+
+    def hard_interrupt(self, *_args, **_kwargs):
+        self.interrupted.set()
+
+    def close(self):
+        return None
+
+
+@pytest.mark.parametrize("mode", ["timeout", "exception"], ids=["timeout", "exception"])
+def test_real_await_child_failure_keeps_final_identity_in_entry_and_stopped_record(monkeypatch, mode):
+    from agent.subagents.child_run import _ChildRun
+    from agent.subagents.resumable import _stopped
+
+    child = _AwaitIdentityChild(mode)
+    callback = MagicMock()
+    parent = SimpleNamespace(
+        _active_children=[],
+        _active_children_lock=threading.Lock(),
+        session_id="parent-session",
+        tool_progress_callback=callback,
+    )
+    run = _ChildRun(child, parent, 0, "await identity", None, callback)
+    run.child_task_id = "await-identity-task"
+    run.wall_start = time.time()
+    monkeypatch.setattr(
+        "agent.subagents.child_run._get_child_timeout",
+        lambda: 0.02 if mode == "timeout" else None,
+    )
+
+    try:
+        result, failure, _close_deferred = run.await_child()
+        assert result is None and failure is not None
+        run.settle(failure)
+        assert run.final_entry is failure
+
+        live = callback.call_args.kwargs
+        route_a = {"provider": "provider-a", "model": "model-a", "reasoning_effort": "low"}
+        stopped, _columns = _stopped({"model": "model-a", "route": route_a}, failure, None, cwd=None, pins=[])
+        final_route = failure.get("route") or {}
+        stopped_route = stopped.get("route") or {}
+        assert {
+            "live_model": live.get("model"),
+            "live_route_model": (live.get("route") or {}).get("model"),
+            "final_model": failure.get("model"),
+            "final_route_model": final_route.get("model"),
+            "final_provider": final_route.get("provider"),
+            "final_effort": final_route.get("reasoning_effort"),
+            "stopped_model": stopped.get("model"),
+            "stopped_route_model": stopped_route.get("model"),
+            "stopped_provider": stopped_route.get("provider"),
+            "stopped_effort": stopped_route.get("reasoning_effort"),
+        } == {
+            "live_model": "model-b",
+            "live_route_model": "model-b",
+            "final_model": "model-b",
+            "final_route_model": "model-b",
+            "final_provider": "provider-b",
+            "final_effort": "high",
+            "stopped_model": "model-b",
+            "stopped_route_model": "model-b",
+            "stopped_provider": "provider-b",
+            "stopped_effort": "high",
+        }
+    finally:
+        child.release.set()
+        child.finished.wait(1)

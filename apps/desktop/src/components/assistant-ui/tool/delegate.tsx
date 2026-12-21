@@ -7,16 +7,17 @@ import { useSessionView } from '@/app/chat/session-view'
 import { useElapsedSeconds } from '@/components/chat/activity-timer'
 import { ActivityTimerText } from '@/components/chat/activity-timer-text'
 import { SCAFFOLD_GLYPH_CLASS, SCAFFOLD_LABEL_CLASS, SCAFFOLD_META_CLASS } from '@/components/chat/scaffold-row'
+import { Button } from '@/components/ui/button'
 import { Codicon } from '@/components/ui/codicon'
 import { FadeText } from '@/components/ui/fade-text'
-import { GlyphSpinner } from '@/components/ui/glyph-spinner'
 import { useI18n } from '@/i18n'
-import { AlertCircle, CheckCircle2 } from '@/lib/icons'
-import { displayModelName } from '@/lib/model-status-label'
+import { AlertCircle, CheckCircle2, RefreshCw } from '@/lib/icons'
+import { subagentRouteLabel } from '@/lib/subagent-route'
 import { useSessionSlice } from '@/lib/use-session-slice'
 import { cn } from '@/lib/utils'
+import { $subagentDestination } from '@/store/subagent-destination'
+import { type SubagentPaneOwner } from '@/store/subagent-pane-owner'
 import { $subagentsBySession } from '@/store/subagents'
-import { openSessionInNewWindow } from '@/store/windows'
 
 import {
   type DelegateRow,
@@ -26,7 +27,9 @@ import {
   mergeDelegateRows
 } from './delegate-model'
 import { formatDurationSeconds, type ToolPart } from './fallback-model'
+import { openNativeSubagentPanel } from './native-subagent-panel'
 import { ToolRunTicker } from './run-ticker'
+import { openSubagentPane } from './subagent-panel'
 
 // Activity lines kept mounted behind the visible one. Enough for the reel to
 // read as motion, few enough that a chatty child doesn't hold a hundred rows
@@ -35,9 +38,11 @@ const TICKER_DEPTH = 6
 
 function statusGlyph(status: DelegateRowStatus, label: string): ReactNode {
   if (isDelegateRowLive(status)) {
-    return (
-      <GlyphSpinner ariaLabel={label} className="size-3.5 text-[0.95rem] text-(--ui-text-tertiary)" spinner="breathe" />
-    )
+    // A running child already reports itself through its ticking activity line
+    // and elapsed timer. A looping glyph here would be a second animation in a
+    // row whose whole point is to sit quietly beside the command that is
+    // actually running (HADESK-597), so the live mark is static.
+    return <RefreshCw aria-label={label} className="size-3.5 text-(--ui-text-tertiary)" />
   }
 
   if (status === 'failed' || status === 'interrupted') {
@@ -51,7 +56,7 @@ function statusGlyph(status: DelegateRowStatus, label: string): ReactNode {
     return <span aria-hidden className="size-1.5 rounded-full bg-(--ui-text-tertiary)" />
   }
 
-  return <CheckCircle2 aria-label={label} className="size-3.5 text-emerald-600/85 dark:text-emerald-400/85" />
+  return <CheckCircle2 aria-label={label} className="size-3.5 text-ds-success" />
 }
 
 /**
@@ -64,8 +69,7 @@ function statusGlyph(status: DelegateRowStatus, label: string): ReactNode {
  * activity, so a fan-out of five children costs ten lines of transcript
  * whatever they get up to.
  */
-function DelegateRowView({ row }: { row: DelegateRow }) {
-  const parentSessionId = useStore(useSessionView().$storedId)
+export function DelegateRowView({ owner, row }: { owner: SubagentPaneOwner; row: DelegateRow }) {
   const { t } = useI18n()
   const copy = t.assistant.tool
   const { sessionId } = row
@@ -80,12 +84,32 @@ function DelegateRowView({ row }: { row: DelegateRow }) {
       : copy.statusDone
 
   const meta = [
-    row.model ? displayModelName(row.model) : '',
+    subagentRouteLabel(row.model, row.reasoningEffort, {
+      model: t.settings.sections.model,
+      effort: t.shell.modelOptions.effort,
+      unknown: t.modelPicker.unknown
+    }),
     !live && row.durationSeconds ? formatDurationSeconds(row.durationSeconds) : ''
   ].filter(Boolean)
 
-  // Only a child that reported its own session id has somewhere to go.
-  const open = sessionId ? () => void openSessionInNewWindow(sessionId, { watch: true, parentSessionId }) : undefined
+  // Only a child that reported its own session id has an identity to open — and that id is the
+  // whole key: it survives the owner session's re-home and compression rotation. In the web UI it
+  // opens in the right-hand side panel, beside the chat, instead of a second browser tab. The
+  // owner is captured now: the panel renders outside this tile, so it cannot look it up later.
+  const open = sessionId
+    ? () =>
+        openNativeSubagentPanel({
+          childSessionId: sessionId,
+          goal: row.goal,
+          model: row.model,
+          owner,
+          provider: row.provider,
+          reasoningEffort: row.reasoningEffort,
+          routeAuthoritative: row.routeAuthoritative,
+          routeFinal: row.status === 'completed' || row.status === 'failed' || row.status === 'interrupted',
+          subagentId: row.subagentId ?? row.id
+        })
+    : undefined
 
   // The scaffold mark goes on the goal row, NEVER on this wrapper: it fades to
   // 0.67, and opacity opens a stacking context around the ticker's transformed
@@ -93,7 +117,7 @@ function DelegateRowView({ row }: { row: DelegateRow }) {
   // and the whole card read as stacked ghosts (#105579). styles.css's own
   // invariant: the mark is per surface and never on a container.
   return (
-    <div className="grid min-w-0 max-w-full gap-0.5 rounded-xl border border-(--ui-stroke-tertiary) px-3 py-2">
+    <div className="grid grid-cols-1 min-w-0 max-w-full gap-0.5 rounded-xl border border-(--ui-stroke-tertiary) px-3 py-2">
       <div className="flex min-w-0 max-w-full items-center gap-1.5" data-conversation-scaffold="">
         <span className={SCAFFOLD_GLYPH_CLASS}>{statusGlyph(row.status, statusLabel)}</span>
         <button
@@ -117,7 +141,7 @@ function DelegateRowView({ row }: { row: DelegateRow }) {
           <ToolRunTicker>
             {activity.map((text, index) => (
               <FadeText
-                className={cn(SCAFFOLD_LABEL_CLASS, 'text-(--conversation-scaffold-meta)', live && 'shimmer')}
+                className={cn(SCAFFOLD_LABEL_CLASS, 'text-(--conversation-scaffold-meta)')}
                 key={`${row.id}:${index}`}
               >
                 {text}
@@ -128,6 +152,61 @@ function DelegateRowView({ row }: { row: DelegateRow }) {
       )}
     </div>
   )
+}
+
+/** All rows from one delegation in a single explicit side-panel destination. */
+export const DelegateRowsPanel: FC<{
+  close: () => void
+  owner: SubagentPaneOwner
+  rows: readonly DelegateRow[]
+  title: string
+}> = ({ close, owner, rows, title }) => {
+  const { t } = useI18n()
+
+  return (
+    <section
+      aria-label={title}
+      className="grid min-h-0 content-start gap-3 overflow-y-auto p-3 text-left"
+      data-delegate-panel=""
+    >
+      <header className="flex items-center justify-between gap-2">
+        <h2 className="text-sm font-semibold">{title}</h2>
+        <Button onClick={close} size="xs" type="button" variant="secondary">
+          {t.common.close}
+        </Button>
+      </header>
+      <div className="grid gap-2">
+        {rows.map(row => (
+          <div aria-label={row.goal} key={row.id} role="region">
+            <DelegateRowView owner={owner} row={row} />
+          </div>
+        ))}
+      </div>
+    </section>
+  )
+}
+
+export function openDelegateSubagentPanel({
+  owner,
+  rows,
+  title
+}: {
+  owner: SubagentPaneOwner
+  rows: readonly DelegateRow[]
+  title: string
+}): void {
+  if (rows.length === 0) {
+    return
+  }
+
+  const ownerId = owner.runtimeId || owner.storedSessionId || 'unknown'
+  const delegationId = rows[0]?.delegationId || rows[0]?.id || 'delegation'
+  openSubagentPane({
+    id: `hermes:subagent:delegate:${ownerId}:${delegationId}`,
+    render: close => <DelegateRowsPanel close={close} owner={owner} rows={rows} title={title} />,
+    tabLead: () => <Codicon name="agent" size="0.8125rem" />,
+    title
+  })
 }
 
 /**
@@ -144,22 +223,30 @@ function DelegateRowView({ row }: { row: DelegateRow }) {
  * them nothing.
  */
 export const DelegateTool: FC<Pick<ToolPart, 'args' | 'result' | 'toolCallId'>> = ({ args, result, toolCallId }) => {
-  const sessionId = useStore(useSessionView().$runtimeId)
-  const live = useSessionSlice($subagentsBySession, sessionId)
+  const sessionView = useSessionView()
+  const runtimeSessionId = useStore(sessionView.$runtimeId)
+  const transcriptStoredId = useStore(sessionView.$transcriptStoredId)
+  const selectedStoredId = useStore(sessionView.$storedId)
+  const owner: SubagentPaneOwner = {
+    runtimeId: runtimeSessionId,
+    storedSessionId: transcriptStoredId || selectedStoredId
+  }
+  const live = useSessionSlice($subagentsBySession, runtimeSessionId)
+  const destination = useStore($subagentDestination)
 
   const rows = useMemo(
     () => mergeDelegateRows(delegateRowsFromCall(args, result, toolCallId), live, toolCallId),
     [args, live, result, toolCallId]
   )
 
-  if (rows.length === 0) {
+  if (rows.length === 0 || destination === 'panel') {
     return null
   }
 
   return (
-    <div className="grid min-w-0 gap-(--tool-row-gap)" data-delegate-card="" data-slot="tool-block">
+    <div className="grid grid-cols-1 min-w-0 gap-(--tool-row-gap)" data-delegate-card="" data-slot="tool-block">
       {rows.map(row => (
-        <DelegateRowView key={row.id} row={row} />
+        <DelegateRowView key={row.id} owner={owner} row={row} />
       ))}
     </div>
   )

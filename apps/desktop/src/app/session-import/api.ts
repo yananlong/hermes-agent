@@ -158,12 +158,17 @@ export interface ForeignStatus {
 /** `session.foreign.status` — host capability for the linked views, answered by the backend the
  *  client is CONNECTED to (list/link/history all run there; nothing is probed locally). */
 export function foreignStatusRequest<T>(owner: SessionOwnerRoute, signal?: AbortSignal) {
-  return requestGatewayForAgent<T>(
-    owner.connectionId,
-    owner.profile,
-    'session.foreign.status',
-    {},
-    30_000,
-    signal
-  )
+  if (owner.targetProfile !== undefined) {
+    return requestGatewayForAgent<T>(
+      owner.connectionId,
+      owner.profile,
+      'session.foreign.status',
+      { profile: owner.targetProfile },
+      30_000,
+      signal,
+      { targetProfile: owner.targetProfile }
+    )
+  }
+
+  return requestGatewayForAgent<T>(owner.connectionId, owner.profile, 'session.foreign.status', {}, 30_000, signal)
 }

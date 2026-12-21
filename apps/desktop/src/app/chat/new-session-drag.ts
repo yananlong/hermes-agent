@@ -28,6 +28,7 @@ import {
   snapshotStrips,
   snapshotZones,
   startDragSession,
+  stripSlots,
   type StripSnapshot,
   subZonePosition
 } from '@/components/pane-shell/tree/renderer/drag-session'
@@ -51,6 +52,8 @@ export type NewSessionSplitHandler = (
     cwd?: null | string
     profile?: string
     route?: AgentProfileRoute | null
+    /** Bind the create to the project row's armed New chat (`$pendingPortalProjectForNewChat`). */
+    claimPendingProject?: boolean
   }
 ) => void
 
@@ -169,7 +172,7 @@ export function startNewSessionDrag(
       const strip = strips.find(s => s.groupId === zone.id && rectContains(s.rect, x, y))
 
       if (strip) {
-        const stack = slotBefore(strip.slots, x)
+        const stack = slotBefore(stripSlots(strip.element), x)
         placement = {
           anchor: host.pane,
           before: stack.before,
@@ -287,7 +290,7 @@ export function startNewProjectDrag(
       const strip = strips.find(s => s.groupId === zone.id && rectContains(s.rect, x, y))
 
       if (strip) {
-        const stack = slotBefore(strip.slots, x)
+        const stack = slotBefore(stripSlots(strip.element), x)
         placement = { anchor: host.pane, before: stack.before, dir: 'center' }
 
         return { groupId: zone.id, groupIds: [zone.id], kind: 'group', pos: 'center', stack }

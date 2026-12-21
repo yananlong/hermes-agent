@@ -27,8 +27,30 @@ def runtime(monkeypatch):
         reg.clear()
 
     def call(method, *, via=transport, **params):
-        return server.dispatch({"id": 1, "method": method,
-                                "params": {"session_id": "ui-owner", **params}}, transport=via)
+        done = threading.Event()
+        reply = {}
+        orig_write = via.write
+        had_own_write = "write" in getattr(via, "__dict__", {})
+
+        def capture(frame):
+            if isinstance(frame, dict) and frame.get("id") == 1:
+                reply["frame"] = frame
+                done.set()
+            return orig_write(frame)
+
+        via.write = capture
+        try:
+            resp = server.dispatch({"id": 1, "method": method,
+                                    "params": {"session_id": "ui-owner", **params}}, transport=via)
+            if resp is not None:
+                return resp
+            assert done.wait(10), f"{method} did not write a response"
+            return reply["frame"]
+        finally:
+            if had_own_write:
+                via.write = orig_write
+            else:
+                del via.write
 
     yield server, owner, transport, call
     for reg, snapshot in saved:
@@ -57,10 +79,14 @@ def test_snapshot_projects_only_this_sessions_runtime_records(runtime):
         goals=["owned task"], context="private handoff", toolsets=None, role="leaf", model="test",
         session_key="parent", origin_ui_session_id="ui-owner", runner=run)
     did = dispatch["delegation_id"]
-    child = SimpleNamespace(_subagent_id="child", _delegate_depth=1, _delegation_id=did, model="test")
+    # A real child carries the durable owner id of the conversation that spawned it (its
+    # ``_parent_session_id`` stamp); the roster's rebuilt-record tier reads exactly that.
+    child = SimpleNamespace(_subagent_id="child", _delegate_depth=1, _delegation_id=did, model="test",
+                            _parent_session_id="ui-owner")
     _register_child(child, None, "owned task", owner_session_id="ui-owner",
                          owner_transport=transport, owner_session_record=owner)
-    foreign = SimpleNamespace(_subagent_id="foreign", _delegate_depth=1, model="test")
+    foreign = SimpleNamespace(_subagent_id="foreign", _delegate_depth=1, model="test",
+                              _parent_session_id="other")
     _register_child(foreign, None, "foreign secret", owner_session_id="other",
                          owner_transport=transport, owner_session_record={})
     progress = _build_child_progress_callback(0, "owned task",
@@ -78,13 +104,47 @@ def test_snapshot_projects_only_this_sessions_runtime_records(runtime):
         assert "owner_transport" not in wire and "session_key" not in wire
         assert "error" in call("subagent.list", via=SimpleNamespace(write=lambda frame: True))
         assert "error" in call("subagent.list", session_id="missing")
+        # A rebuilt record (a reconnect / resume / evicted agent) keeps the same conversation and
+        # transport but carries no agent: the running child stays listed through its stamped durable
+        # owner, while the other conversation's child is still absent.
         server._sessions["ui-owner"] = {**owner}
-        assert call("subagent.list")["result"]["subagents"] == []
+        assert [r["subagent_id"] for r in call("subagent.list")["result"]["subagents"]] == ["child"]
     finally:
         _unregister_subagent("child")
         _unregister_subagent("foreign")
         release.set()
         assert finished.wait(10)
+
+
+def test_snapshot_projects_the_resolved_delegation_route(runtime):
+    from agent.subagents.child_run import _register_child
+    from agent.subagents.registry import _unregister_subagent
+
+    _server, owner, transport, call = runtime
+    child = SimpleNamespace(
+        _subagent_id="routed-child",
+        _delegate_depth=1,
+        _delegate_route={"backend": "advanced-delegation", "label": "deep"},
+        _parent_session_id="ui-owner",
+        model="requested-model",
+        provider="openai-codex",
+        reasoning_config={"enabled": True, "effort": "high"},
+    )
+    _register_child(child, None, "routed task", owner_session_id="ui-owner",
+                    owner_transport=transport, owner_session_record=owner)
+    try:
+        row = call("subagent.list")["result"]["subagents"][0]
+        assert row["model"] == "requested-model"
+        assert row["route"] == {
+            "backend": "advanced-delegation",
+            "label": "deep",
+            "provider": "openai-codex",
+            "model": "requested-model",
+            "reasoning_effort": "high",
+            "service_tier": "normal",
+        }
+    finally:
+        _unregister_subagent("routed-child")
 
 
 def test_live_tail_and_steer_share_exact_owner_and_end_with_child(runtime):
@@ -123,6 +183,39 @@ def test_live_tail_and_steer_share_exact_owner_and_end_with_child(runtime):
         _unregister_subagent("child")
         assert call("subagent.tail", subagent_id="child")["result"] == {
             "subagent_id": "child", "available": False, "text": "", "truncated": False}
+    finally:
+        _unregister_subagent("child")
+
+
+def test_hidden_reasoning_tail_drops_think_rows_and_a_partial_prefix(runtime, tmp_path, monkeypatch):
+    """Exercise the real ``subagent.tail`` RPC against the live-log writer. When the byte
+    window starts mid-record, its prefix cannot be classified by role and is dropped with
+    hidden reasoning; later non-reasoning rows remain available."""
+    from agent.subagents.child_run import _register_child
+    from agent.subagents.registry import _unregister_subagent
+    from agent.subagents.live_log import LiveTranscriptWriter
+
+    server, owner, transport, call = runtime
+    owner["show_reasoning"] = False
+    monkeypatch.setattr(server, "_SUBAGENT_TAIL_BYTES", 128)
+    writer = LiveTranscriptWriter("deleg-hidden-tail", 0, "owned task", root=tmp_path)
+    child = SimpleNamespace(
+        _subagent_id="child", _delegate_depth=1, model="test", _live_transcript_path=str(writer.path),
+    )
+    _register_child(child, None, "owned task", owner_session_id="ui-owner",
+                    owner_transport=transport, owner_session_record=owner)
+    try:
+        writer.thinking("partial-think-row-" * 24)
+        writer.tool_result("read_file", "visible result")
+        hidden = call("subagent.tail", subagent_id="child")["result"]
+        assert hidden["available"] and hidden["truncated"]
+        assert "partial-think-row" not in hidden["text"]
+        assert "visible result" in hidden["text"]
+
+        owner["show_reasoning"] = True
+        writer.thinking("shown reasoning row")
+        shown = call("subagent.tail", subagent_id="child")["result"]
+        assert "think    | shown reasoning row" in shown["text"]
     finally:
         _unregister_subagent("child")
 
@@ -318,9 +411,13 @@ def test_list_surfaces_failed_delegations_that_outlived_the_live_roster(runtime)
         bg._persist_dispatch({"delegation_id": did, "session_key": "", "origin_ui_session_id": ui,
                               "parent_session_id": None, "dispatched_at": time.time(), "goal": f"{did} goal"})
         bg._persist_completion({"delegation_id": did, "status": "error", "completed_at": time.time()},
-                               {"status": "error", "error": "interrupted: waiting for model response"})
+                               {"status": "error", "error": "interrupted: waiting for model response",
+                                "model": "resolved-model", "route": {"provider": "openai-codex", "model": "resolved-model",
+                                                                    "reasoning_effort": "high"}})
 
     snapshot = call("subagent.list")["result"]
     assert snapshot["subagents"] == []
     assert [(d["delegation_id"], d["goal"], d["status"]) for d in snapshot["delegations"]] == [
         ("d-mine", "d-mine goal", "error")]
+    assert snapshot["delegations"][0]["model"] == "resolved-model"
+    assert snapshot["delegations"][0]["route"]["reasoning_effort"] == "high"

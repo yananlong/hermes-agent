@@ -11,13 +11,14 @@ import type {
   CatalogEntry,
   CatalogRemovedEntry,
   CatalogResponse,
-  HubAgentPluginRow,
+} from "@/lib/api";
+import type { HubAgentPluginRow, PluginsHubResponse } from "@/lib/api-dashboard";
+import type {
   MemoryProviderConfig,
   MemoryProviderField,
   MemoryProviderInfo,
   MemoryProviderSetupResult,
-  PluginsHubResponse,
-} from "@/lib/api";
+} from "@/lib/api-memory";
 import { Button } from "@nous-research/ui/ui/components/button";
 import { Badge } from "@nous-research/ui/ui/components/badge";
 import { Select, SelectOption } from "@nous-research/ui/ui/components/select";

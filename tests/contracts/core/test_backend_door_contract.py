@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import typing
 
+import pytest
+
+from persistence import CapabilityUnsupported
 from persistence.conversation.messages import MessageRepository
 from persistence.core.backend import PersistenceBackend, PersistenceStore
 from persistence.core.health import StorageHealth
@@ -20,6 +23,33 @@ def test_a_store_handle_carries_every_declared_repository(backend, scope_a):
     assert repositories["messages"] is MessageRepository and repositories["health"] is StorageHealth
     # CONTRACT: each repository attribute the store handle declares is present and satisfies its protocol.
     assert [name for name, protocol in repositories.items() if not isinstance(getattr(store, name, None), protocol)] == []
+
+
+def test_a_backend_without_a_native_store_refuses_the_link_verbs_typed(backend, backend_name, scope_a):
+    """The in-memory reference models no native-tool link, so its link verbs refuse typed.
+
+    The handle still presents the declared door (the test above), and a caller that reaches one of
+    these verbs gets ``CapabilityUnsupported`` — the same answer as every other unmodeled verb —
+    never an AttributeError.
+    """
+    if backend_name != "in_memory":
+        pytest.skip("the sqlite backend owns a native store and runs these verbs")
+    store = backend.open(scope_a)
+    refusals = [
+        lambda: store.sessions.link_codex_session(None, "title", "thread"),
+        lambda: store.sessions.link_foreign_session(
+            None, "title", flag="claude_linked_thread", id_key="claude_session_id",
+            native_id="native", fallback_title="title"),
+        lambda: store.sessions.load_linked_codex_display_overlays("session", "thread", []),
+        lambda: store.sessions.claim_linked_codex_workspace_change("session", {}),
+        lambda: store.runtime.pending_native_codex_compaction("session"),
+        lambda: store.runtime.resolve_native_codex_compaction(
+            epoch=0, target_session_id="session", thread_id="thread", request_key="key",
+            request_digest="digest", verified_status="applied"),
+    ]
+    for call in refusals:
+        with pytest.raises(CapabilityUnsupported):
+            call()
 
 
 def test_open_binds_a_store_handle_to_one_profile(backend, scope_a, scope_b):

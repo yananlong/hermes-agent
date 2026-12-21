@@ -431,9 +431,8 @@ def test_history_reads_join_a_running_daemon_instead_of_spawning(tmp_path, monke
     half is the spawn-path contract the other tests in this file already pin.
     """
     import asyncio
-    import secrets
     import threading
-    import websockets.asyncio.server  # noqa: F401 - registers the asyncio subpackage
+    import websockets.asyncio.server
     from websockets.asyncio.server import serve
 
     # AF_UNIX socket paths cap at ~108 bytes, so the fake CODEX_HOME sits at a shallow

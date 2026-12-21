@@ -53,6 +53,106 @@ describe('delegateRowsFromCall', () => {
     expect(rows[0]).toMatchObject({ activity: ['found it'], durationSeconds: 12, model: 'anthropic/claude-opus-5' })
   })
 
+  it('takes the resolved route identity from each settled result', () => {
+    const [row] = delegateRowsFromCall(
+      { tasks: [{ goal: 'A' }] },
+      {
+        results: [
+          {
+            status: 'completed',
+            model: 'requested-model',
+            reasoning_effort: 'low',
+            route: { provider: 'openai-codex', model: 'resolved-model', reasoning_effort: 'high' }
+          }
+        ]
+      }
+    )
+
+    expect(row).toMatchObject({ model: 'resolved-model', provider: 'openai-codex', reasoningEffort: 'high' })
+  })
+
+  it('preserves authoritative result and live route identities during conflicting merges', () => {
+    const resultRows = delegateRowsFromCall(
+      { tasks: [{ goal: 'A' }] },
+      {
+        results: [
+          {
+            status: 'completed',
+            model: 'requested-result',
+            route: { provider: 'provider-result', model: 'resolved-result', reasoning_effort: 'high' }
+          }
+        ]
+      },
+      'call-route'
+    )
+    const [resultWins] = mergeDelegateRows(
+      resultRows,
+      [
+        subagent({
+          goal: 'A',
+          id: 'worker-flat',
+          model: 'requested-live',
+          provider: 'requested-live-provider',
+          reasoningEffort: 'low',
+          status: 'running'
+        })
+      ],
+      'call-route'
+    )
+    expect(resultWins).toMatchObject({
+      model: 'resolved-result',
+      provider: 'provider-result',
+      reasoningEffort: 'high',
+      status: 'running'
+    })
+
+    const liveWins = mergeDelegateRows(
+      delegateRowsFromCall({ tasks: [{ goal: 'A' }] }, {
+        results: [{ status: 'completed', model: 'requested-result' }]
+      }, 'call-route'),
+      [
+        subagent({
+          goal: 'A',
+          id: 'worker-routed',
+          model: 'resolved-live',
+          provider: 'provider-live',
+          reasoningEffort: 'high',
+          routeAuthoritative: true,
+          status: 'completed'
+        })
+      ],
+      'call-route'
+    )
+    expect(liveWins[0]).toMatchObject({
+      model: 'resolved-live',
+      provider: 'provider-live',
+      reasoningEffort: 'high',
+      status: 'completed'
+    })
+
+    const [finalResultWins] = mergeDelegateRows(
+      resultRows,
+      [
+        subagent({
+          goal: 'A',
+          id: 'worker-stale-route',
+          model: 'resolved-stale',
+          provider: 'provider-stale',
+          reasoningEffort: 'low',
+          routeAuthoritative: true,
+          status: 'running'
+        })
+      ],
+      'call-route'
+    )
+    expect(finalResultWins).toMatchObject({
+      model: 'resolved-result',
+      provider: 'provider-result',
+      reasoningEffort: 'high',
+      status: 'running'
+    })
+  })
+
   // #73728 / #85492: the delegate tool settles rows with 'ok', 'error' or
   // 'timeout' — anything that is not a success must render as failed instead
   // of hiding behind a green 'completed' check.

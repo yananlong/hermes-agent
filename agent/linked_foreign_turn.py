@@ -24,6 +24,7 @@ re-reads the native store (``hermes_cli/{claude,mistral}_linked_history.py``).
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -81,6 +82,25 @@ def linked_compaction_refusal(agent_name: str | None) -> str | None:
     return None
 
 
+def linked_compaction_outcome(
+    agent: Any, trigger: str | None, force: bool,
+    fallback: Callable[[], tuple[list, str]],
+) -> tuple[list, str] | None:
+    """The no-op outcome for an automatic pass on a linked foreign row, else ``None``.
+
+    A forced (manual) pass raises ``ValueError``: the caller asked for a summary this row
+    cannot produce. ``fallback`` supplies the untouched ``(messages, system prompt)``.
+    """
+    refusal = linked_compaction_refusal(linked_foreign_agent(agent))
+    if refusal is None:
+        return None
+    if force:
+        raise ValueError(refusal)
+    logger.info("Compression skipped for a linked native row (%s, session=%s)",
+                trigger or "auto", getattr(agent, "session_id", None) or "none")
+    return fallback()
+
+
 #: What the user can do about each typed refusal. Codes come from the transports / resume
 #: adapters; an unlisted one falls back to the transport's own detail sentence.
 LINKED_FOREIGN_FIXES = {
@@ -90,6 +110,10 @@ LINKED_FOREIGN_FIXES = {
     "claude_session_missing": "reopen the thread in Claude Code — its transcript is gone",
     "claude_session_mismatch": "reopen the thread in Claude Code — it reported a different session",
     "claude_linked_busy": "close this thread in the other client and send again",
+    "claude_linked_liveness_uncertain": (
+        "Claude Code's live-session registry could not be read completely, and Hermes will not "
+        "resume a thread that may still be open — check that the profile's Claude session "
+        "registry is readable, then send again"),
     "claude_linked_fork_detected": "check ~/.claude/projects for a second copy of this session",
     "claude_native_session_missing": "reopen the thread in Claude Code — its transcript is gone",
     "claude_cwd_unavailable": "restore the project directory the Claude Code thread ran in",
@@ -98,6 +122,25 @@ LINKED_FOREIGN_FIXES = {
     "claude_cancelled": "send again",
     "claude_not_linked": "re-link the session from the foreign session list",
     "claude_linked_store_unavailable": "check the profile's ~/.claude scope on the gateway host",
+    "claude_peer_not_live": "the live Claude session is no longer running — send again",
+    "claude_peer_socket_missing": (
+        "the live Claude session has no usable messaging socket — close that session in Claude "
+        "Code and send again"),
+    "claude_peer_connect_failed": (
+        "the live Claude session is not accepting messages right now — send again"),
+    # A held message is a DELIVERABLE state, not a brake the user must fix in Hermes: the
+    # receiving session's own user is asked to approve it there.
+    "claude_peer_held": (
+        "the receiving Claude session is holding the message for its user's approval — approve "
+        "it in Claude Code"),
+    "claude_peer_refused": (
+        "the receiving Claude session refused the message — open it in Claude Code"),
+    "claude_peer_dropped": (
+        "the receiving Claude session's queue was full — send again later"),
+    "claude_peer_no_reply_socket": (
+        "Hermes could not bind its Claude reply socket on this host"),
+    "claude_peer_send_failed": "send again — the peer delivery did not complete",
+    "claude_peer_cancelled": "send again — the peer delivery was cancelled before it was written",
     "vibe_binary_missing": "install the Vibe CLI on the gateway host (or set model.vibe_bin)",
     "vibe_linked_unavailable": "reopen the thread in Vibe — its store or workspace is unavailable",
     "vibe_linked_conflict": "close this thread in the other client and send again",
@@ -277,6 +320,38 @@ def _project_rows(rows: list[dict], *, assistant_text: str) -> list[dict]:
     return projected
 
 
+def _has_assistant_row(rows: list[dict]) -> bool:
+    """True when a projection already carries text a user can read as the answer."""
+    return any(row.get("role") == "assistant" and row.get("content") for row in rows)
+
+
+def _queued_delivery_text(agent_name: str) -> str:
+    """What to show for a live send whose native record landed while the answer is still due.
+
+    The prompt IS delivered (the native record carries our frame id), so this is a success with a
+    deferred answer, not an error the user should retry — retrying would duplicate the prompt in
+    the receiving session's queue.
+    """
+    label = LINKED_FOREIGN_LABELS.get(agent_name, agent_name)
+    return (f"Delivered to the running {label} session. Its reply will appear in that thread "
+            f"when it finishes the turn it is already running.")
+
+
+def _unconfirmed_delivery_text(agent_name: str) -> str:
+    """What to show when the peer socket accepted the frame but no native record proves it.
+
+    A socket write is not a receipt: Claude Code writes the ``origin.msg_id`` record only when
+    the prompt actually reaches its transcript, and a receiver that accepts and then drops the
+    frame (or crashes) never writes one. Saying "delivered" there loses the user's input
+    silently. This is still not a failed turn: an error card would invite the automatic retry
+    that sends the same prompt twice when the first one is merely queued behind a long turn.
+    """
+    label = LINKED_FOREIGN_LABELS.get(agent_name, agent_name)
+    return (f"Sent this message to the live {label} session, but {label} has not recorded it, so "
+            f"delivery could not be confirmed. If that session is busy the message may still be "
+            f"queued — check that thread before sending it again.")
+
+
 def _linked_config() -> Any:
     """The profile's merged config, for ``model.claude_bin`` / ``model.vibe_bin``.
 
@@ -343,6 +418,7 @@ def run_linked_foreign_turn(agent: Any, *, user_message: Any, original_user_mess
     prompt = user_message if isinstance(user_message, str) else str(user_message or "")
     session_id = getattr(agent, "session_id", None)
     store = _agent_store(agent)
+    delivery = "complete"
     try:
         if not isinstance(session_id, str) or not session_id or store is None:
             raise _LinkedTurnUnavailable("the linked session has no readable row on this host")
@@ -351,6 +427,7 @@ def run_linked_foreign_turn(agent: Any, *, user_message: Any, original_user_mess
         if agent_name == "claude":
             rows, final_text = list(turn.rows or []), str(turn.final_text or "")
             native_id = turn.native_session_id
+            delivery = str(getattr(turn, "delivery", "complete") or "complete")
         else:
             rows, final_text = list(turn.messages or []), str(turn.assistant_text or "")
             native_id = turn.native_session_id
@@ -363,7 +440,16 @@ def run_linked_foreign_turn(agent: Any, *, user_message: Any, original_user_mess
     # in-memory messages for live display only, and tell every surface the transcript is its own.
     from agent.message_metadata import append_message
 
-    for row in _project_rows(rows, assistant_text=final_text):
+    projected = _project_rows(rows, assistant_text=final_text)
+    if delivery in ("queued", "unconfirmed") and not _has_assistant_row(projected):
+        # A live send that reached a BUSY native session is a success, not an empty answer and not
+        # an error the user would answer by sending the same prompt again. Say where the reply is
+        # — and when there is no native record, say that delivery is unconfirmed instead of
+        # claiming it.
+        final_text = (_queued_delivery_text(agent_name) if delivery == "queued"
+                      else _unconfirmed_delivery_text(agent_name))
+        projected = [{"role": "assistant", "content": final_text}]
+    for row in projected:
         append_message(messages, _redact_row(row))
     if not final_text and not rows:
         return _refused(agent, messages, agent_name, f"{agent_name}_empty_result",
@@ -414,7 +500,7 @@ def _linked_turn_refusals() -> tuple[type[BaseException], ...]:
                                ("agent.transports.vibe_cli_resume", ("VibeResumeError",))):
         try:
             module = __import__(module_name, fromlist=list(names))
-        except Exception:  # pragma: no cover - a build without that adapter
+        except ImportError:  # pragma: no cover - a build without that adapter
             continue
         kinds.extend(getattr(module, name) for name in names if isinstance(getattr(module, name, None), type))
     return tuple(dict.fromkeys(kinds))

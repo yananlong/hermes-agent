@@ -25,14 +25,16 @@ existing foreign RPCs return, and reasons are path-free sentences.
 from __future__ import annotations
 
 import importlib.util
+import logging
 import os
 import re
-import shutil
 import socket
 import subprocess
 from pathlib import Path
 
 from hermes_cli.linked_send_admission import AGENT_LABELS, agent_label, linked_send_refusal
+
+logger = logging.getLogger(__name__)
 
 AGENTS = ("codex", "claude", "mistral")
 
@@ -149,7 +151,7 @@ def _probe_version(binary: str, timeout: float = _VERSION_PROBE_TIMEOUT) -> str 
     probe combined, and a status surface that runs on mount must stay a stat/``which``.
     """
     try:
-        proc = subprocess.run([binary, "--version"], capture_output=True, text=True,
+        proc = subprocess.run([binary, "--version"], capture_output=True, text=True, encoding="utf-8", errors="replace",
                               timeout=max(0.5, float(timeout)), check=False,
                               stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError, ValueError):
@@ -170,6 +172,8 @@ def _model_bin_key(config, key: str) -> str:
 
 def _resolve_token(token: str, path_env: str | None) -> Path | None:
     """Resolve the argv[0] this gateway would spawn: an absolute file, or a PATH lookup."""
+    from hermes_platform.resolver import LookupContext, locate_command
+
     if os.sep in token or (os.altsep and os.altsep in token):
         candidate = Path(token).expanduser()
         # A relative configured path resolves against whatever cwd the gateway happens to have,
@@ -177,8 +181,8 @@ def _resolve_token(token: str, path_env: str | None) -> Path | None:
         if candidate.is_absolute() and candidate.is_file() and os.access(candidate, os.X_OK):
             return candidate
         return None
-    found = shutil.which(token, path=path_env)
-    return Path(found) if found else None
+    found = locate_command(token, LookupContext(path=path_env)).command
+    return Path(found[0]) if found else None
 
 
 def _transport_binary(agent: str, config) -> Path | None:
@@ -197,6 +201,7 @@ def _transport_binary(agent: str, config) -> Path | None:
         module = importlib.import_module(module_name)
         resolved = getattr(module, getter_name)(config if isinstance(config, dict) else {})
     except Exception:  # a transport mid-change, a typed "missing binary", or no install at all
+        logger.debug("transport resolver %s failed for %s", getter_name, agent, exc_info=True)
         return None
     candidate = Path(str(resolved)).expanduser()
     return candidate if candidate.is_absolute() and candidate.is_file() else None
@@ -252,6 +257,7 @@ def append_supported(agent: str) -> bool:
 
             return "resume_thread_id" in inspect.signature(CodexAppServerSession.__init__).parameters
         except Exception:  # pragma: no cover - an unimportable transport cannot append either
+            logger.debug("codex app-server session import failed", exc_info=True)
             return False
     spec = _APPEND_RUNNERS.get(agent)
     if spec is None:
@@ -260,6 +266,7 @@ def append_supported(agent: str) -> bool:
     try:
         return callable(getattr(importlib.import_module(module_name), runner_name, None))
     except Exception:  # pragma: no cover - an unimportable adapter cannot append either
+        logger.debug("linked adapter %s could not be imported for %s", module_name, agent, exc_info=True)
         return False
 
 
@@ -309,11 +316,12 @@ def host_capabilities(*, profile_home=None, config=None, probe_version: bool = F
     """
     host = host or host_label()
     if config is None:
-        from hermes_cli.config import load_config
+        from hermes_cli.config import InvalidUserConfigError, load_config
 
         try:
             config = load_config()
         except Exception:  # pragma: no cover - a broken config still reports stores/CLIs
+            logger.debug("profile config load failed; reporting host capabilities without it", exc_info=True)
             config = {}
     return {"host": host,
             "agents": [agent_capability(agent, profile_home=profile_home, config=config,

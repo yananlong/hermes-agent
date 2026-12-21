@@ -13,6 +13,7 @@ import { appendToolShelfMessage, isToolShelfMessage } from '../lib/liveProgress.
 import { $turnOutcome, completionOutcome, errorOutcome } from '../lib/programStatus.js'
 import { hasReasoningTag, splitReasoning } from '../lib/reasoning.js'
 import { rpcErrorMessage } from '../lib/rpc.js'
+import { mergeSubagentRoute } from '../lib/subagentRoute.js'
 import {
   boundedLiveRenderText,
   estimateTokensRough,
@@ -58,6 +59,22 @@ function toolTrailLines(
 const INTERRUPT_COOLDOWN_MS = 1500
 const ACTIVITY_LIMIT = 8
 const TRAIL_LIMIT = 8
+
+function subagentRouteFields(
+  payload: SubagentEventPayload,
+  previous?: SubagentProgress
+): Partial<SubagentProgress> {
+  const identity = mergeSubagentRoute(previous, payload)
+
+  return {
+    model: identity.model,
+    provider: identity.provider,
+    reasoningEffort: identity.reasoningEffort,
+    route: identity.route,
+    routeAuthoritative: identity.authoritative || undefined,
+    sessionId: payload.child_session_id ?? previous?.sessionId
+  }
+}
 
 // Extracts the raw patch from a diff-only segment produced by
 // pushInlineDiffSegment. Used at message.complete to dedupe against final
@@ -468,6 +485,40 @@ class TurnController {
     this.flushPendingNotice()
   }
 
+  /** Seal the streamed-so-far turn content into the transcript so a mid-turn user row
+   *  (an accepted correction's arrival boundary) lands AFTER the output the user
+   *  already watched, and everything the model writes after reading it streams
+   *  below — the desktop's sealAcceptedCorrection contract. Unlike interruptTurn
+   *  this never ends the turn: busy, running tools, activity and todos stay live,
+   *  and new deltas seed fresh segments under the sealed rows. No-op once the
+   *  turn's content is already archived (interrupted or completed). */
+  sealLiveArchive(appendMessage: (msg: Msg) => void) {
+    if (this.interrupted) {
+      return
+    }
+
+    this.closeReasoningSegment()
+    this.flushStreamingSegment()
+
+    const segments = this.segmentMessages
+
+    // Drain the segment bookkeeping off the live store before writing the rows to
+    // the transcript — otherwise each sealed segment renders in both
+    // `turn.streamSegments` and the transcript for one frame (interruptTurn's rule).
+    this.segmentMessages = []
+    this.pendingSegmentTools = []
+    this.interimBoundaryIndex = null
+    // Sealed segments carry their own reasoning snapshot; restart the accumulators
+    // so completion's final details row cannot re-render reasoning already archived.
+    this.activeReasoningText = ''
+    this.reasoningText = ''
+    patchTurnState({ reasoning: '', reasoningTokens: 0, streamPendingTools: [], streamSegments: [] })
+
+    for (const msg of segments) {
+      appendMessage(msg)
+    }
+  }
+
   pruneTransient() {
     this.turnTools = this.turnTools.filter(line => !isTransientTrailLine(line))
     patchTurnState(state => {
@@ -810,7 +861,8 @@ class TurnController {
     // idle() flips busy=false so applyNotice() reaches the visible slot.
     this.flushPendingNotice()
 
-    return { finalMessages, finalText, interruptedReply, wasInterrupted }
+    // The whole answer (reasoning stripped), also when its head already rendered as an interim.
+    return { finalMessages, finalText, interruptedReply, spokenText: split.text, wasInterrupted }
   }
 
   recordMessageDelta({ text }: { rendered?: string | null; text?: string | null }) {
@@ -1152,7 +1204,7 @@ class TurnController {
         goal: p.goal,
         id,
         index: p.task_index,
-        model: p.model ?? undefined,
+        ...subagentRouteFields(p),
         notes: [],
         parentId: p.parent_id ?? null,
         startedAt: Date.now(),
@@ -1184,7 +1236,7 @@ class TurnController {
         filesWritten: p.files_written ?? base.filesWritten,
         goal: p.goal || base.goal,
         inputTokens: p.input_tokens ?? base.inputTokens,
-        model: p.model ?? base.model,
+        ...subagentRouteFields(p, base),
         outputTail,
         outputTokens: p.output_tokens ?? base.outputTokens,
         parentId: p.parent_id ?? base.parentId,

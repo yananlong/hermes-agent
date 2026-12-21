@@ -212,25 +212,22 @@ export function ChatSessionList({
         {sessions.map((s) => {
           const isActive = s.id === activeSessionId;
           // Linked foreign rows (Codex / Claude / Mistral pointer rows) are
-          // read-only in the web dashboard: not selectable here — ChatPage
-          // blocks opening them with a read-only notice.
+          // still selectable: ChatPage verifies the exact target before it
+          // starts the PTY, then the embedded TUI reads the native history.
           const linked = isLinkedForeignSession(s);
           return (
             <ListItem
               key={s.id}
-              onClick={() => {
-                if (!linked) pick(s.id);
-              }}
+              onClick={() => pick(s.id)}
               aria-current={isActive ? "true" : undefined}
-              aria-disabled={linked || undefined}
-              title={linked ? t.sessions.linkedResumeDisabled : undefined}
+              title={linked ? t.sessions.linkedReadonlyWarning : undefined}
               className={cn(
                 "flex-col items-start gap-0.5 rounded px-2 py-1.5",
                 "normal-case tracking-normal",
                 isActive
                   ? "bg-primary/10 text-foreground border-l-2 border-primary"
                   : "text-text-secondary hover:bg-midground/5 hover:text-foreground",
-                linked && "cursor-not-allowed opacity-70 hover:bg-transparent",
+                linked && "opacity-90",
               )}
             >
               <span className="w-full truncate text-sm font-medium">

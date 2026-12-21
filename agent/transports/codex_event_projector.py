@@ -113,6 +113,38 @@ def _dict_args(raw: Any) -> dict:
     return args if isinstance(args, dict) else {"arguments": args}
 
 
+_SUBAGENT_ROUTE_STRING_LIMITS = {
+    "backend": 64,
+    "label": 128,
+    "provider": 128,
+    "model": 256,
+    "reasoning_effort": 128,
+    "service_tier": 64,
+}
+_SUBAGENT_ROUTE_NULL_FIELDS = {"provider", "model", "reasoning_effort"}
+
+
+def _safe_subagent_route(raw: Any) -> dict[str, Any] | None:
+    """Keep only bounded route labels; never turn flat thread metadata into a route."""
+    if not isinstance(raw, dict):
+        return None
+    values = dict(raw)
+    if "reasoning_effort" not in values and "reasoningEffort" in values:
+        values["reasoning_effort"] = values["reasoningEffort"]
+    route: dict[str, Any] = {}
+    for key, limit in _SUBAGENT_ROUTE_STRING_LIMITS.items():
+        if key not in values:
+            continue
+        value = values[key]
+        if value is None and key in _SUBAGENT_ROUTE_NULL_FIELDS:
+            route[key] = None
+        elif isinstance(value, str) and value and len(value) <= limit:
+            route[key] = value
+    if values.get("fallback_activated") is True:
+        route["fallback_activated"] = True
+    return route
+
+
 def _safe_agent_path(raw: Any) -> str | None:
     """Keep role paths useful for display without exposing local definition paths."""
     if not isinstance(raw, str) or not raw or len(raw) > 512:
@@ -228,6 +260,11 @@ class CodexEventProjector:
             if self._pending_reasoning:
                 self._pending_reasoning = [self._reasoning("\n".join(self._pending_reasoning))]
             return ProjectionResult()
+        if item_type == "contextCompaction":
+            # This records a native context boundary, not user-facing conversation. Skip it
+            # before `_assistant_message` so readable reasoning remains attached to the next
+            # actual assistant message instead of being consumed by metadata.
+            return ProjectionResult()
         if item_type == "userMessage":
             return self._stamp_native_rows(self._project_user_message(item), item_id)
         tool_projection = self._TOOL_PROJECTIONS.get(item_type)
@@ -257,6 +294,7 @@ class CodexEventProjector:
                 ensure_ascii=False, separators=(",", ":"),
             ).encode("utf-8")).hexdigest()
             row["codex_native_row_id"] = f"codex:{digest}"
+            self._mark_codex_native(row)
         return result
 
     def _assistant_message(self, content: Optional[str], **extra: Any) -> dict[str, Any]:
@@ -289,13 +327,31 @@ class CodexEventProjector:
 
     @staticmethod
     def _project_user_message(item: dict) -> ProjectionResult:
-        # userMessage content is a list of UserInput variants; flatten text
-        # fragments and drop non-text parts (Hermes' messages store text only).
-        text_parts = [
-            (fragment.get("text") or "") if fragment.get("type") == "text" else str(fragment["text"])
-            for fragment in item.get("content") or []
-            if isinstance(fragment, dict) and (fragment.get("type") == "text" or "text" in fragment)
-        ]
+        # Linked/session history is text-only, but omitting every attachment
+        # makes an image-only prompt disappear. Preserve the kind and order of
+        # non-text parts without copying Codex-local paths or inline payloads.
+        display_kinds = {
+            "image": "image",
+            "localImage": "image",
+            "image_url": "image",
+            "input_image": "image",
+            "audio": "audio",
+            "input_audio": "audio",
+            "file": "file",
+            "localFile": "file",
+            "input_file": "file",
+        }
+        text_parts = []
+        for fragment in item.get("content") or []:
+            if not isinstance(fragment, dict):
+                continue
+            kind = fragment.get("type")
+            if kind in {"text", "input_text"} or (kind is None and "text" in fragment):
+                text = fragment.get("text")
+                if text:
+                    text_parts.append(str(text))
+            elif kind:
+                text_parts.append(f"[{display_kinds.get(kind, str(kind))}]")
         return ProjectionResult(messages=[{"role": "user", "content": "\n".join(text_parts)}])
 
     def _project_tool_item(
@@ -400,6 +456,12 @@ class CodexEventProjector:
         # intact even if Codex returns unexpected metadata.
         if isinstance(model, str) and model and len(model) <= 256:
             args["model"] = model
+        provider = item.get("provider")
+        if isinstance(provider, str) and provider and len(provider) <= 128:
+            args["provider"] = provider
+        route = _safe_subagent_route(item.get("route"))
+        if route is not None:
+            args["route"] = route
         reasoning_effort = item.get("reasoningEffort", item.get("reasoning_effort"))
         if isinstance(reasoning_effort, str) and reasoning_effort and len(reasoning_effort) <= 128:
             args["reasoning_effort"] = reasoning_effort

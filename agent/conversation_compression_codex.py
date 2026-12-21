@@ -13,6 +13,7 @@ import logging
 from typing import Any, Optional
 
 from agent.conversation_compression_telemetry import _emit_bypassed_attempt_telemetry
+from agent.session_activity import compaction_persists_session_activity
 
 logger = logging.getLogger("agent.conversation_compression")
 
@@ -105,7 +106,10 @@ def _compress_context_via_codex_app_server(
     logger.info("codex app-server compaction started: session=%s messages=%d tokens=~%s", _sid, len(messages), _tokens)
     with contextlib.suppress(Exception):
         agent._emit_status(COMPACTION_STATUS)
-    _activity_heartbeat = _CompressionActivityHeartbeat(agent, emit_client_status=True).start()
+    _activity_heartbeat = _CompressionActivityHeartbeat(
+        agent, emit_client_status=True,
+        persist_activity=compaction_persists_session_activity(agent, attempt_seed.get("trigger_source")),
+    ).start()
     linked = _is_linked_codex_thread(agent)
     try:
         result = codex_session.compact_thread()

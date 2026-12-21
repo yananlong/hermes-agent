@@ -1,4 +1,6 @@
-interface ExecutionAuthority {
+/** The newest execution this view has admitted for one (connection, profile, session): the
+ *  owner's opaque epoch, the claimed generation, and whether that execution reported terminal. */
+export interface ExecutionAuthority {
   epoch: string
   generation: number
   terminal: boolean

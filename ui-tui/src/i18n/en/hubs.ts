@@ -63,6 +63,9 @@ export const hubsEn = {
       detail: {
         depth: 'depth',
         model: 'model',
+        provider: 'provider',
+        effort: 'effort',
+        unknown: 'unknown',
         toolsets: 'toolsets',
         tools: 'tools',
         // {0} own tool count, {1} subtree tool count
@@ -115,17 +118,19 @@ export const hubsEn = {
         controls: (pauseVerb: string) => ` · e steer · t tail · x stop · X subtree · p ${pauseVerb}`,
         pause: 'pause',
         resume: 'resume',
-        footerReplay: 'Enter/d detail · e steer · x stop · Esc back',
-        footerLive: 'Enter/t tail · d detail · e steer · x stop · Esc back',
-        listNavReplay: 'Enter/→ detail',
-        listNavLive: 'Enter tail · d/→ detail',
+        footerReplay: 'Enter chat · d detail · Esc back',
+        footerLive: 'Enter chat · t tail · e steer · x stop · Esc back',
+        listNavReplay: 'Enter chat · d/→ detail',
+        listNavLive: 'Enter chat · d/→ detail · t tail',
         // {0} listNavReplay/listNavLive, {1} controls hint, {2} sort label, {3} filter label, {4} history hint
         list: (nav: string, controls: string, sort: string, filter: string, history: string) =>
           `↑↓/jk move · g/G top/bottom · ${nav}${controls} · s sort:${sort} · f filter:${filter}${history} · q close`,
         // {0} replay index, {1} history length
         history: (index: number, total: number) => ` · [ / ] history ${index}/${total}`,
         detail: (controls: string) =>
-          `↑↓/jk scroll · PgUp/PgDn page · g/G top/bottom · Esc/← back to list${controls} · q close`
+          `↑↓/jk scroll · PgUp/PgDn page · g/G top/bottom · Esc/← back to list${controls} · q close`,
+        chat: (toolsVisible: boolean, expanded: boolean) =>
+          `↑↓/jk scroll · ${toolsVisible ? `v ${expanded ? 'collapse' : 'expand'} tool details` : 'tools hidden'} · PgUp/PgDn page · g/G top/bottom · e steer · x stop · Esc back to roster · q close`
       }
     },
     agentsPanel: {
@@ -152,6 +157,14 @@ export const hubsEn = {
       transcriptUnavailable: 'Live transcript unavailable; child may have finished. Progress and output remain below.',
       transcriptRefreshFailed: 'Could not refresh live transcript.',
       transcriptTitle: 'Live transcript'
+    },
+    childChat: {
+      loading: 'Loading the child chat…',
+      empty: 'No transcript rows yet — the child has not flushed its first response.',
+      following: '… following live · Esc back to roster',
+      unavailable: 'Child transcript unavailable (unknown or foreign child on this gateway).',
+      loadFailed: (message: string) => `Child chat read failed: ${message}`,
+      headerStatus: (status: string) => `status: ${status}`
     },
     skills: {
       title: 'Skills Hub',

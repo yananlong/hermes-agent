@@ -6,7 +6,6 @@ import { asRpcResult } from '../lib/rpc.js'
 export const LINKED_HISTORY_INITIAL_BYTES = 8 * 1024 * 1024
 const PAGE_ROWS = 500
 const MAX_PAGE_MARKERS = 8192
-const MAX_INITIAL_PAGES = 32
 
 export interface LinkedHistoryPage {
   linked_codex?: boolean
@@ -51,7 +50,9 @@ export async function linkedHistoryPage(request: HistoryRequest, sessionId: stri
   )
 
   const page = validatePage(response, sessionId, cursor)
-  if (page.linked_codex !== true) throw new Error('The linked history identity changed')
+  if (page.linked_codex !== true) {
+    throw new Error('The linked history identity changed')
+  }
   return page
 }
 
@@ -86,44 +87,19 @@ export class LinkedHistoryWindow {
   get cursor() { return this.pages[0]?.after ?? null }
   get hasNewer() { return this.newer.length > 0 }
 
-  async loadInitial(first: LinkedHistoryPage, maxBytes = LINKED_HISTORY_INITIAL_BYTES) {
-    let response = first
-    let before: null | string = null
-
-    this.pages = []
+  loadInitial(
+    first: LinkedHistoryPage,
+    maxBytes = LINKED_HISTORY_INITIAL_BYTES
+  ): Promise<Record<string, unknown>[]> {
+    const page = windowPage(null, first)
+    this.pages = [page]
     this.newer = []
-    this.bytes = 0
+    this.bytes = page.size
     this.budget = maxBytes
     this.newerLost = false
-    let acceptedPage = false
-    const seen = new Set<null | string>()
-
-    for (let pageCount = 0; pageCount < MAX_INITIAL_PAGES; pageCount++) {
-      if (seen.has(before)) throw new Error('Linked history returned a repeating cursor')
-      seen.add(before)
-      const page = windowPage(before, response)
-
-      if (acceptedPage && this.bytes + page.size > maxBytes) {
-        break
-      }
-
-      this.pages.unshift(page)
-      this.bytes += page.size
-      acceptedPage = true
-
-      if (!page.after || this.bytes >= maxBytes || pageCount + 1 === MAX_INITIAL_PAGES) {
-        break
-      }
-
-      before = page.after
-      response = await linkedHistoryPage(this.request, this.sessionId, before)
-
-      if (response.reset) {
-        throw new Error('Linked history changed while loading; reopen the session')
-      }
-    }
-
-    return this.rows
+    this.lastAdded = []
+    this.lastEvicted = []
+    return Promise.resolve(this.rows)
   }
 
   async loadOlder() {
@@ -140,7 +116,9 @@ export class LinkedHistoryWindow {
 
     const page = windowPage(before, response)
     const boundaries = new Set([...this.pages, ...this.newer].map(item => item.before))
-    if (page.after !== null && boundaries.has(page.after)) throw new Error('Linked history returned a repeating cursor')
+    if (page.after !== null && boundaries.has(page.after)) {
+      throw new Error('Linked history returned a repeating cursor')
+    }
     this.pages.unshift(page)
     this.bytes += page.size
     this.lastAdded = page.rows

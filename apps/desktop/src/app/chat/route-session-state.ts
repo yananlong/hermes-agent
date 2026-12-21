@@ -1,11 +1,57 @@
 import { sessionMatchesStoredId } from '@/store/session'
 import type { SessionInfo } from '@/types/hermes'
 
+import { routeSessionId, sessionRouteOwner } from '../routes'
+
 interface ActiveTranscriptState {
   activeRuntimeId: null | string
   contextSwitching: boolean
   messagesEmpty: boolean
   transcriptStoredSessionId: null | string
+}
+
+type LineageSessionRow = Pick<SessionInfo, '_lineage_root_id' | 'id'>
+
+function storedSessionMatchesRoute(
+  storedSessionId: null | string,
+  routedSessionId: string,
+  sessions: readonly LineageSessionRow[]
+): boolean {
+  return (
+    storedSessionId === routedSessionId ||
+    Boolean(
+      storedSessionId &&
+      sessions.some(
+        session => sessionMatchesStoredId(session, routedSessionId) && sessionMatchesStoredId(session, storedSessionId)
+      )
+    )
+  )
+}
+
+/**
+ * The owner the URL names for the primary session it is showing, when the
+ * route names that stored session or a loaded lineage equivalent. This display-owner
+ * source exists before any list row or resume hint: opening another profile's
+ * chat navigates to `/<stored>?profile=<owner>` while the ambient gateway
+ * profile stays put, so the composer must read the owner from the route.
+ */
+export function routeOwnerForPrimarySession(
+  isPrimary: boolean,
+  storedSessionId: null | string,
+  location: { pathname: string; search: string },
+  sessions: readonly LineageSessionRow[] = []
+): undefined | { connectionId: string; profile: string } {
+  const routedSessionId = routeSessionId(location.pathname)
+  if (
+    !isPrimary ||
+    !storedSessionId ||
+    !routedSessionId ||
+    !storedSessionMatchesRoute(storedSessionId, routedSessionId, sessions)
+  ) {
+    return undefined
+  }
+
+  return sessionRouteOwner(location.search) ?? undefined
 }
 
 /**
@@ -21,7 +67,7 @@ interface ActiveTranscriptState {
 export function isRouteSessionMismatch(
   routedSessionId: null | string,
   selectedSessionId: null | string,
-  sessions: readonly Pick<SessionInfo, '_lineage_root_id' | 'id'>[],
+  sessions: readonly LineageSessionRow[],
   activeTranscript?: ActiveTranscriptState
 ): boolean {
   if (!routedSessionId) {
@@ -29,13 +75,7 @@ export function isRouteSessionMismatch(
   }
 
   const matchesRoute = (storedSessionId: null | string) =>
-    storedSessionId === routedSessionId ||
-    Boolean(
-      storedSessionId &&
-      sessions.some(
-        session => sessionMatchesStoredId(session, routedSessionId) && sessionMatchesStoredId(session, storedSessionId)
-      )
-    )
+    storedSessionMatchesRoute(storedSessionId, routedSessionId, sessions)
 
   // The selected view already owns the routed conversation: a profile or
   // connection switch must not blank it to the splash.

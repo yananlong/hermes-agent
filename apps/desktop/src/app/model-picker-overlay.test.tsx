@@ -21,6 +21,8 @@ vi.mock('@/store/session-focus', async () => {
   const { $selectedStoredSessionId } = await import('@/store/session')
   const TILE_PANE_PREFIX = 'session-tile:'
   const $focusedTreePaneId = atom<null | string>(null)
+  // No pane tree here, so the one chat on screen is the primary one.
+  const $visibleChatPaneIds = atom<string[]>(['workspace'])
 
   // Only the tree focus is driven by the test; the session derivations stay real.
   return {
@@ -29,6 +31,16 @@ vi.mock('@/store/session-focus', async () => {
       active?.startsWith(TILE_PANE_PREFIX) ? active.slice(TILE_PANE_PREFIX.length) : selected
     ),
     $focusedTreePaneId,
+    $visibleChatPaneIds,
+    $visibleChatSessionIds: computed([$visibleChatPaneIds, $selectedStoredSessionId], (paneIds, selected) =>
+      [
+        ...new Set(
+          paneIds
+            .map(paneId => (paneId.startsWith(TILE_PANE_PREFIX) ? paneId.slice(TILE_PANE_PREFIX.length) : selected))
+            .filter((id): id is string => Boolean(id))
+        )
+      ]
+    ),
     TILE_PANE_PREFIX
   }
 })

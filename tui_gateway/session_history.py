@@ -4,8 +4,14 @@ turn tracking and turn-failure detail. Bodies are rebound onto server.py's globa
 from __future__ import annotations
 
 import re
+from pathlib import Path
+from typing import Any
 
 from .method_ctx import bind_module
+from .session_history_rows import (
+    project_display_row as _project_display_row,
+    project_tool_row as _project_tool_row,
+)
 from agent.prompt_builder import STEER_DISPLAY_KIND
 
 # Discord routing note (gateway/run_inbound.py::discord_triggering_note) persisted as user
@@ -13,12 +19,6 @@ from agent.prompt_builder import STEER_DISPLAY_KIND
 _DISCORD_TRIGGERING_NOTE_RE = re.compile(
     r"(^|\n)\[Triggering message id: `[^`\n]*` — use as `message_id` for reply/react/pin via the discord tools\.\]\n*"
 )
-
-
-def _bridged_tool_labels(name: str, args: dict) -> list[dict]:
-    from agent.display import tool_labels_for_call
-
-    return [label.as_payload() for label in tool_labels_for_call(name, args)]
 
 
 def _active_image_routing_identity(agent: Any) -> tuple[str, str]:
@@ -69,6 +69,61 @@ def _build_persist_user_message(user_text: str, image_paths: list[str], run_mess
         return persist_text
     image_parts = [p for p in run_message if not (isinstance(p, dict) and p.get("type") == "text")]
     return [{"type": "text", "text": persist_text}, *image_parts]
+
+
+def _persist_turn_message(user_text: str, attachments: list[str], run_message: Any) -> Any:
+    """Persisted user turn: images-only turns keep the ``@image:`` form; a turn with audio or video
+    keeps the model's own message (its hint lines and video group labels are what displays parse;
+    the durable writer drops the audio payload)."""
+    from agent.media_input import split_media_paths
+    images, audio, video = split_media_paths(attachments)
+    if not (audio or video):
+        return _build_persist_user_message(user_text, images, run_message)
+    return run_message
+
+
+_MEDIA_HINT_RE = re.compile(r"\[(Audio|Video) attached at: ([^\n\]|]+?)(?: \| [^\n\]]*)?\]")
+_MEDIA_NOTE_RE = re.compile(r"\[The user attached (an audio file|a video) at: ([^\n\]]+)\]")
+# The messaging/owner text-mode note (gateway/run_inbound.py::_prepend_inbound_media_file_notes).
+_INBOUND_MEDIA_NOTE_RE = re.compile(
+    r"\[The user sent (an audio file|a video) attachment: '[^\n]*?'\. It is saved at: ([^\n]+?)\. "
+    r"Its content is not inlined here\.[^\n]*\]")
+_IMAGE_NOTE_RE = re.compile(r"\[The user attached an image: ([^\n\]]+)\]")
+_MEDIA_CAPTIONS = frozenset({"What's in this attachment?", "What do you see in this image?"})
+
+
+def _user_media_display_text(content: Any) -> str | None:
+    """Display form of a user turn that carried audio or video: the caption plus one
+    ``[Audio|Video attached at: <path>]`` hint / ``@image:`` line per attachment. The hint keeps the
+    path, so Desktop renders a player after a reload and the TUI labels it ``[audio: name]`` with its
+    own note parser; text-mode path notes become the same hint, and video group labels and media
+    payloads never reach the transcript. None when no clip is attached."""
+    if isinstance(content, list):
+        first = content[0] if content and isinstance(content[0], dict) else {}
+        text = first.get("text") if first.get("type") == "text" else None
+    else:
+        text = content
+    if not isinstance(text, str) or not (_MEDIA_HINT_RE.search(text) or _MEDIA_NOTE_RE.search(text)
+                                         or _INBOUND_MEDIA_NOTE_RE.search(text)):
+        return None
+    from agent.context_references import format_reference_value
+    caption: list[str] = []
+    labels: list[str] = []
+    for line in text.split("\n"):
+        stripped = line.strip()
+        if _MEDIA_HINT_RE.fullmatch(stripped):
+            labels.append(stripped)
+        elif m := (_MEDIA_NOTE_RE.fullmatch(stripped) or _INBOUND_MEDIA_NOTE_RE.fullmatch(stripped)):
+            labels.append(f"[{'Audio' if 'audio' in m[1] else 'Video'} attached at: {m[2].strip()}]")
+        elif m := _IMAGE_HINT_RE.fullmatch(stripped):
+            labels.append(f"@image:{format_reference_value(m[1])}")
+        elif _IMAGE_NOTE_RE.fullmatch(stripped) or stripped.startswith("[Examine it with the vision_analyze tool"):
+            continue
+        else:
+            caption.append(line)
+    body = "\n".join(caption).strip()
+    body = "" if body in _MEDIA_CAPTIONS else body
+    return "\n\n".join(x for x in (body, "\n".join(labels)) if x)
 
 
 _HISTORY_TEXT_KINDS = frozenset({"text", "input_text", "output_text"})
@@ -161,8 +216,9 @@ def _user_image_display_text(content: Any) -> str | None:
         if not caption or caption == "What do you see in this image?":
             return None
         hints, placeholders = _strip_trailing_screenshot_placeholders(hints)
-        matches = [_IMAGE_HINT_RE.fullmatch(line) for line in ("[Image attached at: " + hints).split("\n")]
-        if not all(matches):
+        raw_matches = [_IMAGE_HINT_RE.fullmatch(line) for line in ("[Image attached at: " + hints).split("\n")]
+        matches = [m for m in raw_matches if m is not None]
+        if len(matches) != len(raw_matches):
             return None
         paths = [match[1] for match in matches]
         if placeholders not in (0, len(paths)):
@@ -172,8 +228,9 @@ def _user_image_display_text(content: Any) -> str | None:
         body, placeholders = _strip_trailing_screenshot_placeholders(text)
         lines = body.splitlines()
         ref_lines = [line for line in lines if line.startswith("@image:")]
-        matches = [_IMAGE_REF_RE.fullmatch(line) for line in ref_lines]
-        if not matches or not all(matches) or lines[-len(matches):] != ref_lines:
+        raw_matches = [_IMAGE_REF_RE.fullmatch(line) for line in ref_lines]
+        matches = [m for m in raw_matches if m is not None]
+        if not matches or len(matches) != len(raw_matches) or lines[-len(matches):] != ref_lines:
             return None
         paths = [match[1][1:-1] if match[1][0] in ('`', '"', "'") else match[1] for match in matches]
         if any(format_reference_value(p) != match[1] for p, match in zip(paths, matches)):
@@ -236,14 +293,9 @@ def _is_display_hidden_marker(role: str | None, text: str) -> bool:
     return role == "user" and text.lstrip().startswith("[System:")
 
 
-def _skill_scaffold_projection(content_text: str) -> str:
-    """The invocation a slash-skill-expanded turn came from, else "" — UIs render ``/work fix the leak``."""
-    return describe_skill_invocation(content_text, separator=" ") or ""
-
-
 def _expand_skill_invocation_for_replay(text: str, task_id: str) -> str:
-    """Inverse of :func:`_skill_scaffold_projection`: rewind/regenerate hands back the projected invocation,
-    and re-running it verbatim would drop the skill. Unchanged when not resolvable."""
+    """Inverse of :func:`tui_gateway.session_history_rows._skill_scaffold_projection`: rewind/regenerate
+    hands back the projected invocation, and re-running it verbatim would drop the skill. Unchanged when not resolvable."""
     head, _, arg = (text or "").strip().partition(" ")
     if not head.startswith("/"):
         return text
@@ -256,29 +308,6 @@ def _expand_skill_invocation_for_replay(text: str, task_id: str) -> str:
         return text
 
 
-# Opening of the crash-recovery note synthesized by _auto_continue_note; matched (not just built) for
-# rows persisted before display typing existed and for the messaging gateway's twin note.
-_AUTO_CONTINUE_NOTE_PREFIX = "[System note: Your previous turn was interrupted mid-run"
-
-
-def _legacy_display_kind(role: str, text: str) -> str | None:
-    """Display type of a synthetic row persisted untyped: new rows are typed at turn start (``persist_user_display_kind``);
-    this prefix sniff migrates rows already on disk (a turn killed mid-run never reached the stamp)."""
-    # Imported functions are not rebound onto server.py (method_ctx.bind_module): import here.
-    from agent.turn_failure_copy import untyped_failed_turn_display_kind
-
-    if failed_turn := untyped_failed_turn_display_kind(role, text):
-        return failed_turn
-    return "auto_continue" if role == "user" and text.lstrip().startswith(_AUTO_CONTINUE_NOTE_PREFIX) else None
-
-
-_HISTORY_ASSISTANT_DETAIL_KEYS = (
-    "reasoning",
-    "reasoning_content",
-    "reasoning_details",
-    "codex_reasoning_items",
-    "codex_message_items",
-)
 _HISTORY_ROLES = frozenset({"user", "assistant", "tool", "system"})
 
 
@@ -294,30 +323,8 @@ def _remember_tool_call_args(tool_calls: list, tool_call_args: dict) -> None:
             tool_call_args[tc_id] = (fn["name"], args)
 
 
-def _codex_native_history_row(message: dict) -> bool:
-    """Recognize both live projections and native markers restored from the message DB."""
-    if message.get("codex_native") is True:
-        return True
-    metadata = message.get("display_metadata")
-    return isinstance(metadata, dict) and metadata.get("codex_native") is True
-
-
-def _display_row_identity(m: dict, msg: dict) -> None:
-    """Copy the display-only identity fields a paging/reaction client keys its rows by.
-
-    Neither field is a Hermes row: ``row_id`` addresses a persisted message (reactions, rewind) and
-    ``codex_native_row_id`` addresses a row inside a native Codex thread. Both are display-only and
-    never fed back into model context. A paging client needs the native one because a native page
-    has no ``row_id`` at all.
-    """
-    if m.get("_row_id") is not None:
-        msg["row_id"] = m["_row_id"]
-    native_row_id = m.get("codex_native_row_id")
-    if isinstance(native_row_id, str) and native_row_id:
-        msg["codex_native_row_id"] = native_row_id
-
-
-def _history_to_messages(history: list[dict], *, profile_home=None, image_urls: bool = True) -> list[dict]:
+def _history_to_messages(history: list[dict], *, profile_home=None, image_urls: bool = True,
+                         include_tool_results: bool = False) -> list[dict]:
     """``image_urls=False`` is the ``inline_images=false`` projection (#116511): image parts render ``[image]``
     so a remote client's history read stays kilobytes instead of re-transmitting every stored attachment."""
     from agent.history_commentary import project_history_commentary
@@ -340,7 +347,9 @@ def _history_to_messages(history: list[dict], *, profile_home=None, image_urls: 
         # turn's commentary too: its tool rows still render, labelled from the calls read above).
         if m.get("display_kind") == "hidden":
             continue
-        content_text = _user_image_display_text(m.get("content")) if role == "user" else None
+        content_text = (_user_media_display_text(m.get("content")) if role == "user" else None)
+        if content_text is None and role == "user":
+            content_text = _user_image_display_text(m.get("content"))
         if content_text is None:
             content_text = _coerce_message_text(m.get("content"), image_urls=image_urls)
         if _is_display_hidden_marker(role, content_text):
@@ -351,62 +360,14 @@ def _history_to_messages(history: list[dict], *, profile_home=None, image_urls: 
             content_text = withheld_prompt_text(m) or content_text
         if role == "user" and m.get("display_kind") == STEER_DISPLAY_KIND:
             # Mid-turn /steer: show the user's own words, not the model-facing marker wrapper.
-            from agent.conversation_compression import _extract_steer_text_from_message
-            content_text = _extract_steer_text_from_message(m) or content_text
+            from session_rules.turns import steer_display_text
+            content_text = steer_display_text(m) or content_text
         if role == "tool":
-            tc_name, tc_args = tool_call_args.get(m.get("tool_call_id") or "", (None, None))
-            name = tc_name or m.get("tool_name") or "tool"
-            args = tc_args or {}
-            codex_native = _codex_native_history_row(m)
-            # `context` is an 80-char preview; ship args so a full-call renderer isn't truncated.
-            labels = _bridged_tool_labels(name, args)
-            messages.append({"role": "tool", "name": name, "context": _tool_ctx(name, args),
-                             # Edit and settled clarify cards need the original result; other tool outputs
-                             # remain omitted from this compact display projection. Codex's linked
-                             # history is a native transcript read, so preserve its result content
-                             # for the tool-call part renderer without widening ordinary history.
-                             **({"content": m.get("content")} if (
-                                 name in {"write_file", "patch", "skill_manage", "clarify"}
-                                 or (codex_native and "content" in m
-                                     and m.get("content") is not None)
-                             ) else {}),
-                             **{key: m[key] for key in ("tool_call_id", "timestamp", "display_metadata")
-                                if m.get(key) is not None},
-                             **({"args": args} if args else {}), **({"labels": labels} if labels else {})})
+            messages.append(_project_tool_row(m, tool_call_args, include_tool_results=include_tool_results,
+                                              tool_ctx=_tool_ctx))
             continue
-        # Assistant detail sidecars can carry the only visible reply or reasoning after resume/reload.
-        has_assistant_detail = role == "assistant" and (
-            any(m.get(key) for key in _HISTORY_ASSISTANT_DETAIL_KEYS)
-            or (_codex_native_history_row(m) and bool(m.get("tool_calls")))
-        )
-        if not content_text.strip() and not has_assistant_detail:
-            continue
-        msg = {"role": role, "text": content_text}
-        # Authoring time (Unix seconds) for display.timestamps; display-only.
-        # Display-only: never fed back into model context. See #41531.
-        ts = m.get("timestamp")
-        if isinstance(ts, (int, float)) and ts > 0:
-            msg["timestamp"] = float(ts)
-        # Durable row identity (_rows_to_conversation); reactions etc. address persisted messages by it.
-        # A native (linked Codex) row's identity inside its own thread rides the same helper.
-        _display_row_identity(m, msg)
-        # A user turn shows its skill invocation, never the expanded body (rewind re-sends by ordinal).
-        invocation = _skill_scaffold_projection(content_text) if role == "user" else ""
-        if invocation:
-            msg.update(text=invocation, display_kind="skill_invocation")
-        if role == "assistant":
-            msg.update((key, m[key]) for key in _HISTORY_ASSISTANT_DETAIL_KEYS if m.get(key) is not None)
-            # Native Codex tool-call rows are history display data, not active Hermes requests.
-            # Keep their ordinary OpenAI shape for the transcript renderer only.
-            if _codex_native_history_row(m) and m.get("tool_calls"):
-                msg["tool_calls"] = m["tool_calls"]
-        # Display-only timeline metadata (model switches, delegation events).
-        display_kind = m.get("display_kind") or _legacy_display_kind(role, content_text)
-        if display_kind:
-            msg["display_kind"] = display_kind
-        if m.get("display_metadata"):
-            msg["display_metadata"] = m["display_metadata"]
-        messages.append(msg)
+        if (projected := _project_display_row(m, role, content_text)) is not None:
+            messages.append(projected)
     return project_history_commentary(messages, home=profile_home)
 
 
@@ -581,3 +542,6 @@ def _turn_failure_detail(error: Any, reason: Any = None, prompt: Any = None) -> 
 def register(server) -> None:
     """Publish this module's helpers + handlers onto ``server``, rebound to its globals."""
     bind_module(globals(), server, skip=("_",))
+    from .session_history_rows import register as register_tool_rows
+
+    register_tool_rows(server)

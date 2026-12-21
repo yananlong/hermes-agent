@@ -3,6 +3,7 @@ import * as Ink from '@hermes/ink'
 import { type MutableRefObject, useEffect, useMemo, useRef, useState } from 'react'
 
 import { setInputSelection, takeInputCursor } from '../app/inputSelectionStore.js'
+import { isTranscriptEndKey } from '../app/scroll.js'
 import { highlightMask, highlightsStable } from '../domain/composerHighlights.js'
 import { readClipboardText, writeClipboardText } from '../lib/clipboard.js'
 import { cursorLayout, offsetFromPosition } from '../lib/inputMetrics.js'
@@ -1938,6 +1939,7 @@ export const shouldPassThroughToGlobalHandler = (
   (key.ctrl && input === 'x') ||
   (key.ctrl && input === 'o') ||
   (key.ctrl && (input === 'p' || input === 'r' || input === 't')) ||
+  isTranscriptEndKey(input, key) ||
   key.tab ||
   (key.shift && key.tab) ||
   key.pageUp ||

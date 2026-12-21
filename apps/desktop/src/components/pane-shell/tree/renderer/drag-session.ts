@@ -19,13 +19,13 @@
  * stacks at the divider's slot; elsewhere the radial position picks
  * center/edge.
  *
- * PERFORMANCE CONTRACT: the layout never restructures mid-drag, so every
- * rect a resolver needs is snapshotted once at drag start (zones AND tab
- * strips) and each pointermove is pure math against those caches — no
- * elementsFromPoint, no getBoundingClientRect, no style writes unless a
- * value actually changed. Moves are coalesced to one hit-test per animation
- * frame, with the pending move flushed synchronously on release so the drop
- * commits at the exact final position.
+ * PERFORMANCE CONTRACT: the layout never restructures mid-drag, so zone and
+ * strip containment snapshots replace per-move elementsFromPoint hit tests.
+ * Tab midpoints are read from the live strip elements at resolution time:
+ * horizontal scrolling changes them without restructuring the layout. Moves
+ * are coalesced to one hit-test per animation frame, with the pending move
+ * flushed synchronously on release so the drop commits at the exact final
+ * position.
  */
 
 import type { PointerEvent as ReactPointerEvent } from 'react'
@@ -35,9 +35,17 @@ import { ESCAPE_PRIORITY, pushEscapeLayer } from '@/lib/escape-layers'
 import { guardGuestPointers } from '@/lib/guest-pointer-guard'
 import { reorderCommitHaptic, reorderStepHaptic } from '@/lib/reorder'
 
-import type { DropPosition } from '../model'
-import { $dropHint, $treeDragging, type DropHint, mergeTreeZones, moveTreePanes, reorderTreePanes } from '../store'
-import { clearTabSelection } from '../tab-selection'
+import { type DropPosition, findGroupOfPane } from '../model'
+import {
+  $dropHint,
+  $layoutTree,
+  $treeDragging,
+  type DropHint,
+  mergeTreeZones,
+  moveTreePanes,
+  reorderTreePanes
+} from '../store'
+import { clearTabSelection, selectionFor } from '../tab-selection'
 import { type EngineZone, HighlightedZones, primaryZone, type ZoneRect } from '../zones-engine'
 
 const DRAG_THRESHOLD_PX = 4
@@ -92,7 +100,7 @@ interface StripSlot {
   mid: number
 }
 
-const stripSlots = (strip: HTMLElement): StripSlot[] =>
+export const stripSlots = (strip: HTMLElement): StripSlot[] =>
   [...strip.querySelectorAll<HTMLElement>('[data-tree-tab]')].map(tab => {
     const r = tab.getBoundingClientRect()
 
@@ -131,7 +139,7 @@ export function slotBefore(
 export interface StripSnapshot {
   groupId: string
   rect: ZoneRect
-  slots: StripSlot[]
+  element: HTMLElement
 }
 
 export function snapshotStrips(): StripSnapshot[] {
@@ -141,7 +149,7 @@ export function snapshotStrips(): StripSnapshot[] {
     return {
       groupId: el.dataset.zoneTabstrip!,
       rect: { left: r.left, top: r.top, right: r.right, bottom: r.bottom },
-      slots: stripSlots(el)
+      element: el
     }
   })
 }
@@ -166,11 +174,27 @@ const sameHint = (a: DropHint | null, b: DropHint | null) =>
 // The generic drag session (machinery) — resolvers plug in below / elsewhere.
 // ---------------------------------------------------------------------------
 
+/** The panes a tab press moves: the selection when the pressed tab rides it,
+ *  else the pressed tab alone. Shared with the zone overlay so "what moves"
+ *  reads identically on both sides of the drag. */
+export function movingPanes(groupId: string, panes: readonly string[], paneId: string): string[] {
+  return selectionFor(groupId, panes, paneId) ?? [paneId]
+}
+
+/** Whether a zone can receive `moving`. A zone holding ONLY the moving block
+ *  cannot: nothing would remain to stack into or split around, and the move ops
+ *  (model.ts `movePane`/`movePanes`) return the tree unchanged for exactly that
+ *  drop. Both the resolver (never target it) and the overlay (never paint it)
+ *  ask this one question, so a lit zone and a committed drop cannot disagree. */
+export function zoneAcceptsDrop(zonePanes: readonly string[], moving: readonly string[]): boolean {
+  return zonePanes.length === 0 || !zonePanes.every(id => moving.includes(id))
+}
+
 export interface DragSessionSpec {
   /** Movement crossed the drag threshold: snapshot geometry, set the drag
    *  store(s), dim/mark the source. Runs once. */
   onEngage(x: number, y: number): void
-  /** Per-frame target resolution — pure math against drag-start snapshots.
+  /** Per-frame target resolution — stable snapshots plus live tab geometry.
    *  Returns the hint to publish; `null` = deny area (no-drop cursor, a
    *  release commits nothing). */
   resolveMove(x: number, y: number, shift: boolean): DropHint | null
@@ -223,12 +247,14 @@ export function startDragSession(e: ReactPointerEvent<HTMLElement>, spec: DragSe
   }
 
   const handle = e.currentTarget
+  const movingTab = handle.hasAttribute('data-tree-tab') ? handle : null
   const { pointerId } = e
   const sx = e.clientX
   const sy = e.clientY
   const restoreCursor = document.body.style.cursor
   const restoreSelect = document.body.style.userSelect
   let engaged = false
+  let active = true
   let releaseEscapeLayer: (() => void) | null = null
   let releaseGuests: (() => void) | null = null
   let ghost: DragGhost | null = null
@@ -236,6 +262,7 @@ export function startDragSession(e: ReactPointerEvent<HTMLElement>, spec: DragSe
   // rAF-coalesced move processing: the raw handler only records the latest
   // point; all hit testing happens at most once per frame.
   let pending: { x: number; y: number; shift: boolean } | null = null
+  let lastPoint: { x: number; y: number; shift: boolean } | null = null
   let raf = 0
 
   // Cursor writes are per-frame; only touch the style when the value changes.
@@ -282,10 +309,17 @@ export function startDragSession(e: ReactPointerEvent<HTMLElement>, spec: DragSe
       ghost = createDragGhost(spec.ghost.label)
     }
 
+    // Session-tab resolvers exclude their own handle from slotBefore. Mark it
+    // explicitly so the insertion caret can use the same stationary-tab set.
+    movingTab?.setAttribute('data-drag-moving', '')
     spec.onEngage(x, y)
   }
 
   const processMove = (x: number, y: number, shift: boolean) => {
+    if (!active) {
+      return
+    }
+
     if (!engaged) {
       if (Math.hypot(x - sx, y - sy) < DRAG_THRESHOLD_PX) {
         return
@@ -305,7 +339,19 @@ export function startDragSession(e: ReactPointerEvent<HTMLElement>, spec: DragSe
   }
 
   const flushMove = () => {
-    raf = 0
+    // A manual flush (scroll or release) must cancel the callback it just
+    // consumed; otherwise that callback can remain queued after a newer move
+    // has scheduled another frame.
+    if (raf) {
+      cancelAnimationFrame(raf)
+      raf = 0
+    }
+
+    if (!active) {
+      pending = null
+
+      return
+    }
 
     if (pending) {
       const { shift, x, y } = pending
@@ -314,15 +360,33 @@ export function startDragSession(e: ReactPointerEvent<HTMLElement>, spec: DragSe
     }
   }
 
+  // Scroll does not emit pointermove. Re-resolve at the last pointer position
+  // so the published hint and every resolver's commit state follow live rects.
+  const onScroll = () => {
+    if (!active || !engaged || !lastPoint) {
+      return
+    }
+
+    if (pending) {
+      flushMove()
+    } else {
+      processMove(lastPoint.x, lastPoint.y, lastPoint.shift)
+    }
+  }
+
   const onMove = (ev: PointerEvent) => {
-    pending = { shift: ev.shiftKey, x: ev.clientX, y: ev.clientY }
+    if (!active) {
+      return
+    }
+
+    lastPoint = { shift: ev.shiftKey, x: ev.clientX, y: ev.clientY }
+    pending = lastPoint
     raf ||= requestAnimationFrame(flushMove)
   }
 
   const finish = (commit: boolean) => {
-    if (raf) {
-      cancelAnimationFrame(raf)
-      raf = 0
+    if (!active) {
+      return
     }
 
     // The drop must land at the FINAL pointer position, not the last painted
@@ -330,6 +394,16 @@ export function startDragSession(e: ReactPointerEvent<HTMLElement>, spec: DragSe
     // (Esc / pointercancel) skips it: everything is discarded anyway.
     if (commit) {
       flushMove()
+    }
+
+    // Invalidate both pending work and every already-dequeued callback before
+    // teardown. Cancellation alone cannot stop a callback already in flight.
+    active = false
+    pending = null
+    lastPoint = null
+    if (raf) {
+      cancelAnimationFrame(raf)
+      raf = 0
     }
 
     document.body.style.cursor = restoreCursor
@@ -351,6 +425,7 @@ export function startDragSession(e: ReactPointerEvent<HTMLElement>, spec: DragSe
     window.removeEventListener('pointerup', onUp, true)
     window.removeEventListener('pointercancel', onCancel, true)
     window.removeEventListener('keydown', onKey, true)
+    window.removeEventListener('scroll', onScroll, true)
 
     if (engaged) {
       suppressDragClick(commit)
@@ -363,11 +438,23 @@ export function startDragSession(e: ReactPointerEvent<HTMLElement>, spec: DragSe
     }
 
     spec.onEnd?.()
+    movingTab?.removeAttribute('data-drag-moving')
     $dropHint.set(null)
     $treeDragging.set(null)
   }
 
-  const onUp = () => finish(true)
+  const onUp = (ev: PointerEvent) => {
+    if (!active) {
+      return
+    }
+
+    if (lastPoint || engaged) {
+      lastPoint = { shift: ev.shiftKey, x: ev.clientX, y: ev.clientY }
+      pending = lastPoint
+    }
+
+    finish(true)
+  }
   const onCancel = () => finish(false)
 
   // Esc aborts the drag — the target selection vanishes and nothing moves,
@@ -375,6 +462,10 @@ export function startDragSession(e: ReactPointerEvent<HTMLElement>, spec: DragSe
   // it doesn't also close a pane/overlay behind the drag (the escape layer
   // covers contract-following handlers; the stop covers the rest).
   const onKey = (ev: KeyboardEvent) => {
+    if (!active) {
+      return
+    }
+
     if (ev.key === 'Escape') {
       ev.preventDefault()
       ev.stopPropagation()
@@ -386,6 +477,7 @@ export function startDragSession(e: ReactPointerEvent<HTMLElement>, spec: DragSe
   window.addEventListener('pointerup', onUp, true)
   window.addEventListener('pointercancel', onCancel, true)
   window.addEventListener('keydown', onKey, true)
+  window.addEventListener('scroll', onScroll, true)
 }
 
 // ---------------------------------------------------------------------------
@@ -439,6 +531,20 @@ export function startPaneDrag(
   // the pressed tab. Order is strip order (selectionFor guarantees it).
   const moving: readonly string[] = selection && selection.length > 1 ? selection : [paneId]
 
+  // A zone that holds ONLY the dragged block cannot receive it: nothing would
+  // remain there to stack into or split around (`movePane`/`movePanes` return
+  // the tree unchanged for exactly that drop). The zone therefore leaves the
+  // drag's target set entirely, so the FancyZones seam capture can never name
+  // it — the overlay used to hide it while the resolver still published it,
+  // which made a drop near the frame edge lose the neighbouring zone's sheet
+  // (and light the ineligible zone instead).
+  const sourceGroup = (() => {
+    const tree = $layoutTree.get()
+
+    return tree ? findGroupOfPane(tree, paneId) : null
+  })()
+  const drainedSourceId = sourceGroup && !zoneAcceptsDrop(sourceGroup.panes, moving) ? sourceGroup.id : null
+
   const highlighted = new HighlightedZones()
   let zones: EngineZone[] = []
   let strips: StripSnapshot[] = []
@@ -455,6 +561,7 @@ export function startPaneDrag(
     }
 
     for (const el of dimmed) {
+      el.setAttribute('data-drag-moving', '')
       el.style.setProperty('opacity', '0.45')
     }
   }
@@ -462,26 +569,23 @@ export function startPaneDrag(
   const enterZoneMode = () => {
     mode = 'zone'
     // The layout never restructures mid-drag, so zone/strip rects are stable.
-    zones = snapshotZones()
-    strips = snapshotStrips()
+    // The drained source zone (nothing left to receive the block) is no target:
+    // neither its body nor its tab strip can be a destination.
+    zones = snapshotZones().filter(zone => zone.id !== drainedSourceId)
+    strips = snapshotStrips().filter(strip => strip.groupId !== drainedSourceId)
     $treeDragging.set(paneId)
     markSource()
   }
 
-  // The reorder strip's geometry, snapshotted on first use (same fixed-layout
-  // guarantee as the zone snapshots).
-  let reorderSnap: { rect: ZoneRect; slots: StripSlot[] } | null = null
-
+  // Read the strip geometry per move: horizontal scrolling changes tab rects
+  // without restructuring the layout, so a drag-start midpoint snapshot goes stale.
   const reorderStrip = () => {
-    if (!reorderSnap) {
-      const r = reorder!.strip.getBoundingClientRect()
-      reorderSnap = {
-        rect: { left: r.left, top: r.top, right: r.right, bottom: r.bottom },
-        slots: stripSlots(reorder!.strip)
-      }
-    }
+    const r = reorder!.strip.getBoundingClientRect()
 
-    return reorderSnap
+    return {
+      rect: { left: r.left, top: r.top, right: r.right, bottom: r.bottom },
+      slots: stripSlots(reorder!.strip)
+    }
   }
 
   const withinStrip = (x: number, y: number) =>
@@ -526,7 +630,7 @@ export function startPaneDrag(
           groupId: hitStrip.groupId,
           groupIds: [hitStrip.groupId],
           pos: 'center',
-          stack: slotBefore(hitStrip.slots, x, moving)
+          stack: slotBefore(stripSlots(hitStrip.element), x, moving)
         }
       }
 
@@ -541,7 +645,18 @@ export function startPaneDrag(
       // shared edge) collapses to the primary zone — otherwise a drop near a
       // seam silently merges zones the user never asked to merge.
       if (!shift && groupIds.length > 1) {
-        const collapsed = primaryZone(zones, groupIds, point)
+        // A zone the pointer is INSIDE outranks one it is merely NEAR: the 20px
+        // radius is there to resolve a boundary, not to let a neighbouring
+        // panel hijack a drop made well within this one. (The session resolver
+        // hit-tests containment outright, the same way.) With no strict hit the
+        // proximity set stands — a drop in the canvas gap / titlebar band still
+        // lands on the zone it is nearest.
+        const inside = groupIds.filter(id => {
+          const rect = zones.find(zone => zone.id === id)?.rect
+
+          return rect !== undefined && rectContains(rect, x, y)
+        })
+        const collapsed = primaryZone(zones, inside.length > 0 ? inside : groupIds, point)
         groupIds = collapsed ? [collapsed] : []
       }
 
@@ -553,7 +668,7 @@ export function startPaneDrag(
       const strip =
         groupIds.length === 1 && groupId ? strips.find(s => s.groupId === groupId && rectContains(s.rect, x, y)) : null
 
-      const stack = strip ? slotBefore(strip.slots, x, moving) : undefined
+      const stack = strip ? slotBefore(stripSlots(strip.element), x, moving) : undefined
 
       const pos: DropPosition = stack
         ? 'center'
@@ -615,6 +730,7 @@ export function startPaneDrag(
 
     onEnd() {
       for (const el of dimmed) {
+        el.removeAttribute('data-drag-moving')
         el.style.removeProperty('opacity')
       }
 

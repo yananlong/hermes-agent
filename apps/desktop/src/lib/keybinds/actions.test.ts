@@ -37,11 +37,23 @@ describe('KEYBIND_ACTIONS', () => {
     expect(KEYBIND_ACTIONS.filter(candidate => candidate.id === 'session.archive')).toHaveLength(1)
   })
 
-  it('registers dictation with an English label and no default chord', () => {
+  it('binds undo archive to ⌘Z / Ctrl+Z but never inside a text field', () => {
+    expect(keybindAction('session.undoArchive')).toMatchObject({
+      category: 'session',
+      defaults: ['mod+z'],
+      editableTargetPolicy: 'never'
+    })
+    expect(defaultBindings()['session.undoArchive']).toEqual(['mod+z'])
+    expect(en.keybinds.actions['session.undoArchive']).toBe('Undo archive')
+    // ⌘Z is the input's own text undo; the policy keeps the dispatcher out.
+    expect(keybindActionAllowedInEditableTarget('session.undoArchive', 'mod+z')).toBe(false)
+  })
+
+  it('binds dictation to ⌃⇧D / Ctrl+Shift+D and keeps it editable on modified combos', () => {
     const action = keybindAction('composer.dictate')
 
-    expect(action).toMatchObject({ category: 'composer', defaults: [] })
-    expect(defaultBindings()['composer.dictate']).toEqual([])
+    expect(action).toMatchObject({ category: 'composer', defaults: ['ctrl+shift+d'], editableTargetPolicy: 'modified' })
+    expect(defaultBindings()['composer.dictate']).toEqual(['ctrl+shift+d'])
     expect(en.keybinds.actions['composer.dictate']).toBe('Start / stop dictation')
     expect(KEYBIND_ACTIONS.filter(candidate => candidate.id === 'composer.dictate')).toHaveLength(1)
   })
@@ -66,6 +78,15 @@ describe('KEYBIND_ACTIONS', () => {
 
   // jsdom never reports a Mac platform, so this is the Windows/Linux default.
   // Don't fake the host OS — assert the chord this runtime actually ships.
+  it('maps composer Enter, modified send/steer, and modified queue shortcuts', () => {
+    const shortcuts = Object.fromEntries(KEYBIND_READONLY.map(entry => [entry.id, entry.keys]))
+
+    expect(shortcuts['composer.newline']).toEqual(['enter', 'shift+enter'])
+    expect(shortcuts['composer.send']).toEqual(['mod+enter'])
+    expect(shortcuts['composer.steer']).toEqual(['mod+enter'])
+    expect(shortcuts['composer.queue']).toEqual(['mod+shift+enter'])
+  })
+
   it('ships a voice chord that does not claim the sidebar chord or any other shipped combo', () => {
     const voice = defaultBindings()['composer.voice'].map(canonicalizeCombo)
 

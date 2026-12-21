@@ -1,0 +1,16 @@
+{
+  "title": "Integrations",
+  "pages": [
+    "index",
+    "nous-portal",
+    "providers",
+    "mistral-vibe-acp",
+    "buzz",
+    "nemo-relay",
+    "../user-guide/features/mcp",
+    "../user-guide/features/acp",
+    "../user-guide/features/provider-routing",
+    "../user-guide/features/fallback-providers",
+    "../user-guide/features/credential-pools"
+  ]
+}

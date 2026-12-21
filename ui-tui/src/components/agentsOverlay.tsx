@@ -1,7 +1,20 @@
-import { Box, NoSelect, ScrollBox, type ScrollBoxHandle, Text, useInput, useStdout } from '@hermes/ink'
-import type { DelegationPauseResponse, DelegationStatusResponse, SubagentInterruptResponse } from '@hermes/shared/gateway-types'
+import { Box, type Key, NoSelect, ScrollBox, type ScrollBoxHandle, Text, useInput, useStdout } from '@hermes/ink'
+import type {
+  DelegationPauseResponse,
+  DelegationStatusResponse,
+  SubagentInterruptResponse
+} from '@hermes/shared/gateway-types'
 import { useStore } from '@nanostores/react'
-import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  type Dispatch,
+  type ReactNode,
+  type RefObject,
+  type SetStateAction,
+  useEffect,
+  useMemo,
+  useRef,
+  useState
+} from 'react'
 
 import { useAgentRoster } from '../app/agentRoster.js'
 import {
@@ -12,8 +25,10 @@ import {
 } from '../app/delegationStore.js'
 import { patchOverlayState } from '../app/overlayStore.js'
 import { type ProcessRow, useProcessRows } from '../app/processRoster.js'
+import { isTranscriptEndKey } from '../app/scroll.js'
 import { $spawnDiff, $spawnHistory, clearDiffPair, type SpawnSnapshot } from '../app/spawnHistoryStore.js'
 import { $uiState } from '../app/uiStore.js'
+import { sectionMode } from '../domain/details.js'
 import type { GatewayClient } from '../gatewayClient.js'
 import { messages } from '../i18n/runtime.js'
 import type { Translations } from '../i18n/types.js'
@@ -40,6 +55,7 @@ import type { SubagentNode, SubagentProgress } from '../types.js'
 
 import { AgentLiveTail, AgentSteerForm, rosterViewport } from './agentControls.js'
 import { buildProcessBlock, ProcessRowLine, processSummary } from './agentsPanel.js'
+import { ChildChatView } from './childChat.js'
 import { listRowStyle } from './overlayPrimitives.js'
 import { OverlayScrollbar } from './overlayScrollbar.js'
 
@@ -48,6 +64,7 @@ import { OverlayScrollbar } from './overlayScrollbar.js'
 type SortMode = 'depth-first' | 'duration-desc' | 'status' | 'tools-desc'
 type FilterMode = 'all' | 'failed' | 'leaf' | 'running'
 type Status = SubagentProgress['status']
+type ViewMode = 'chat' | 'detail' | 'list' | 'steer' | 'tail'
 
 const SORT_ORDER: readonly SortMode[] = ['depth-first', 'tools-desc', 'duration-desc', 'status']
 const FILTER_ORDER: readonly FilterMode[] = ['all', 'running', 'failed', 'leaf']
@@ -350,6 +367,45 @@ function Field({ name, t, value }: { name: string; t: Theme; value: ReactNode })
   )
 }
 
+function RouteFields({ item, t }: { item: SubagentProgress; t: Theme }) {
+  const D = useT().hubs.agents.detail
+
+  if (!(item.routeAuthoritative || item.model || item.provider || item.reasoningEffort)) {
+    return null
+  }
+
+  return (
+    <>
+      <Field name={D.model} t={t} value={item.model ?? D.unknown} />
+      <Field name={D.provider} t={t} value={item.provider ?? D.unknown} />
+      <Field name={D.effort} t={t} value={item.reasoningEffort ?? D.unknown} />
+    </>
+  )
+}
+
+/** A child's live provider reasoning (verbatim, bounded by the roster copy). */
+function ReasoningSection({ item, t }: { item: SubagentProgress; t: Theme }) {
+  const title = useT().hubs.agents.detail.reasoningSuffix('').replace(/^\s*·\s*/, '').trim()
+
+  if (!item.reasoning) {
+    return null
+  }
+
+  return (
+    <OverlaySection
+      defaultOpen
+      id="reasoning"
+      t={t}
+      title={`${title}${item.reasoningTruncated ? ' …' : ''}`}
+    >
+      {item.reasoningTruncated ? <Text color={t.color.muted}>… earlier reasoning omitted</Text> : null}
+      <Text color={t.color.text} wrap="wrap">
+        {item.reasoning}
+      </Text>
+    </OverlaySection>
+  )
+}
+
 function Detail({ id, node, t }: { id?: string; node: SubagentNode; t: Theme }) {
   const T = useT().hubs.agents
   const D = T.detail
@@ -380,7 +436,7 @@ function Detail({ id, node, t }: { id?: string; node: SubagentNode; t: Theme }) 
 
       <Box flexDirection="column" marginTop={1}>
         <Field name={D.depth} t={t} value={`${item.depth} · ${statusLabel(item.status, T)}`} />
-        {item.model ? <Field name={D.model} t={t} value={item.model} /> : null}
+        <RouteFields item={item} t={t} />
         {item.toolsets?.length ? <Field name={D.toolsets} t={t} value={item.toolsets.join(', ')} /> : null}
         <Field name={D.tools} t={t} value={D.toolsValue(item.toolCount ?? 0, agg.totalTools)} />
         <Field
@@ -466,6 +522,8 @@ function Detail({ id, node, t }: { id?: string; node: SubagentNode; t: Theme }) 
           ))}
         </OverlaySection>
       ) : null}
+
+      <ReasoningSection item={item} t={t} />
 
       {item.summary ? (
         <OverlaySection defaultOpen id="summary" t={t} title={T.section.summary}>
@@ -638,6 +696,146 @@ function DiffView({
 
 // ── Main overlay ─────────────────────────────────────────────────────
 
+/** List-mode keys: open the selected row, move the cursor, cycle sort and filter. Returns true
+ *  when the key was consumed. */
+function handleListKeys(o: {
+  ch: string
+  key: Key
+  rowsLength: number
+  selected: SubagentNode | null
+  setCursor: Dispatch<SetStateAction<number>>
+  setFilter: Dispatch<SetStateAction<FilterMode>>
+  setMode: Dispatch<SetStateAction<ViewMode>>
+  setSort: Dispatch<SetStateAction<SortMode>>
+  setToolDetailsToggled: Dispatch<SetStateAction<boolean | null>>
+}): boolean {
+  const { ch, key, selected } = o
+
+  if (key.return && selected) {
+    o.setToolDetailsToggled(null)
+    o.setMode('chat')
+
+    return true
+  }
+
+  if ((key.rightArrow || ch === 'l') && selected) {
+    o.setMode('detail')
+
+    return true
+  }
+
+  if (key.upArrow || ch === 'k' || key.wheelUp) {
+    o.setCursor(c => Math.max(0, c - 1))
+
+    return true
+  }
+
+  if (key.downArrow || ch === 'j' || key.wheelDown) {
+    o.setCursor(c => Math.min(Math.max(0, o.rowsLength - 1), c + 1))
+
+    return true
+  }
+
+  if (ch === 'g') {
+    o.setCursor(0)
+
+    return true
+  }
+
+  if (ch === 'G') {
+    o.setCursor(Math.max(0, o.rowsLength - 1))
+
+    return true
+  }
+
+  if (ch === 's') {
+    o.setSort(m => cycle(SORT_ORDER, m))
+
+    return true
+  }
+
+  if (ch === 'f') {
+    o.setFilter(m => cycle(FILTER_ORDER, m))
+
+    return true
+  }
+
+  return false
+}
+
+/** Where the steer form returns on close: the chat it was opened from, else the detail pane. */
+const steerReturnMode = (mode: 'chat' | 'detail' | 'list' | 'steer' | 'tail'): 'chat' | 'detail' =>
+  mode === 'chat' ? 'chat' : 'detail'
+
+/** The right-hand pane: the selected child's own chat (Enter), the compact operational
+ *  tail ('t'), or the snapshot detail ('d'); the chat and the tail follow live output. */
+function DetailPane({
+  gw,
+  mode,
+  now,
+  replayMode,
+  scrollRef,
+  selected,
+  expandToolDetails,
+  showToolPreviews,
+  showTools,
+  showReasoning,
+  sid,
+  t
+}: {
+  gw: GatewayClient
+  mode: 'chat' | 'detail' | 'list' | 'steer' | 'tail'
+  now: number
+  replayMode: boolean
+  scrollRef: RefObject<null | ScrollBoxHandle>
+  selected: SubagentNode | null
+  expandToolDetails: boolean
+  showToolPreviews: boolean
+  showTools: boolean
+  showReasoning: boolean
+  sid: null | string
+  t: Theme
+}) {
+  const body = selected && sid && mode === 'tail' && !replayMode ? (
+    <AgentLiveTail gw={gw} id={selected.item.id} key={selected.item.id} sid={sid} t={t} />
+  ) : selected && sid && mode === 'chat' ? (
+    <ChildChatView
+      expandToolDetails={expandToolDetails}
+      gw={gw}
+      id={selected.item.id}
+      item={selected.item}
+      key={selected.item.id}
+      showReasoning={showReasoning}
+      showToolPreviews={showToolPreviews}
+      showTools={showTools}
+      sid={sid}
+      t={t}
+    />
+  ) : selected ? (
+    <Detail id={selected.item.id} node={selected} t={t} />
+  ) : null
+
+  return (
+    <Box flexDirection="row" flexGrow={1} flexShrink={1} minHeight={0}>
+      <ScrollBox
+        flexDirection="column"
+        flexGrow={1}
+        flexShrink={1}
+        ref={scrollRef}
+        stickyScroll={mode === 'chat' || mode === 'tail'}
+      >
+        <Box flexDirection="column" paddingBottom={4} paddingRight={1}>
+          {body}
+        </Box>
+      </ScrollBox>
+
+      <NoSelect flexShrink={0} marginLeft={1}>
+        <OverlayScrollbar scrollRef={scrollRef} t={t} tick={now} />
+      </NoSelect>
+    </Box>
+  )
+}
+
 export function AgentsOverlay({ gw, initialHistoryIndex = 0, onClose, t }: AgentsOverlayProps) {
   const T = useT().hubs.agents
   const liveSubagents = useAgentRoster()
@@ -659,12 +857,22 @@ export function AgentsOverlay({ gw, initialHistoryIndex = 0, onClose, t }: Agent
   const [now, setNow] = useState(() => Date.now())
   // cc-style view switching: list = full-width row picker, detail = full-width
   // scrollable pane.  Two panes side-by-side in Ink fought Yoga flex.
-  const [mode, setMode] = useState<'detail' | 'list' | 'steer' | 'tail'>('list')
-  const { sid } = useStore($uiState)
+  // chat = the selected child's own scrollable transcript (Enter), tail = the
+  // compact operational log (t), steer = the steer form (e).
+  const [mode, setMode] = useState<'chat' | 'detail' | 'list' | 'steer' | 'tail'>('list')
+  const [toolDetailsToggled, setToolDetailsToggled] = useState<boolean | null>(null)
+  const { detailsMode, detailsModeCommandOverride, sections, sid, showReasoning } = useStore($uiState)
+  const toolsMode = sectionMode('tools', detailsMode, sections, detailsModeCommandOverride)
+  const defaultToolDetailsExpanded = toolsMode === 'expanded' && (detailsModeCommandOverride || sections.tools === 'expanded')
+  const toolDetailsExpanded = toolDetailsToggled ?? defaultToolDetailsExpanded
+  const showTools = toolsMode !== 'hidden'
+  const showToolPreviews = toolsMode === 'expanded'
   const processRows = useProcessRows(now)
 
   const detailScrollRef = useRef<null | ScrollBoxHandle>(null)
   const prevLiveCountRef = useRef(liveSubagents.length)
+  // Where 'e' (steer) was opened from; the steer form returns there on close.
+  const steerReturnRef = useRef<'chat' | 'detail'>('detail')
 
   // ── Derived state ──────────────────────────────────────────────────
 
@@ -826,7 +1034,13 @@ export function AgentsOverlay({ gw, initialHistoryIndex = 0, onClose, t }: Agent
       return closeWithCleanup()
     }
 
+    if (mode === 'chat' && ch === 'v' && !key.ctrl && toolsMode !== 'hidden') {
+      return setToolDetailsToggled(value => !(value ?? defaultToolDetailsExpanded))
+    }
+
     if (ch === 'e' && selected && sid && !replayMode) {
+      steerReturnRef.current = steerReturnMode(mode)
+
       return setMode('steer')
     }
 
@@ -843,6 +1057,10 @@ export function AgentsOverlay({ gw, initialHistoryIndex = 0, onClose, t }: Agent
     }
 
     if (key.escape) {
+      if (mode === 'chat') {
+        setToolDetailsToggled(null)
+      }
+
       return mode !== 'list' ? setMode('list') : closeWithCleanup()
     }
 
@@ -867,8 +1085,12 @@ export function AgentsOverlay({ gw, initialHistoryIndex = 0, onClose, t }: Agent
       return killSubtree(selected)
     }
 
-    if (mode === 'detail' || mode === 'tail') {
+    if (mode === 'chat' || mode === 'detail' || mode === 'tail') {
       if (key.leftArrow || ch === 'h') {
+        if (mode === 'chat') {
+          setToolDetailsToggled(null)
+        }
+
         return setMode('list')
       }
 
@@ -896,6 +1118,10 @@ export function AgentsOverlay({ gw, initialHistoryIndex = 0, onClose, t }: Agent
         return scrollDetail(2)
       }
 
+      if (isTranscriptEndKey(ch, key)) {
+        return detailScrollRef.current?.scrollToBottom?.()
+      }
+
       if (ch === 'g') {
         return detailScrollRef.current?.scrollTo(0)
       }
@@ -908,32 +1134,23 @@ export function AgentsOverlay({ gw, initialHistoryIndex = 0, onClose, t }: Agent
     }
 
     // List mode.
-    if ((key.return || key.rightArrow || ch === 'l') && selected) {
-      return setMode(key.return && !replayMode ? 'tail' : 'detail')
-    }
-
-    if (key.upArrow || ch === 'k' || key.wheelUp) {
-      return setCursor(c => Math.max(0, c - 1))
-    }
-
-    if (key.downArrow || ch === 'j' || key.wheelDown) {
-      return setCursor(c => Math.min(Math.max(0, rows.length - 1), c + 1))
-    }
-
-    if (ch === 'g') {
-      return setCursor(0)
-    }
-
-    if (ch === 'G') {
-      return setCursor(Math.max(0, rows.length - 1))
-    }
-
-    if (ch === 's') {
-      return setSort(m => cycle(SORT_ORDER, m))
-    }
-
-    if (ch === 'f') {
-      return setFilter(m => cycle(FILTER_ORDER, m))
+    // Enter opens the child's own chat for every row (live and replay): the
+    // owner-authorized transcript read serves both; the compact tail stays on
+    // 't' and the snapshot detail on 'd' / '→'.
+    if (
+      handleListKeys({
+        ch,
+        key,
+        rowsLength: rows.length,
+        selected,
+        setCursor,
+        setFilter,
+        setMode,
+        setSort,
+        setToolDetailsToggled
+      })
+    ) {
+      return
     }
   })
 
@@ -941,7 +1158,11 @@ export function AgentsOverlay({ gw, initialHistoryIndex = 0, onClose, t }: Agent
 
   const mix = Object.entries(
     subagents.reduce<Record<string, number>>((acc, it) => {
-      const key = it.model ? it.model.split('/').pop()! : T.inheritModel
+      const key = it.model
+        ? it.model.split('/').pop()!
+        : it.routeAuthoritative
+          ? T.detail.unknown
+          : T.inheritModel
       acc[key] = (acc[key] ?? 0) + 1
 
       return acc
@@ -992,7 +1213,14 @@ export function AgentsOverlay({ gw, initialHistoryIndex = 0, onClose, t }: Agent
       </Box>
 
       {mode === 'steer' && selected && sid ? (
-        <AgentSteerForm cols={cols} gw={gw} id={selected.item.id} onClose={() => setMode('detail')} sid={sid} t={t} />
+        <AgentSteerForm
+          cols={cols}
+          gw={gw}
+          id={selected.item.id}
+          onClose={() => setMode(steerReturnRef.current)}
+          sid={sid}
+          t={t}
+        />
       ) : rows.length === 0 ? (
         <Box flexDirection="column" flexGrow={1}>
           <Text color={t.color.muted}>{T.empty}</Text>
@@ -1020,27 +1248,20 @@ export function AgentsOverlay({ gw, initialHistoryIndex = 0, onClose, t }: Agent
           <ProcessesSection cols={cols - 2} rows={processRows} t={t} />
         </Box>
       ) : (
-        <Box flexDirection="row" flexGrow={1} flexShrink={1} minHeight={0}>
-          <ScrollBox
-            flexDirection="column"
-            flexGrow={1}
-            flexShrink={1}
-            ref={detailScrollRef}
-            stickyScroll={mode === 'tail'}
-          >
-            <Box flexDirection="column" paddingBottom={4} paddingRight={1}>
-              {selected && mode === 'tail' && sid && !replayMode ? (
-                <AgentLiveTail gw={gw} id={selected.item.id} key={selected.item.id} sid={sid} t={t} />
-              ) : selected ? (
-                <Detail id={selected.item.id} node={selected} t={t} />
-              ) : null}
-            </Box>
-          </ScrollBox>
-
-          <NoSelect flexShrink={0} marginLeft={1}>
-            <OverlayScrollbar scrollRef={detailScrollRef} t={t} tick={now} />
-          </NoSelect>
-        </Box>
+        <DetailPane
+          expandToolDetails={toolDetailsExpanded}
+          gw={gw}
+          mode={mode}
+          now={now}
+          replayMode={replayMode}
+          scrollRef={detailScrollRef}
+          selected={selected}
+          showReasoning={showReasoning}
+          showToolPreviews={showToolPreviews}
+          showTools={showTools}
+          sid={sid}
+          t={t}
+        />
       )}
 
       <Box flexDirection="column" flexShrink={0} marginTop={1}>
@@ -1065,7 +1286,7 @@ export function AgentsOverlay({ gw, initialHistoryIndex = 0, onClose, t }: Agent
           </Text>
         ) : (
           <Text color={t.color.muted} wrap="truncate-end">
-            {T.hint.detail(controlsHint)}
+            {mode === 'chat' ? T.hint.chat(showTools, toolDetailsExpanded) : T.hint.detail(controlsHint)}
           </Text>
         )}
       </Box>

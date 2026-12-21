@@ -125,7 +125,9 @@ function expectNoStalePick(container: HTMLElement, editor: HTMLElement) {
   fireEvent.keyDown(editor, { key: 'Enter' })
   fireEvent.keyDown(editor, { key: 'Tab' })
 
-  expect(composerPlainText(editor)).toBe('')
+  // Bare Enter now intentionally creates one newline in the empty draft;
+  // it still must not pick a stale completion or submit another message.
+  expect(composerPlainText(editor)).toBe('\n')
 }
 
 beforeEach(() => {

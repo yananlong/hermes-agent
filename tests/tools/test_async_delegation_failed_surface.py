@@ -42,6 +42,30 @@ def test_a_failed_single_delegation_is_listed_for_its_session():
         "completed_at": pytest.approx(time.time(), abs=30)}]
 
 
+def test_a_failed_task_with_an_unknown_route_does_not_inherit_requested_model():
+    _delegation(
+        "d-route-unknown",
+        status="error",
+        goal="audit route",
+        model="requested-model",
+        result={
+            "status": "error",
+            "results": [
+                {
+                    "task_index": 0,
+                    "status": "error",
+                    "error": "boom",
+                    "route": {"provider": "openai-codex", "model": None, "reasoning_effort": None},
+                }
+            ],
+        },
+    )
+
+    [row] = ad.failed_delegations_for_session("ui-1")
+    assert row["model"] is None
+    assert row["route"] == {"provider": "openai-codex", "model": None, "reasoning_effort": None}
+
+
 def test_a_batch_that_completed_still_surfaces_its_failed_task():
     # A split unit stores the whole call's goals (dispatch_async_delegation_batch) and its own task indexes.
     _delegation("d-batch", status="completed", is_batch=True, task_indexes=[3, 4],
@@ -107,8 +131,11 @@ def test_a_split_unit_that_stalls_after_one_task_finished_lists_only_the_stalled
         assert [(r["task_index"], r["goal"], r["status"]) for r in failed] == [(2, "C goal", "stalled")]
     finally:
         gate.set()
-        while not process_registry.completion_queue.empty():
-            process_registry.completion_queue.get_nowait()
+        # The monitor can publish the durable stall before either the runner or queue delivery
+        # has finished. Neither producer may outlive this test and finalize the next test's ID.
+        if ad._executor is not None:
+            ad._executor.shutdown(wait=True)
+    assert process_registry.completion_queue.get(timeout=10)["status"] == "stalled"
 
 
 @pytest.mark.parametrize("task_indexes, unfinished", [([1, 2], [2]), (None, [0, 2])], ids=["split-unit", "whole-batch"])

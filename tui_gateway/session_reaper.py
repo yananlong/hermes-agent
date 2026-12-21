@@ -144,7 +144,7 @@ def _stop_turns_before_exit(budget_s: float | None = None) -> None:
             t.join(max(0.0, until - time.monotonic()))
 
     _join(deadline - budget / 2)
-    from terminal_backends.environment import kill_live_foreground_processes
+    from terminal_backends.environment_foreground import kill_live_foreground_processes
     kill_live_foreground_processes(now=True)
     _join(deadline)
 
@@ -709,11 +709,11 @@ def _compact_before_cache_expiry(sid: str, session: dict, action: str = "compact
                 session, trigger=TRIGGER, before_messages=before, history_version=version)
         except CompressionLockHeld:
             return
-        except LinkedNativeCompactionUnsupported:
+        except LinkedNativeCompactionUnsupported:  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
             # A linked Claude Code / Mistral Vibe row keeps its transcript in the native CLI and
             # compacts there. It is not a pointer row at all to this edge, so there is nothing to
             # do and nothing to report: skip it, like a lock-skip (and never the summarizer).
-            logger.info("Cache-expiry compaction skipped: linked native row (sid=%s)", sid)
+            logger.info("Cache-expiry compaction skipped: linked native row (sid=%s)", sid)  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
             return
         except Exception:
             finalize_context_engine_compression_notification(agent, committed=False)

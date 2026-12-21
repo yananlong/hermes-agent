@@ -10,12 +10,13 @@ import { notifyError } from '@/store/notifications'
 import type { StatusbarMenuItem } from '../statusbar-controls'
 
 interface FocusedTarget {
-  focusedStoredSessionId: null | string
-  focusedStoredSessionLinkedCodex: boolean
-  focusedWorkspaceOtherGateway: boolean
+  focusedOnOtherGateway?: boolean
+  focusedStoredSessionId?: null | string
+  focusedStoredSessionLinkedCodex?: boolean
+  focusedWorkspaceOtherGateway?: boolean
   focusedRuntimeId: null | string
   workspaceOwner?: ProfileScope
-  primaryRuntimeId: null | string
+  primaryRuntimeId?: null | string
   primaryFocused: boolean
 }
 
@@ -34,6 +35,7 @@ export function useChangeWorkspaceItem(
   currentCwd: string,
   busy: boolean,
   {
+    focusedOnOtherGateway,
     focusedStoredSessionId,
     focusedStoredSessionLinkedCodex,
     focusedWorkspaceOtherGateway,
@@ -47,6 +49,7 @@ export function useChangeWorkspaceItem(
   const title = copy.rightSidebar.changeCwdTitle
   const hasRuntime = primaryFocused ? Boolean(primaryRuntimeId) : Boolean(focusedRuntimeId)
   const linkedStoredSession = Boolean(focusedStoredSessionId && focusedStoredSessionLinkedCodex)
+  const workspaceOtherGateway = Boolean(focusedWorkspaceOtherGateway ?? focusedOnOtherGateway)
 
   // The stored id is the owner identity even after the route has resumed a
   // linked Codex thread into a renderer runtime. Keep the picker on the fenced
@@ -57,7 +60,12 @@ export function useChangeWorkspaceItem(
     : primaryFocused ? undefined : focusedRuntimeId || null
 
   const changeWorkspace = useCallback(async () => {
-    const [dir] = await selectDesktopPaths({ defaultPath: currentCwd, directories: true, multiple: false, title })
+    const [dir] = await selectDesktopPaths({
+      defaultPath: currentCwd || undefined,
+      directories: true,
+      multiple: false,
+      title
+    })
 
     if (dir) {
       if (linkedStoredSession) {
@@ -78,14 +86,14 @@ export function useChangeWorkspaceItem(
   return useMemo(
     () => ({
       disabled: busy,
-      hidden: focusedWorkspaceOtherGateway ||
+      hidden: workspaceOtherGateway ||
         (focusedStoredSessionId ? !hasRuntime && !focusedStoredSessionLinkedCodex : targetId === null),
       id: 'change-workspace-path',
       label: title,
       onSelect: () => void changeWorkspace().catch(error => notifyError(error, copy.desktop.cwdChangeFailed)),
-      title: displayPath(currentCwd)
+      title: currentCwd ? displayPath(currentCwd) : undefined
     }),
     [busy, changeWorkspace, copy.desktop.cwdChangeFailed, currentCwd, focusedStoredSessionId,
-      focusedStoredSessionLinkedCodex, focusedWorkspaceOtherGateway, hasRuntime, targetId, title]
+      focusedStoredSessionLinkedCodex, hasRuntime, targetId, title, workspaceOtherGateway]
   )
 }

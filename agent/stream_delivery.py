@@ -9,10 +9,13 @@ import threading
 from typing import Any, Dict, List
 
 from agent.memory_context import fence_recalled_context
+from agent.errors import StreamResetError
+from agent.stream_reset import STREAM_RESET_SCOPES
 from session_rules.turns import (
     _HANDOFF_MARKER_PREFIX, _MERGED_PRIOR_CONTEXT_HEADER, flatten_message_text, sanitize_context,
 )
 from agent.history_commentary import COMMENTARY_WITHHELD, commentary_items, visible_commentary
+from agent.stream_diag import note_first_output
 
 # Model-only compaction frames a reply must never open with: the handoff and the merged carrier's header.
 ECHOED_FRAMES = (_HANDOFF_MARKER_PREFIX, _MERGED_PRIOR_CONTEXT_HEADER)
@@ -146,10 +149,31 @@ class StreamDeliveryMixin:
         except Exception:
             return False
 
+    @staticmethod
+    def _call_stream_reset(cb, message_id: str, scopes: tuple[str, ...]) -> bool:
+        """Ask a consumer's withdrawal hook to retract ``scopes``; True only when it accepted.
+
+        Unlike ``_call_quietly``, an explicit ``False`` and a raised error both mean the
+        consumer did NOT withdraw: it may still be showing the output, so the caller must fail
+        closed rather than append the restated attempt under it.
+        """
+        if cb is None:
+            return False
+        try:
+            return cb(message_id, tuple(scopes)) is not False
+        except Exception:
+            logger.warning(
+                "stream_reset_callback failed; treating the withdrawal of %s as refused",
+                list(scopes), exc_info=True,
+            )
+            return False
+
     def _deliver_to_stream_callbacks(self, text: str) -> bool:
         """Send ``text`` to the display + TTS delta callbacks; True if at least one accepted it.
-        Nothing leaves while a ``hold_stream`` plugin holds this turn's reply (``_hold_stream``)."""
-        if getattr(self, "_hold_stream", False):
+        Nothing leaves while a ``hold_stream`` plugin holds this turn's reply (``_hold_stream``),
+        nor after a withdrawal the display could not honour (``_stream_delivery_blocked``): the
+        retried attempt must never be appended below output that still shows the withdrawn one."""
+        if getattr(self, "_hold_stream", False) or getattr(self, "_stream_delivery_blocked", False):
             return False
         results = [self._call_quietly(cb, text) for cb in (self.stream_delta_callback, self._stream_callback)]
         return any(results)
@@ -174,6 +198,10 @@ class StreamDeliveryMixin:
         # Inline <think> text is forwarded to the reasoning pane only while no native reasoning delta
         # arrived for this model response (#89647).
         self._native_reasoning_streamed = False
+        # Intake must not send a second full block after either native or inline deltas
+        # reached the reasoning callback during this response.
+        self._reasoning_streamed = False
+        self._streamed_reasoning_parts = []
         # Next stream re-reads plugins.stream_reasoning_deltas (config edits land per request).
         self._stream_reasoning_hooks_enabled = None
 
@@ -203,6 +231,64 @@ class StreamDeliveryMixin:
         if (hold := _handoff_hold(self)) is not None:
             hold.reset()
         self._current_streamed_assistant_text = ""
+
+    def _withdraw_streamed_output(self, scopes: tuple[str, ...] = ("text", "reasoning")) -> None:
+        """Discard this response's streamed tracking for ``scopes`` without flushing a withdrawn tail.
+
+        Used when a provider retracts an attempt: flushing scrubber tails (as a normal response
+        boundary does) would print text the provider just withdrew. Only the named channels are
+        dropped — a reasoning-only reset must keep the text tracking (and the text scrubbers'
+        split-tag state), a text-only reset must keep the reasoning tracking.
+        """
+        if "text" in scopes:
+            for name in ("_stream_think_scrubber", "_stream_context_scrubber"):
+                reset = getattr(getattr(self, name, None), "reset", None)
+                if callable(reset):
+                    reset()
+            if (hold := _handoff_hold(self)) is not None:
+                hold.reset()
+            self._streamed_assistant_text_parts = []
+            self._stream_needs_break = False
+        if "reasoning" in scopes:
+            self._streamed_reasoning_parts = []
+            self._native_reasoning_streamed = False
+            self._reasoning_streamed = False
+        self._stream_reasoning_hooks_enabled = None
+
+    def _fire_stream_reset(
+        self, *, message_id: str = "", scopes: tuple[str, ...] = ("text", "reasoning"),
+    ) -> None:
+        """Tell stream consumers that the current message's attempt was withdrawn.
+
+        A registered ``stream_reset_callback`` withdraws (or visibly marks) the display's own
+        buffer for ``scopes`` and returns True (``None`` is accepted); an explicit ``False`` or a
+        raised error is a refusal. A consumer with no hook that was already shown output in a
+        covered scope is a hard error, because it cannot un-send what it printed. Consumers with
+        no display callback at all (cron, quiet turns) are silent and simply lose the withdrawn
+        tracking. A refusal also fences the display for the rest of the turn: the restated
+        attempt must never be appended below output that still shows the withdrawn one.
+        """
+        covered = tuple(scope for scope in STREAM_RESET_SCOPES if scope in tuple(scopes))
+        if not covered:
+            covered = STREAM_RESET_SCOPES
+        shown = {
+            "text": any(part.strip() for part in (getattr(self, "_streamed_assistant_text_parts", None) or ())),
+            "reasoning": any(part.strip() for part in (getattr(self, "_streamed_reasoning_parts", None) or ())),
+        }
+        self._withdraw_streamed_output(covered)
+        self._enqueue_stream_hook("on_stream_reset", message_id=message_id, scopes=list(covered))
+        if self._call_stream_reset(getattr(self, "stream_reset_callback", None), message_id, covered):
+            return
+        lost = [scope for scope in covered if shown[scope]]
+        if not lost:
+            return  # nothing was shown in the reset scope: the retry starts from a clean slate
+        self._stream_delivery_blocked = True
+        channels = " and ".join(lost)
+        raise StreamResetError(
+            f"Provider restarted message {message_id or 'unknown'} mid-stream, but the active stream "
+            f"display cannot withdraw {channels} it already showed. Refusing to continue with withdrawn "
+            "output; use a reset-capable stream consumer or disable streaming for this route."
+        )
 
     @property
     def _current_streamed_assistant_text(self) -> str:
@@ -310,6 +396,7 @@ class StreamDeliveryMixin:
         if not visible or visible == "(empty)" or self._interim_text_was_delivered(visible):
             return
         self._deliver_interim(visible, already_streamed=False, record=[visible])
+        note_first_output(self, "commentary")
 
     def _emit_interim_assistant_message(self, assistant_msg: dict[str, Any]) -> None:
         """Surface a real mid-turn assistant commentary message to the UI layer. Does NOT set
@@ -460,6 +547,7 @@ class StreamDeliveryMixin:
                 text = text.lstrip("\n")
         if not text:
             return
+        note_first_output(self, "text")  # after the think/context scrubbers: hidden text never counts
         delivered = self._deliver_to_stream_callbacks(text)
         self._enqueue_stream_hook("on_stream_delta", delta=text, kind="text")
         if delivered:
@@ -477,7 +565,20 @@ class StreamDeliveryMixin:
             # content deltas.
             self._note_dropped_stream_writer("_fire_reasoning_delta")
             return
-        self._call_quietly(self.reasoning_callback, text)
+        if getattr(self, "_stream_delivery_blocked", False):
+            # A display that could not withdraw reasoning it already showed must not receive the
+            # restated attempt's reasoning either (see _fire_stream_reset).
+            return
+        if not inline or getattr(self, "reasoning_callback", None) is not None:  # inline  thinking: only where shown
+            note_first_output(self, "reasoning")
+        if self._call_quietly(self.reasoning_callback, text):
+            self._reasoning_streamed = True
+            # Track what the pane was shown, so a withdrawal can tell an un-resettable consumer
+            # apart from one that has displayed nothing yet.
+            parts = getattr(self, "_streamed_reasoning_parts", None)
+            if parts is None:
+                parts = self._streamed_reasoning_parts = []
+            parts.append(text)
         # Resolve the opt-in once per stream, not per token: each lookup took _CONFIG_LOCK and
         # serialized every streaming thread in the process behind a config cache hit.
         enabled = getattr(self, "_stream_reasoning_hooks_enabled", None)
@@ -495,6 +596,7 @@ class StreamDeliveryMixin:
 
     def _fire_tool_gen_started(self, tool_name: str) -> None:
         """Notify the display layer that the model is generating tool call arguments (spinner for large payloads)."""
+        note_first_output(self, "tool")
         self._call_quietly(self.tool_gen_callback, tool_name)
 
     def _has_stream_consumers(self) -> bool:

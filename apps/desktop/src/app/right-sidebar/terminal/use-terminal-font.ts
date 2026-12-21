@@ -9,7 +9,8 @@ import {
   $terminalFontSize,
   applyTerminalFont,
   normalizeTerminalFontSize,
-  resolveTerminalFontFamily
+  resolveTerminalFontFamily,
+  scaledTerminalFontSize
 } from './terminal-font'
 import { redrawAllTerminals } from './terminals'
 
@@ -40,11 +41,16 @@ export function useTerminalFontController({ fitRef, termRef, webglRef }: Termina
   useEffect(() => {
     const term = termRef.current
 
-    if (
-      !mountedRef.current ||
-      !term ||
-      (term.options.fontFamily === fontFamily && term.options.fontSize === fontSize)
-    ) {
+    if (!mountedRef.current || !term) {
+      return
+    }
+
+    // Zoom composes with the configured size: apply the scaled value so a
+    // settings change under an active Webapp UI scale keeps perceived size
+    // instead of resetting the pane to the unscaled configured size.
+    const nextSize = scaledTerminalFontSize()
+
+    if (term.options.fontFamily === fontFamily && term.options.fontSize === nextSize) {
       return
     }
 
@@ -55,7 +61,7 @@ export function useTerminalFontController({ fitRef, termRef, webglRef }: Termina
       clearTextureAtlas: () => webglRef.current?.clearTextureAtlas(),
       fit: () => fitRef.current?.(),
       fontFamily,
-      fontSize,
+      fontSize: nextSize,
       isCurrent: () => !cancelled && generationRef.current === generation,
       term
     }).then(applied => {
@@ -72,6 +78,68 @@ export function useTerminalFontController({ fitRef, termRef, webglRef }: Termina
       cancelled = true
     }
   }, [fitRef, fontFamily, fontSize, termRef, webglRef])
+
+  useEffect(() => {
+    let frame = 0
+    let settleFrame = 0
+
+    const cancelFrames = () => {
+      if (frame) {
+        cancelAnimationFrame(frame)
+        frame = 0
+      }
+
+      if (settleFrame) {
+        cancelAnimationFrame(settleFrame)
+        settleFrame = 0
+      }
+    }
+
+    const syncFontSize = () => {
+      frame = 0
+      const term = termRef.current
+
+      if (!mountedRef.current || !term) {
+        return
+      }
+
+      const nextSize = scaledTerminalFontSize()
+
+      if (term.options.fontSize === nextSize) {
+        return
+      }
+
+      term.options.fontSize = nextSize
+
+      fitRef.current?.()
+      // Font size is part of the shared WebGL glyph atlas key; rebuild every
+      // live terminal so none draw from invalidated pages (see redrawAllTerminals).
+      redrawAllTerminals()
+
+      // Refit once more on the following frame after Blink settles the
+      // counter-zoomed host and PersistentTerminal's updated overlay bounds.
+      settleFrame = requestAnimationFrame(() => {
+        settleFrame = 0
+
+        if (!mountedRef.current || !termRef.current) {
+          return
+        }
+
+        fitRef.current?.()
+        redrawAllTerminals()
+      })
+    }
+
+    const unsubscribe = window.hermesDesktop?.zoom?.onChanged?.(() => {
+      cancelFrames()
+      frame = requestAnimationFrame(syncFontSize)
+    })
+
+    return () => {
+      unsubscribe?.()
+      cancelFrames()
+    }
+  }, [fitRef, termRef])
 
   return { latestFontFamilyRef, latestFontSizeRef, mountedRef }
 }

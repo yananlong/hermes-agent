@@ -222,3 +222,24 @@ def test_subagent_lifecycle_bypasses_tool_progress_off(monkeypatch):
     )
 
     assert events == ["subagent.start"]
+
+
+def test_subagent_payload_forwards_resolved_route_identity():
+    from tui_gateway.tool_progress import _subagent_payload
+
+    route = {
+        "backend": "advanced-delegation",
+        "provider": "openai-codex",
+        "model": "resolved-model",
+        "reasoning_effort": "high",
+    }
+    payload = _subagent_payload(
+        "subagent.complete",
+        "delegate_task",
+        "done",
+        {"model": "requested-model", "route": route, "status": "completed"},
+        show_reasoning=True,
+    )
+
+    assert payload["model"] == "requested-model"
+    assert payload["route"] == route

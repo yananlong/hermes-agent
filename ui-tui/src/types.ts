@@ -41,10 +41,19 @@ export interface SubagentProgress {
   inputTokens?: number
   iteration?: number
   model?: string
+  provider?: string
+  reasoningEffort?: string
+  /** The resolved wire route, retained so later flat frames cannot replace it. */
+  route?: Record<string, unknown>
+  routeAuthoritative?: boolean
+  sessionId?: string
   notes: string[]
   outputTail?: SubagentOutputEntry[]
   outputTokens?: number
   parentId: null | string
+  /** Verbatim child reasoning deltas, bounded to the most recent 8 Ki UTF-16 code units. */
+  reasoning?: string
+  reasoningTruncated?: boolean
   reasoningTokens?: number
   startedAt?: number
   status: SubagentStatus
@@ -60,6 +69,34 @@ export interface SubagentOutputEntry {
   isError: boolean
   preview: string
   tool: string
+}
+
+/** One chronological row of a delegated child's chat view (`/agents` → Enter).
+ * Built from the owner-authorized `session.transcript(subagent_id)` pages plus
+ * the parent stream's live `subagent.*` deltas; text and reasoning stay
+ * verbatim (whitespace and newlines included). */
+export interface ChildChatEntry {
+  createdAt?: number
+  id: string
+  /** Tool rows: settled with an error status (`subagent.tool.completed`). */
+  isError?: boolean
+  /** Assistant reasoning sidecar; rendered only under the reasoning display setting. */
+  reasoning?: string
+  role: 'assistant' | 'system' | 'tool' | 'user'
+  text?: string
+  /** Tool rows: full redacted arguments, the call id that pairs live frames, and
+   * the persisted result body (`include_tool_results` child read). */
+  toolArgs?: Record<string, unknown>
+  toolCallId?: string
+  /** Tool rows: projected call context and result metadata for the compact activity box. */
+  toolComplete?: boolean
+  toolContext?: string
+  toolExitCode?: number
+  toolName?: string
+  toolPaired?: boolean
+  toolResult?: string
+  toolSucceeded?: boolean
+  truncated?: boolean
 }
 
 export interface SubagentNode {
@@ -140,9 +177,26 @@ export interface PasteSection {
   text: string
 }
 
+/** A linked native tool call with its redacted arguments and paired result, when available. */
+export interface LinkedToolActivity {
+  args?: string
+  callId?: string
+  complete: boolean
+  context: string
+  error?: boolean
+  exitCode?: number
+  name: string
+  paired: boolean
+  result?: string
+  succeeded?: boolean
+  truncated?: boolean
+}
+
 export interface Msg {
   /** Display-only rows owned by the linked native-history window. */
   linkedHistory?: boolean
+  /** Structured detail for a tool activity projected from linked native history. */
+  linkedTool?: LinkedToolActivity
   info?: SessionInfo
   kind?: 'diff' | 'event' | 'image' | 'intro' | 'panel' | 'slash' | 'trail'
   // Local image paths shown inline under the row: a user turn's attachments,
@@ -158,7 +212,13 @@ export interface Msg {
   role: Role
   /** The durable message row of a resumed user prompt (backtrack browsing finds its prompt by it). */
   rowId?: number
+  /** Display-only identity of a durable mid-turn correction row (`session.resume`'s
+   *  `display_messages`): lets resume tell the journal's still-open copy of a correction
+   *  from the turn's opening prompt when both carry the same words. */
+  correction?: boolean
   text: string
+  /** User bubbles that do not start a conversation turn. */
+  userSource?: 'clarify' | 'shell'
   // Unix seconds the message was authored (persisted transcript timestamp on
   // rehydrate, wall clock at append time for live rows). Rendered as a dim
   // [HH:MM] label when `display.timestamps` is on (#41531).

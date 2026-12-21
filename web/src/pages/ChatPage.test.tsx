@@ -10,96 +10,128 @@ import {
   PTY_TICKET_TIMEOUT_MS,
 } from "@/lib/pty-reconnect";
 
-class FakeFitAddon {
-  fit() {}
-}
+// Static on purpose: a dynamic import inside a test charges ChatPage's cold
+// module transform to that test's timeout, and a test that times out mid-import
+// resumes later and opens a second socket inside the next test.
+import ChatPage from "./ChatPage";
 
-const webglInstances: FakeWebglAddon[] = [];
+// Built in vi.hoisted because ChatPage is imported statically: the mocked
+// modules below are constructed before this file's body runs.
+const {
+  FakeFitAddon,
+  FakeTerminal,
+  FakeWebglAddon,
+  maybeReloadForLoopbackWsAuthFailure,
+  webglInstances,
+} = vi.hoisted(() => {
+  class FakeFitAddon {
+    fit() {}
+  }
 
-class FakeWebglAddon {
-  disposed = false;
-  onContextLoss() {
-    return { dispose() {} };
-  }
-  dispose() {
-    this.disposed = true;
-  }
-  constructor() {
-    webglInstances.push(this);
-  }
-}
+  const webglInstances: FakeWebglAddon[] = [];
 
-class FakeTerminal {
-  static instances: FakeTerminal[] = [];
-  options: Record<string, unknown>;
-  rows = 24;
-  cols = 80;
-  parser = {
-    registerOscHandler: vi.fn(),
+  class FakeWebglAddon {
+    disposed = false;
+    onContextLoss() {
+      return { dispose() {} };
+    }
+    dispose() {
+      this.disposed = true;
+    }
+    constructor() {
+      webglInstances.push(this);
+    }
+  }
+
+  class FakeTerminal {
+    static instances: FakeTerminal[] = [];
+    options: Record<string, unknown>;
+    rows = 24;
+    cols = 80;
+    parser = {
+      registerOscHandler: vi.fn(),
+    };
+    unicode = { activeVersion: "" };
+
+    constructor(options: Record<string, unknown>) {
+      this.options = options;
+      FakeTerminal.instances.push(this);
+    }
+
+    attachCustomKeyEventHandler() {
+      return true;
+    }
+
+    attachCustomWheelEventHandler() {
+      return true;
+    }
+
+    clearSelection() {}
+
+    clearTextureAtlas() {}
+
+    dispose() {}
+
+    focus() {}
+
+    getSelection() {
+      return "";
+    }
+
+    loadAddon() {}
+
+    onData() {
+      return { dispose() {} };
+    }
+
+    onResize() {
+      return { dispose() {} };
+    }
+
+    onScroll() {
+      return { dispose() {} };
+    }
+
+    get buffer() {
+      // Minimal active-buffer surface for the resume follow-scroll pin
+      // (isViewportPinnedToBottom reads viewportY/baseY).
+      return { active: { baseY: 0, viewportY: 0 } };
+    }
+
+    scrollToBottom() {}
+
+    open() {}
+
+    paste() {}
+
+    refresh() {}
+
+    write() {}
+  }
+
+  const maybeReloadForLoopbackWsAuthFailure = vi.fn(() => false);
+
+  return {
+    FakeFitAddon,
+    FakeTerminal,
+    FakeWebglAddon,
+    maybeReloadForLoopbackWsAuthFailure,
+    webglInstances,
   };
-  unicode = { activeVersion: "" };
+});
 
-  constructor(options: Record<string, unknown>) {
-    this.options = options;
-    FakeTerminal.instances.push(this);
-  }
-
-  attachCustomKeyEventHandler() {
-    return true;
-  }
-
-  attachCustomWheelEventHandler() {
-    return true;
-  }
-
-  clearSelection() {}
-
-  clearTextureAtlas() {}
-
-  dispose() {}
-
-  focus() {}
-
-  getSelection() {
-    return "";
-  }
-
-  loadAddon() {}
-
-  onData() {
-    return { dispose() {} };
-  }
-
-  onResize() {
-    return { dispose() {} };
-  }
-
-  onScroll() {
-    return { dispose() {} };
-  }
-
-  get buffer() {
-    // Minimal active-buffer surface for the resume follow-scroll pin
-    // (isViewportPinnedToBottom reads viewportY/baseY).
-    return { active: { baseY: 0, viewportY: 0 } };
-  }
-
-  scrollToBottom() {}
-
-  open() {}
-
-  paste() {}
-
-  refresh() {}
-
-  write() {}
-}
-
-const maybeReloadForLoopbackWsAuthFailure = vi.fn(() => false);
 const apiMocks = vi.hoisted(() => ({
   buildWsUrl: vi.fn(async () => "ws://localhost/api/pty?channel=chat-1"),
   getConfig: vi.fn(async (): Promise<Record<string, unknown>> => ({})),
+  // `?resume=` verification (useLinkedResume) and the descendant redirect.
+  // Neither is exercised by tests that do not visit a resume URL, so the
+  // defaults are per-test.
+  getSessionDetail: vi.fn(),
+  getSessionLatestDescendant: vi.fn(),
 }));
+// The management profile the dashboard switcher selected. A mutable holder so
+// one test can prove profile-scoped resume without re-mocking the module.
+const profileScope = vi.hoisted(() => ({ profile: "" }));
 const uploadChatImage = vi.hoisted(() =>
   vi.fn(async () => ({ path: "/tmp/pasted.png" })),
 );
@@ -128,7 +160,12 @@ vi.mock("@/contexts/usePageHeader", () => ({
   usePageHeader: () => ({ setEnd: vi.fn(), setTitle: vi.fn() }),
 }));
 vi.mock("@/contexts/useProfileScope", () => ({
-  useProfileScope: () => ({ profile: "" }),
+  useProfileScope: () => ({ profile: profileScope.profile }),
+}));
+// The linked capability note opens a gateway socket of its own; a page test
+// asserts what ChatPage does with the verdict, not what the host advertises.
+vi.mock("@/lib/use-foreign-capability", () => ({
+  useForeignCapability: () => undefined,
 }));
 vi.mock("@/themes", () => ({
   useTheme: () => ({ theme: { terminalBackground: "#000000" } }),
@@ -140,6 +177,11 @@ vi.mock("@/i18n", () => ({
         closeModelTools: "Close model tools",
         modelToolsSheetSubtitle: "Tools",
         modelToolsSheetTitle: "Model",
+      },
+      sessions: {
+        linkedReadonlyWarning: "Opens linked history read-only",
+        linkedResumeUnverified: "Could not verify this session",
+        newChat: "New chat",
       },
     },
   }),
@@ -218,7 +260,14 @@ async function render(ui: ReactNode) {
 beforeEach(() => {
   FakeWebSocket.instances = [];
   FakeTerminal.instances = [];
+  profileScope.profile = "";
   apiMocks.getConfig.mockReset().mockResolvedValue({});
+  apiMocks.getSessionDetail.mockReset();
+  // A descendant lookup that answers for no other id leaves the resume target
+  // untouched, which is what every test below expects unless it says otherwise.
+  apiMocks.getSessionLatestDescendant
+    .mockReset()
+    .mockResolvedValue({ requested_session_id: "", session_id: "", path: [] });
   webglInstances.length = 0;
   maybeReloadForLoopbackWsAuthFailure.mockClear();
   apiMocks.buildWsUrl.mockReset();
@@ -287,7 +336,6 @@ describe("ChatPage", () => {
   it("sends a PTY keepalive frame every 20 seconds while the socket is open", async () => {
     vi.useFakeTimers();
     try {
-      const { default: ChatPage } = await import("./ChatPage");
       await render(
         <MemoryRouter initialEntries={["/chat"]}>
           <ChatPage isActive />
@@ -314,7 +362,6 @@ describe("ChatPage", () => {
   it("defers a reconnect while the chat tab is inactive", async () => {
     vi.useFakeTimers();
     try {
-      const { default: ChatPage } = await import("./ChatPage");
       await render(
         <MemoryRouter initialEntries={["/chat"]}>
           <ChatPage isActive />
@@ -348,7 +395,6 @@ describe("ChatPage", () => {
   // default insertion into xterm's hidden textarea, which leaves a stale
   // value there and duplicates the next typed character.
   async function renderChat() {
-    const { default: ChatPage } = await import("./ChatPage");
     await render(
       <MemoryRouter initialEntries={["/chat"]}>
         <ChatPage isActive />
@@ -417,7 +463,6 @@ describe("ChatPage", () => {
   });
 
   it("reconnects on tab return after a hidden-tab close even when a stale upload banner is showing", async () => {
-    const { default: ChatPage } = await import("./ChatPage");
     await render(
       <MemoryRouter initialEntries={["/chat"]}>
         <ChatPage isActive />
@@ -468,8 +513,6 @@ describe("ChatPage", () => {
   });
 
   it("treats loopback 4401 closes as stale-token reload candidates", async () => {
-    const { default: ChatPage } = await import("./ChatPage");
-
     await render(
       <MemoryRouter initialEntries={["/chat"]}>
         <ChatPage isActive />
@@ -488,7 +531,6 @@ describe("ChatPage", () => {
   });
 
   it("offers a Reload button for an expired login when auto-reload is spent", async () => {
-    const { default: ChatPage } = await import("./ChatPage");
     await render(
       <MemoryRouter initialEntries={["/chat"]}>
         <ChatPage isActive />
@@ -505,7 +547,6 @@ describe("ChatPage", () => {
   });
 
   it("renders Start new session after the server could not start the chat (1011)", async () => {
-    const { default: ChatPage } = await import("./ChatPage");
     await render(
       <MemoryRouter initialEntries={["/chat"]}>
         <ChatPage isActive />
@@ -522,7 +563,6 @@ describe("ChatPage", () => {
   });
 
   it("offers Start new session and Open logs when the agent process ended", async () => {
-    const { default: ChatPage } = await import("./ChatPage");
     await render(
       <MemoryRouter initialEntries={["/chat"]}>
         <ChatPage isActive />
@@ -542,7 +582,6 @@ describe("ChatPage", () => {
   it("stops retrying after the ladder is spent and offers Check server status", async () => {
     vi.useFakeTimers();
     try {
-      const { default: ChatPage } = await import("./ChatPage");
       await render(
         <MemoryRouter initialEntries={["/chat"]}>
           <ChatPage isActive />
@@ -570,8 +609,6 @@ describe("ChatPage", () => {
   });
 
   it("redials after a clean 1012 service-restart close (#95951)", async () => {
-    const { default: ChatPage } = await import("./ChatPage");
-
     await render(
       <MemoryRouter initialEntries={["/chat"]}>
         <ChatPage isActive />
@@ -605,8 +642,6 @@ describe("ChatPage", () => {
       configurable: true,
       value: { addEventListener, removeEventListener, width: 1280 },
     });
-
-    const { default: ChatPage } = await import("./ChatPage");
 
     await render(
       <MemoryRouter initialEntries={["/chat"]}>
@@ -644,7 +679,6 @@ describe("ChatPage", () => {
 
 describe("ChatPage side panel collapse", () => {
   async function renderChat() {
-    const { default: ChatPage } = await import("./ChatPage");
     await render(
       <MemoryRouter initialEntries={["/chat"]}>
         <ChatPage isActive />
@@ -732,7 +766,6 @@ describe("ChatPage bundled font swap-in", () => {
     });
     const clearAtlas = vi.spyOn(FakeTerminal.prototype, "clearTextureAtlas");
     try {
-      const { default: ChatPage } = await import("./ChatPage");
       await render(
         <MemoryRouter initialEntries={["/chat"]}>
           <ChatPage isActive />
@@ -764,7 +797,6 @@ describe("ChatPage PTY ticket connect deadline", () => {
   });
 
   async function renderChat() {
-    const { default: ChatPage } = await import("./ChatPage");
     await render(
       <MemoryRouter initialEntries={["/chat"]}>
         <ChatPage isActive />
@@ -870,7 +902,6 @@ describe("ChatPage WebGL renderer gating", () => {
   }
 
   async function renderChat() {
-    const { default: ChatPage } = await import("./ChatPage");
     await render(
       <MemoryRouter initialEntries={["/chat"]}>
         <ChatPage isActive />
@@ -966,5 +997,103 @@ describe("ChatPage WebGL renderer gating", () => {
     });
 
     expect(webglInstances[0].disposed).toBe(true);
+  });
+
+  // BYOT (bring your own terminal) mirrors an external terminal instead of
+  // spawning the embedded PTY, so a `?resume=<linked id>` target must never be
+  // forwarded: the native tool owns that transcript, and a PTY resume of a
+  // pointer row would try to load Hermes rows that do not exist.
+  it("drops the resume target from a BYOT attach and dials the external terminal", async () => {
+    const { default: ChatPage } = await import("./ChatPage");
+    await render(
+      <MemoryRouter initialEntries={["/chat?byot=ext-terminal&resume=linked-thread"]}>
+        <ChatPage isActive />
+      </MemoryRouter>,
+    );
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+
+    expect(apiMocks.buildWsUrl).toHaveBeenCalledTimes(1);
+    const params = (apiMocks.buildWsUrl.mock.calls[0] as unknown as [string, Record<string, string>])[1];
+    expect(params.byot).toBe("ext-terminal");
+    expect(params.resume).toBeUndefined();
+    expect(params.attach).toBeUndefined();
+  });
+});
+
+describe("ChatPage linked resume", () => {
+  // A linked Codex row IS opened here: the embedded TUI is a canonical client
+  // that pages the native transcript and appends new turns to that thread. The
+  // dashboard's job is to prove the row before spawning and to scope the child
+  // to the profile the row was listed under.
+  it("opens a verified linked Codex row in the embedded TUI under the scoped profile", async () => {
+    profileScope.profile = "worker_beta";
+    apiMocks.getSessionDetail.mockResolvedValue({
+      id: "codex-thread",
+      title: "Codex thread",
+      codex_linked: true,
+      profile: "worker_beta",
+    });
+    apiMocks.getSessionLatestDescendant.mockResolvedValue({
+      requested_session_id: "codex-thread",
+      session_id: "codex-thread",
+      path: [],
+    });
+
+    const { default: ChatPage } = await import("./ChatPage");
+    await render(
+      <MemoryRouter initialEntries={["/chat?resume=codex-thread"]}>
+        <ChatPage isActive />
+      </MemoryRouter>,
+    );
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+
+    // The single-session lookup is what proves the row is a pointer; it must
+    // ask the profile the row was listed under, not the launch profile.
+    expect(apiMocks.getSessionDetail).toHaveBeenCalledWith("codex-thread", "worker_beta");
+
+    const params = (apiMocks.buildWsUrl.mock.calls[0] as unknown as [string, Record<string, string>])[1];
+    expect(params.resume).toBe("codex-thread");
+    expect(params.profile).toBe("worker_beta");
+    expect(params.attach).toEqual(expect.any(String));
+    expect(params.byot).toBeUndefined();
+  });
+
+  // An unanswered/failed lookup is not "ordinary session": spawning a PTY for a
+  // row we could not vouch for is the bug the gate exists for.
+  it("refuses to spawn the PTY when the resume target cannot be verified", async () => {
+    apiMocks.getSessionDetail.mockRejectedValue(
+      Object.assign(new Error("store busy"), { status: 503 }),
+    );
+
+    const { default: ChatPage } = await import("./ChatPage");
+    await render(
+      <MemoryRouter initialEntries={["/chat?resume=unknown-row"]}>
+        <ChatPage isActive />
+      </MemoryRouter>,
+    );
+    await vi.waitFor(() => expect(container.textContent).toContain("Could not verify this session"));
+
+    expect(apiMocks.buildWsUrl).not.toHaveBeenCalled();
+    expect(FakeWebSocket.instances).toHaveLength(0);
+  });
+
+  // A definitive 404 says the row does not exist, so it cannot be a pointer and
+  // the ordinary resume path stays available.
+  it("keeps the ordinary resume path for a row the gateway says does not exist", async () => {
+    apiMocks.getSessionDetail.mockRejectedValue(
+      Object.assign(new Error("not found"), { status: 404 }),
+    );
+
+    const { default: ChatPage } = await import("./ChatPage");
+    await render(
+      <MemoryRouter initialEntries={["/chat?resume=gone-row"]}>
+        <ChatPage isActive />
+      </MemoryRouter>,
+    );
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+
+    const params = (apiMocks.buildWsUrl.mock.calls[0] as unknown as [string, Record<string, string>])[1];
+    expect(params.resume).toBe("gone-row");
+    expect(container.textContent).not.toContain("Could not verify this session");
   });
 });

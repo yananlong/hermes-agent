@@ -146,6 +146,7 @@ def show_linked_history(history):
             key = (history.revision, width)
             if key != layout_key:
                 layout, layout_key = _HistoryLayout(history.rows, width), key
+            assert layout is not None
             if not started:
                 top, started = max(0, layout.total - visible), True
             top = max(0, min(top, max(0, layout.total - visible)))

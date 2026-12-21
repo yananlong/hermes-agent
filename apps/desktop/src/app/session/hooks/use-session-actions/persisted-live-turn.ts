@@ -1,5 +1,11 @@
 import { textWithoutReferenceLines } from '@/components/assistant-ui/reference-kinds'
-import { assistantTextPart, type ChatMessage, chatMessageText, textPart } from '@/lib/chat-messages'
+import {
+  assistantTextPart,
+  type ChatMessage,
+  chatMessageText,
+  keepWaitingToolCallsRunning,
+  textPart
+} from '@/lib/chat-messages'
 import { withoutCoveredAssistantPrefix } from '@/lib/chat-messages/coverage'
 import { parseErrorSurface } from '@/lib/error-surface'
 import type { SessionMessage, SessionResumeResult } from '@/types/hermes'
@@ -159,6 +165,61 @@ function unrepresentedText(snapshot: string, stored: string): string {
   return snapshot
 }
 
+/**
+ * The correction row for one arrival slot.
+ *
+ * A row this view already painted (a fanout frame, its own optimistic row, an earlier snapshot)
+ * is kept as-is and merely tagged: re-projecting an untagged copy would show the words twice and
+ * lose the identity a replayed `correction` frame dedupes on. A durable row from the page is
+ * next best (its text is already persisted), and only a snapshot with neither paints fresh.
+ */
+function correctionRowFor({
+  body,
+  cached,
+  correctionId,
+  durable,
+  index,
+  sessionId
+}: {
+  body: string
+  cached: ChatMessage | undefined
+  correctionId: string | undefined
+  durable: ChatMessage | undefined
+  index: number
+  sessionId: string
+}): ChatMessage {
+  const tag = { correction: true as const, ...(correctionId ? { correctionId } : {}) }
+  const shown =
+    cached !== undefined &&
+    (correctionId
+      ? cached.correctionId === correctionId
+      : userText(chatMessageText(cached)) === userText(body))
+
+  if (shown && cached) {
+    return { ...cached, ...tag }
+  }
+
+  if (durable) {
+    return { ...durable, ...tag }
+  }
+
+  return {
+    ...tag,
+    id: `user-inflight-correction-${index}-${sessionId}`,
+    parts: [textPart(body)],
+    role: 'user'
+  }
+}
+
+/** The snapshot's journal ids, aligned with `corrections`; [] when the strip does not line up
+ *  (a misaligned id would tag the wrong words). */
+function alignedCorrectionIds(inflight: NonNullable<SessionResumeResult['inflight']>): string[] {
+  const texts = inflight.corrections ?? []
+  const ids = inflight.correction_ids
+
+  return Array.isArray(ids) && ids.length === texts.length ? ids : []
+}
+
 function snapshotIntervals(inflight: NonNullable<SessionResumeResult['inflight']>): string[] {
   const text = inflight.assistant ?? ''
   const corrections = inflight.corrections ?? []
@@ -278,13 +339,16 @@ export function reconcilePersistedLiveTurn(
     result.push(...durable, ...mergeLiveAssistantRun(projected, local))
 
     if (!final) {
-      const correction = stored.users[index] ?? {
-        id: `user-inflight-correction-${index}-${projection.session_id}`,
-        role: 'user' as const,
-        parts: [textPart(corrections[index])]
-      }
-
-      result.push(correction)
+      result.push(
+        correctionRowFor({
+          body: corrections[index] ?? '',
+          cached: cached.users[index],
+          correctionId: alignedCorrectionIds(inflight)[index],
+          durable: stored.users[index],
+          index,
+          sessionId: projection.session_id
+        })
+      )
 
       if (
         pairedLocal &&
@@ -326,5 +390,5 @@ export function reconcilePersistedLiveTurn(
     }
   }
 
-  return result
+  return keepWaitingToolCallsRunning(result, previous)
 }
