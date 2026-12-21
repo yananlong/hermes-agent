@@ -8,16 +8,16 @@ import type { StatusGroup } from '@/store/composer-status'
 import { $subagentsBySession } from '@/store/subagents'
 
 export interface SimpleTasks {
-  /** Hidden work running right now; 0 outside Simple, so the line is absent there. */
+  /** Hidden background work running right now; 0 outside Simple. */
   count: number
-  /** The line was pressed: the background/subagent groups show inline for this chat. */
+  /** The line was pressed: the background group shows inline for this chat. */
   expanded: boolean
   /** A group's default fold: the line opening them means the user asked to see their rows. */
   groupCollapsed: (type: StatusGroup['type']) => boolean
   /** Subagent polling: armed only while live/unsettled subagents exist for this chat. */
   pollSubagents: boolean
   runningBackground: number
-  /** The shelf's visibility: the mode's answer, plus the execution groups while expanded. */
+  /** The shelf's visibility: the mode's answer, plus background while expanded. */
   showGroup: (type: StatusGroup['type']) => boolean
   toggle: () => void
 }
@@ -27,7 +27,7 @@ interface SimpleTasksInput {
   allGroups: StatusGroup[]
   /** The stored conversation (else the runtime id) owns the expansion; see `sameChat`. */
   durableId: null | string
-  /** The mode's answer for a group; Simple hides the background and subagent groups. */
+  /** The mode's answer for a group; Simple hides the background group. */
   groupShown: (type: StatusGroup['type']) => boolean
   seededSubagents: boolean
   sessionId: null | string
@@ -50,8 +50,7 @@ function sameChat(a: ChatIdentity, b: ChatIdentity) {
   return a.sessionId !== null && a.sessionId === b.sessionId
 }
 
-/** Simple keeps how Hermes executes off the shelf; while any of it runs, one line says so, and
- *  pressing it opens those groups in this stack (it never switches the window to Advanced). */
+/** In Simple, a running background process gets a disclosure without hiding the subagent roster. */
 export function useSimpleTasks(input: SimpleTasksInput): SimpleTasks {
   const { actionSessionId, allGroups, durableId, groupShown, seededSubagents, sessionId, subagentSummary } = input
   const executionHidden = !groupShown('background')
@@ -67,7 +66,7 @@ export function useSimpleTasks(input: SimpleTasksInput): SimpleTasks {
   // summary while the runtime slice is still empty after a switch.
   const liveSubagentCount = liveSubagents.filter(item => item.status === 'running' || item.status === 'queued').length
   const runningSubagents = liveSubagentCount || (seededSubagents ? (subagentSummary?.activeCount ?? 0) : 0)
-  const count = executionHidden ? runningBackground + runningSubagents : 0
+  const count = executionHidden ? runningBackground : 0
   const here = { durableId, sessionId }
   const expanded = count > 0 && expandedFor !== null && sameChat(expandedFor, here)
 
@@ -81,12 +80,15 @@ export function useSimpleTasks(input: SimpleTasksInput): SimpleTasks {
     }
   }
 
-  const showGroup = useMemo(() => (type: StatusGroup['type']) => groupShown(type) || expanded, [expanded, groupShown])
+  const showGroup = useMemo(
+    () => (type: StatusGroup['type']) => groupShown(type) || (type === 'background' && expanded),
+    [expanded, groupShown]
+  )
 
   return {
     count,
     expanded,
-    groupCollapsed: type => type !== 'todo' && !expanded,
+    groupCollapsed: type => type !== 'todo' && !(type === 'background' && expanded),
     pollSubagents: runningSubagents > 0,
     runningBackground,
     showGroup,

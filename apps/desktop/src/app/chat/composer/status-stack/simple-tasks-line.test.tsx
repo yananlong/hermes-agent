@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import { MemoryRouter } from 'react-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -10,9 +10,11 @@ import { setInterfaceMode } from '@/store/interface-mode'
 import { $liveWorkRoster } from '@/store/live-work-roster'
 import { $gatewayState } from '@/store/session'
 import { setSubagentDestination } from '@/store/subagent-destination'
-import { $subagentsBySession, upsertSubagent } from '@/store/subagents'
+import { $subagentsBySession, pruneFinishedSessionSubagents, upsertSubagent } from '@/store/subagents'
 
 import { ComposerStatusStack } from './index'
+
+vi.mock('@/lib/use-enter-animation', () => ({ useEnterAnimation: () => undefined }))
 
 vi.stubGlobal(
   'ResizeObserver',
@@ -82,12 +84,13 @@ describe('Simple layout tasks-running line', () => {
     setSubagentDestination('card')
   })
 
-  it('counts hidden background work in one line that expands the full list inline', async () => {
+  it('keeps the background disclosure separate from the foldable subagent bar', async () => {
     stubGateway([{ command: 'sleep 120', session_id: 'bg-1', status: 'running' }])
     upsertSubagent(SID, { goal: 'Research the docs', subagent_id: 'sub-1' })
     renderStack()
 
-    const line = await screen.findByRole('button', { name: /^2 tasks running$/ })
+    const line = await screen.findByRole('button', { name: /^1 task running$/ })
+    const subagents = screen.getByRole('button', { name: /1 Subagent/ })
     expect(line.getAttribute('aria-expanded')).toBe('false')
     expect(screen.queryByText('1 Background')).toBeNull()
     expect(screen.queryByText('Research the docs')).toBeNull()
@@ -97,27 +100,43 @@ describe('Simple layout tasks-running line', () => {
     expect(line.getAttribute('aria-expanded')).toBe('true')
     expect(screen.getByText('1 Background')).toBeTruthy()
     expect(screen.getByText('sleep 120')).toBeTruthy()
+    expect(screen.queryByText('Research the docs')).toBeNull()
+    fireEvent.click(subagents)
     expect(screen.getByText('Research the docs')).toBeTruthy()
 
     fireEvent.click(line)
     expect(screen.queryByText('1 Background')).toBeNull()
+    expect(screen.getByText('Research the docs')).toBeTruthy()
   })
 
-  it('shows nothing when no work runs, and leaves once the last task finishes', async () => {
+  it('keeps the roster open after settlement and lets the user fold and reopen it', async () => {
     stubGateway([])
     renderStack()
     await act(async () => {
       await Promise.resolve()
     })
-    expect(screen.queryByRole('button', { name: /tasks? running/ })).toBeNull()
+    expect(screen.queryByRole('button', { name: /1 Subagent/ })).toBeNull()
 
     act(() => upsertSubagent(SID, { goal: 'Summarise', subagent_id: 'sub-2' }))
-    fireEvent.click(await screen.findByRole('button', { name: /1 task running/ }))
+    const subagents = screen.getByRole('button', { name: /1 Subagent/ })
+    fireEvent.click(subagents)
     expect(screen.getByText('Summarise')).toBeTruthy()
 
     act(() => upsertSubagent(SID, { status: 'completed', subagent_id: 'sub-2' }, false, 'subagent.complete'))
-    await waitFor(() => expect(screen.queryByRole('button', { name: /tasks? running/ })).toBeNull())
+    expect(screen.getByRole('button', { name: /1 Subagent/ })).toBe(subagents)
+    expect(subagents.getAttribute('aria-expanded')).toBe('true')
+    expect(screen.getByText('Summarise')).toBeTruthy()
+    fireEvent.click(subagents)
+    expect(subagents.getAttribute('aria-expanded')).toBe('false')
     expect(screen.queryByText('Summarise')).toBeNull()
+    fireEvent.click(subagents)
+    expect(screen.getByText('Summarise')).toBeTruthy()
+
+    // A new turn retires the finished row from the live roster, not the composer.
+    act(() => pruneFinishedSessionSubagents(SID))
+    expect($subagentsBySession.get()[SID]).toEqual([])
+    expect(screen.getByRole('button', { name: /1 Subagent/ })).toBe(subagents)
+    expect(screen.getByText('Summarise')).toBeTruthy()
   })
 
   it.each([
@@ -128,22 +147,23 @@ describe('Simple layout tasks-running line', () => {
     { childSessionId: 'stored-child', destination: 'panel' as const, expand: false, label: 'Side panel' },
     { childSessionId: 'stored-child', destination: 'both' as const, expand: true, label: 'Both' }
   ])(
-    'folds Simple at completion and restores $destination in Advanced: $childSessionId, expanded=$expand',
+    'retains $destination after completion in Simple and Advanced: $childSessionId, expanded=$expand',
     async ({ childSessionId, destination, expand, label }) => {
       stubGateway([])
       setSubagentDestination(destination)
       upsertSubagent(SID, { child_session_id: childSessionId, goal: 'Finished task', subagent_id: 'finished-child' })
       renderStack()
 
-      const line = await screen.findByRole('button', { name: /1 task running/ })
+      const subagents = await screen.findByRole('button', { name: /1 Subagent/ })
       if (expand) {
-        fireEvent.click(line)
+        fireEvent.click(subagents)
         expect(screen.getByRole('button', { name: 'Card' })).toBeTruthy()
       }
       act(() => upsertSubagent(SID, { status: 'completed', subagent_id: 'finished-child' }, false, 'subagent.complete'))
       expect(screen.queryByRole('button', { name: /tasks? running/ })).toBeNull()
-      expect(screen.queryByRole('button', { name: /1 Subagent/ })).toBeNull()
-      expect(screen.queryByRole('button', { name: 'Card' })).toBeNull()
+      expect(screen.getByRole('button', { name: /1 Subagent/ })).toBe(subagents)
+      expect(subagents.getAttribute('aria-expanded')).toBe(String(expand))
+      expect(screen.getByRole('button', { name: label }).getAttribute('aria-pressed')).toBe('true')
 
       act(() => setInterfaceMode('advanced'))
       expect(screen.getByRole('button', { name: label }).getAttribute('aria-pressed')).toBe('true')
@@ -152,19 +172,33 @@ describe('Simple layout tasks-running line', () => {
     }
   )
 
-  it('starts collapsed again when the user comes back from another chat', async () => {
+  it('keeps a completed roster independent of another chat starting or finishing work', () => {
     stubGateway([])
-    upsertSubagent(SID, { goal: 'Alpha', subagent_id: 'a1' })
-    upsertSubagent('sess-other', { goal: 'Beta', subagent_id: 'b1' })
-    const view = render(stack(SID))
-    fireEvent.click(await screen.findByRole('button', { name: /1 task running/ }))
-    expect(screen.getByText('Alpha')).toBeTruthy()
+    upsertSubagent(SID, { goal: 'Alpha', status: 'completed', subagent_id: 'a1' })
+    const a = within(render(stack(SID)).container)
+    const b = within(render(stack('sess-other')).container)
+    const aDisclosure = a.getByRole('button', { name: /1 Subagent/ })
+    expect(b.queryByRole('button', { name: /1 Subagent/ })).toBeNull()
 
-    view.rerender(stack('sess-other'))
-    expect(screen.queryByText('Beta')).toBeNull()
+    act(() => upsertSubagent('sess-other', { goal: 'Beta', subagent_id: 'b1' }))
+    fireEvent.click(b.getByRole('button', { name: /1 Subagent/ }))
+    expect(b.getByText('Beta')).toBeTruthy()
+    expect(a.getByRole('button', { name: /1 Subagent/ })).toBe(aDisclosure)
+    expect(aDisclosure.getAttribute('aria-expanded')).toBe('false')
+    expect(a.queryByText('Beta')).toBeNull()
+    act(() => upsertSubagent('sess-other', { status: 'completed', subagent_id: 'b1' }, false, 'subagent.complete'))
+    expect(a.getByRole('button', { name: /1 Subagent/ })).toBe(aDisclosure)
+  })
 
-    view.rerender(stack(SID))
-    expect(screen.getByRole('button', { name: /1 task running/ }).getAttribute('aria-expanded')).toBe('false')
-    expect(screen.queryByText('Alpha')).toBeNull()
+  it('counts and displays completed children alongside running children', () => {
+    stubGateway([])
+    upsertSubagent(SID, { goal: 'Finished earlier', status: 'completed', subagent_id: 'old-child' })
+    upsertSubagent(SID, { goal: 'Still working', status: 'running', subagent_id: 'new-child' })
+    renderStack()
+
+    fireEvent.click(screen.getByRole('button', { name: /2 Subagents/ }))
+    expect(screen.getByText('Finished earlier')).toBeTruthy()
+    expect(screen.getByText('Still working')).toBeTruthy()
+    expect(screen.queryByRole('button', { name: /tasks? running/ })).toBeNull()
   })
 })

@@ -69,7 +69,7 @@ function statusGlyph(status: DelegateRowStatus, label: string): ReactNode {
  * activity, so a fan-out of five children costs ten lines of transcript
  * whatever they get up to.
  */
-function DelegateRowView({ owner, row }: { owner: SubagentPaneOwner; row: DelegateRow }) {
+export function DelegateRowView({ owner, row }: { owner: SubagentPaneOwner; row: DelegateRow }) {
   const { t } = useI18n()
   const copy = t.assistant.tool
   const { sessionId } = row

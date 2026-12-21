@@ -104,13 +104,11 @@ it('shows the selected child’s exact reasoning progressively in its parent det
   const reasoning = view.container.querySelector('[data-slot="subagent-reasoning"] pre')
   expect(reasoning?.textContent).toBe('  first thought\n\nsecond thought ')
 
-  act(() =>
-    upsertSubagent('owner', { subagent_id: 'child', text: 'final delta' }, false, 'subagent.reasoning')
-  )
+  act(() => upsertSubagent('owner', { subagent_id: 'child', text: 'final delta' }, false, 'subagent.reasoning'))
   expect(reasoning?.textContent).toBe('  first thought\n\nsecond thought final delta')
 })
 
-it('retires the live frame only after every child settles, without depending on the parent busy state', () => {
+it('retains a completed child after its live controls retire, without depending on the parent busy state', () => {
   upsertSubagent('owner', { subagent_id: 'child', goal: 'Live task' })
   render(
     <MemoryRouter initialEntries={['/settings']}>
@@ -120,7 +118,8 @@ it('retires the live frame only after every child settles, without depending on 
   fireEvent.click(screen.getByRole('button', { name: /1 Subagent/ }))
   expect(screen.getByText('Live task')).toBeTruthy()
   act(() => upsertSubagent('owner', { subagent_id: 'child', status: 'completed' }, false, 'subagent.complete'))
-  expect(screen.queryByText('Live task')).toBeNull()
+  expect(screen.getByText('Live task')).toBeTruthy()
+  expect(screen.queryByRole('textbox')).toBeNull()
 })
 
 it('reveals a truncated subagent goal on hover without disturbing the row', () => {

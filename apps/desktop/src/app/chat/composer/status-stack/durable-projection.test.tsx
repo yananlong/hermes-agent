@@ -1,9 +1,12 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { atom } from 'nanostores'
 import { MemoryRouter } from 'react-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { ClientSessionState } from '@/app/types'
+import { PRIMARY_SESSION_VIEW, SessionViewProvider } from '@/app/chat/session-view'
+import type { ChatMessage } from '@/lib/chat-messages'
 import { $backgroundStatusBySession, $statusItemsBySession } from '@/store/composer-status'
 import { $durableStatusItemsByStoredSession } from '@/store/composer-status-durable'
 import { resetDurableStatusCache } from '@/store/composer-status-durable'
@@ -181,6 +184,63 @@ describe('ComposerStatusStack durable projection', () => {
     fireEvent.click(liveHeader)
     expect(screen.getByText('Live task')).toBeTruthy()
     expect(screen.queryByText('Roster task one')).toBeNull()
+  })
+
+  it('does not borrow the old transcript’s native or Codex children while another route binds', () => {
+    setLiveWorkRosterSource(
+      'ambient',
+      [
+        {
+          background: 0,
+          session_id: STORED,
+          subagents: 1,
+          tasks: [{ goal: 'Incoming child', started_at: 1_000, status: 'running', subagent_id: 'incoming' }]
+        }
+      ],
+      1_000,
+      [STORED]
+    )
+    $sessionStates.set({ 'rt-old': boundState('stored-old') })
+    const messages = [
+      {
+        id: 'old-message',
+        role: 'assistant',
+        parts: [
+          {
+            type: 'tool-call',
+            toolCallId: 'old-call',
+            toolName: 'delegate_task',
+            args: { tasks: [{ goal: 'Old private child' }] },
+            result: { results: [{ status: 'ok' }] }
+          },
+          {
+            type: 'tool-call',
+            toolCallId: 'old-codex',
+            toolName: 'codex_subagent_activity',
+            args: { kind: 'completed', agent_thread_id: 'old-codex-child' }
+          }
+        ]
+      }
+    ] as ChatMessage[]
+    const view = {
+      ...PRIMARY_SESSION_VIEW,
+      $messages: atom(messages),
+      $runtimeId: atom<string | null>('rt-old'),
+      $storedId: atom<string | null>('stored-old'),
+      $transcriptStoredId: atom<string | null>('stored-old')
+    }
+    const rendered = render(
+      <MemoryRouter initialEntries={[`/${STORED}`]}>
+        <SessionViewProvider value={view}>
+          <ComposerStatusStack queue={null} sessionId="rt-old" />
+        </SessionViewProvider>
+      </MemoryRouter>
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: /1 Subagent/ }))
+    expect(screen.getByText('Incoming child')).toBeTruthy()
+    expect(screen.queryByText('Old private child')).toBeNull()
+    expect(rendered.container.querySelector('[data-slot="composer-codex-subagents"]')).toBeNull()
   })
 
   it('keeps the runtime authoritative when compression rotates the stored id', () => {

@@ -58,6 +58,7 @@ const MAX_STREAM = 24
 const PREVIEW_MAX = 220
 const TOOL_PREVIEW_MAX = 96
 const MAX_REASONING_CHARS = 8 * 1024
+const MAX_COMPOSER_HISTORY = 100
 
 export const $subagentsBySession = atom<Record<string, SubagentProgress[]>>({})
 
@@ -65,8 +66,17 @@ export const $subagentsBySession = atom<Record<string, SubagentProgress[]>>({})
 // session's current list so late starts/rosters cannot recreate completed work.
 // Clearing the session (or resetting the store) releases this history too.
 const retiredSubagents = new WeakMap<SubagentProgress[], Set<string>>()
+// The live roster retires terminal rows at a turn boundary. Keep a bounded,
+// session-local view for the composer, tied to the same array lifetime as the
+// roster and its tombstones so reset/deletion releases it automatically.
+const composerHistory = new WeakMap<SubagentProgress[], SubagentProgress[]>()
 
-function setSessionSubagents(sid: string, previous: SubagentProgress[], next: SubagentProgress[]) {
+function setSessionSubagents(
+  sid: string,
+  previous: SubagentProgress[],
+  next: SubagentProgress[],
+  retainFinished = false
+) {
   const retired = retiredSubagents.get(previous) ?? new Set<string>()
 
   for (const item of previous) {
@@ -79,16 +89,30 @@ function setSessionSubagents(sid: string, previous: SubagentProgress[], next: Su
     retiredSubagents.set(next, retired)
   }
 
+  const history = composerHistory.get(previous) ?? []
+  const retained = retainFinished
+    ? [...history, ...previous.filter(item => TERMINAL.has(item.status))].slice(-MAX_COMPOSER_HISTORY)
+    : history
+
+  if (retained.length) {
+    composerHistory.set(next, retained)
+  }
+
   $subagentsBySession.set({ ...$subagentsBySession.get(), [sid]: next })
+}
+
+/** Composer history does not re-enter the live roster or accept late events. */
+export function subagentsForComposer(items: SubagentProgress[]): SubagentProgress[] {
+  const history = composerHistory.get(items)
+
+  return history?.length ? [...history, ...items] : items
 }
 
 const hasSubagentsForSession = (map: Record<string, SubagentProgress[]>, sid: string): boolean =>
   Object.hasOwn(map, sid)
 
-const getSubagentsForSession = (
-  map: Record<string, SubagentProgress[]>,
-  sid: string
-): SubagentProgress[] | undefined => (hasSubagentsForSession(map, sid) ? map[sid] : undefined)
+const getSubagentsForSession = (map: Record<string, SubagentProgress[]>, sid: string): SubagentProgress[] | undefined =>
+  hasSubagentsForSession(map, sid) ? map[sid] : undefined
 
 const isStr = (v: unknown): v is string => typeof v === 'string'
 const str = (v: unknown) => (isStr(v) ? v : '')
@@ -112,10 +136,7 @@ export function subagentRouteIdentity(payload: SubagentPayload): {
     model: str(source.model) || undefined,
     provider: str(source.provider) || undefined,
     reasoningEffort:
-      str(source.reasoning_effort) ||
-      str(source.reasoningEffort) ||
-      (!route ? str(payload.effort) : '') ||
-      undefined
+      str(source.reasoning_effort) || str(source.reasoningEffort) || (!route ? str(payload.effort) : '') || undefined
   }
 }
 
@@ -357,11 +378,7 @@ function enrichTerminalIdentity(prev: SubagentProgress, payload: SubagentPayload
 }
 
 /** Merge the roster's live children into `next` without replacing stream history. */
-function mergeRosterChildren(
-  next: SubagentProgress[],
-  children: SubagentPayload[],
-  retired: Set<string> | undefined
-) {
+function mergeRosterChildren(next: SubagentProgress[], children: SubagentPayload[], retired: Set<string> | undefined) {
   for (const payload of children) {
     const id = str(payload.subagent_id)
 
@@ -519,9 +536,10 @@ export function clearSessionSubagents(sid: string) {
 /**
  * Prune terminal-status subagent rows for a session, leaving running/queued
  * entries untouched. Used at the `message.start` boundary in the desktop
- * message-stream hook so that the *previous* turn's finished rows get flushed
- * from the display while background subagents that outlived the spawning turn
- * remain visible (and still accept late progress/complete events).
+ * message-stream hook so that the *previous* turn's finished rows leave the
+ * live roster while background subagents that outlived the spawning turn
+ * remain live (and still accept late progress/complete events). The composer
+ * keeps a bounded history of those terminal rows.
  *
  * Also what the Stop action uses: Stop ends the turn, not the background
  * subagents it spawned. Distinct from `clearSessionSubagents` (drops every row) and from
@@ -542,7 +560,7 @@ export function pruneFinishedSessionSubagents(sid: string) {
     return
   }
 
-  setSessionSubagents(sid, list, next)
+  setSessionSubagents(sid, list, next, true)
 }
 
 export function pruneDelegateFallbackSubagents(sid: string) {

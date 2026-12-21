@@ -32,7 +32,7 @@ it('keeps each worker draft while inspecting siblings and removes settled select
   fireEvent.click(screen.getByRole('button', { name: /Worker A/ }))
   expect((screen.getByRole('textbox') as HTMLInputElement).value).toBe('Preserve my instruction')
   act(() => upsertSubagent('parent', { subagent_id: 'a', status: 'completed' }, false, 'subagent.complete'))
-  expect(screen.queryByText('Worker A')).toBeNull()
+  expect(screen.getByText('Worker A')).toBeTruthy()
   expect(screen.queryByRole('textbox')).toBeNull()
 })
 

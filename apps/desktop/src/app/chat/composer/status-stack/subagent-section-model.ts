@@ -9,6 +9,7 @@ import type { SubagentProgress } from '@/store/subagents'
 export interface SeedRowModel {
   goal: string
   id: string
+  sourceId?: string
   startedAt: number
   status: 'queued' | 'running'
 }
@@ -27,6 +28,7 @@ export function seedRowModels(
   const models: SeedRowModel[] = seedTasks.slice(0, seedCount).map(task => ({
     goal: task.goal,
     id: `roster-subagent:${task.id}`,
+    sourceId: task.id,
     startedAt: task.startedAt,
     status: task.status === 'queued' ? 'queued' : 'running'
   }))
@@ -48,10 +50,7 @@ export function seedRowModels(
  * own session id. Without that identity, adding a placeholder would create an
  * unopenable row and inflate the roster count.
  */
-export function hydratedSeedRows(
-  seedCount: number,
-  seedTasks: readonly SubagentPopoverTask[]
-): HydratedSeedRow[] {
+export function hydratedSeedRows(seedCount: number, seedTasks: readonly SubagentPopoverTask[]): HydratedSeedRow[] {
   return seedTasks.slice(0, seedCount).flatMap(task => {
     if (!task.sessionId) {
       return []
@@ -86,6 +85,7 @@ export function hydratedSeedRows(
 export interface SubagentSectionProjection {
   canOpenPanel: boolean
   count: number
+  delegateOnlyRows: DelegateRow[]
   hasLive: boolean
   live: SubagentProgress[]
   panelRows: DelegateRow[]
@@ -110,15 +110,9 @@ export function buildSubagentSectionProjection({
   showRoster: boolean
 }): SubagentSectionProjection {
   const live = items.filter(item => item.status === 'running' || item.status === 'queued')
-  const seeds = !showRoster && live.length === 0 && seedCount > 0
-    ? seedRowModels(sessionId, seedCount, seedTasks)
-    : []
+  const seeds = !showRoster && live.length === 0 && seedCount > 0 ? seedRowModels(sessionId, seedCount, seedTasks) : []
   const hydratedSeeds = hydratedSeedRows(seedCount, seedTasks)
-  const mergePanelRows = (
-    existing: DelegateRow,
-    incoming: DelegateRow,
-    preserveStatus = false
-  ): DelegateRow => {
+  const mergePanelRows = (existing: DelegateRow, incoming: DelegateRow, preserveStatus = false): DelegateRow => {
     const identity = mergeDelegateRowIdentity(existing, incoming)
 
     return {
@@ -146,6 +140,8 @@ export function buildSubagentSectionProjection({
     }
   }
 
+  const nativeIds = new Set(items.map(item => item.id))
+  const delegateOnlyRows = panelRows.filter(row => !nativeIds.has(row.id))
   const represented = new Set(panelRows.map(row => row.id))
   const existingPanelIds = new Set(represented)
   const mergedSeedIds = new Set<string>()
@@ -172,14 +168,25 @@ export function buildSubagentSectionProjection({
     availableHydratedSeeds.push(seed)
     panelRows.push(seed.delegate)
   }
-  const rosterSeeds = showRoster ? availableHydratedSeeds.map(seed => seed.display) : seeds
+  const seenSeeds = new Set(existingPanelIds)
+  const rosterSeeds =
+    showRoster || live.length > 0
+      ? availableHydratedSeeds.map(seed => seed.display)
+      : seeds.filter(seed => {
+          if (seed.sourceId && seenSeeds.has(seed.sourceId)) {
+            return false
+          }
+          if (seed.sourceId) {
+            seenSeeds.add(seed.sourceId)
+          }
+          return true
+        })
   const hasLive = live.length > 0
-  // Retained rows still need the destination picker, even if an older backend did not supply a child id.
-  const count = showRoster ? panelRows.length : live.length || seedCount || panelRows.length
+  const count = items.length + delegateOnlyRows.length + rosterSeeds.length
   const singleNativeTarget = delegateRows.length === 0 && panelRows.length === 1 ? panelRows[0] : undefined
   const canOpenPanel = Boolean(
     sessionId && panelRows.length > 0 && (!singleNativeTarget || singleNativeTarget.sessionId)
   )
 
-  return { canOpenPanel, count, hasLive, live, panelRows, rosterSeeds, singleNativeTarget }
+  return { canOpenPanel, count, delegateOnlyRows, hasLive, live, panelRows, rosterSeeds, singleNativeTarget }
 }

@@ -11,6 +11,7 @@ import {
   pruneFinishedSessionSubagents,
   reconcileSubagentSnapshot,
   subagentRouteIdentity,
+  subagentsForComposer,
   subagentsForPanel,
   upsertSubagent
 } from './subagents'
@@ -263,18 +264,22 @@ describe('subagent store', () => {
       model: 'requested-old'
     })
 
-    reconcileSubagentSnapshot('owner', [], [
-      {
-        completed_at: 1_700_000_000,
-        delegation_id: 'd1',
-        dispatched_at: 1_699_999_700,
-        error: 'boom',
-        goal: 'Audit billing',
-        status: 'error',
-        task_index: 0,
-        route: { provider: 'provider-b', model: 'model-b', reasoning_effort: 'high' }
-      }
-    ])
+    reconcileSubagentSnapshot(
+      'owner',
+      [],
+      [
+        {
+          completed_at: 1_700_000_000,
+          delegation_id: 'd1',
+          dispatched_at: 1_699_999_700,
+          error: 'boom',
+          goal: 'Audit billing',
+          status: 'error',
+          task_index: 0,
+          route: { provider: 'provider-b', model: 'model-b', reasoning_effort: 'high' }
+        }
+      ]
+    )
 
     expect(listFor('owner')).toHaveLength(1)
     expect(listFor('owner')[0]).toMatchObject({
@@ -375,7 +380,12 @@ describe('subagent store', () => {
   })
 
   it('renders a tool call as a readable label and keeps the structured arguments out of the row', () => {
-    upsertSubagent('s1', { goal: 'inspect', status: 'running', subagent_id: 'a', task_index: 0 }, true, 'subagent.start')
+    upsertSubagent(
+      's1',
+      { goal: 'inspect', status: 'running', subagent_id: 'a', task_index: 0 },
+      true,
+      'subagent.start'
+    )
     upsertSubagent(
       's1',
       {
@@ -482,6 +492,24 @@ describe('subagent store', () => {
 
     expect(ids).toEqual(['live-a', 'live-b'])
     expect(activeSubagentCount(listFor('s1'))).toBe(2)
+  })
+
+  it('bounds retained composer history across turns without reviving retired children', () => {
+    for (let index = 0; index < 105; index += 1) {
+      upsertSubagent('s1', { goal: `Task ${index}`, status: 'completed', subagent_id: `done-${index}` })
+      pruneFinishedSessionSubagents('s1')
+    }
+
+    const retained = subagentsForComposer(listFor('s1'))
+    expect(retained).toHaveLength(100)
+    expect(retained[0].id).toBe('done-5')
+    expect(retained.at(-1)?.id).toBe('done-104')
+    upsertSubagent('s1', { status: 'running', subagent_id: 'done-0' }, true, 'subagent.start')
+    expect(listFor('s1')).toEqual([])
+    expect(subagentsForComposer(listFor('s1'))).toHaveLength(100)
+
+    clearSessionSubagents('s1')
+    expect(subagentsForComposer(listFor('s1'))).toEqual([])
   })
 
   // Companion test: after prune, a late `subagent.complete` event for a

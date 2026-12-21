@@ -50,7 +50,7 @@ interface StatusSectionsOptions {
   sharedMetricsOffer: boolean
   storedSessionId: null | string
   subagentSummary: { activeCount: number; tasks: readonly SubagentPopoverTask[] } | undefined
-  subagentsBySession: Record<string, readonly SubagentProgress[]>
+  subagentRows: readonly SubagentProgress[]
   tasks: SimpleTasks
   t: Translations
   transcriptStoredId: null | string
@@ -108,10 +108,10 @@ function leadingStatusSections(options: StatusSectionsOptions): StatusSectionNod
 
   const hasControlContent = Boolean(
     controlEntry &&
-      (controlEntry.error ||
-        controlEntry.snapshot?.goal ||
-        controlEntry.snapshot?.loop ||
-        controlEntry.snapshot?.heartbeat)
+    (controlEntry.error ||
+      controlEntry.snapshot?.goal ||
+      controlEntry.snapshot?.loop ||
+      controlEntry.snapshot?.heartbeat)
   )
   if (sessionId && controlEntry && hasControlContent) {
     sections.push({
@@ -140,14 +140,13 @@ function subagentStatusSections(options: StatusSectionsOptions): StatusSectionNo
     sessionId,
     storedSessionId,
     subagentSummary,
-    subagentsBySession,
+    subagentRows,
     tasks,
     transcriptStoredId
   } = options
   const sections: StatusSectionNode[] = []
   const subagentNode = (
     <SeededSubagentSection
-      defaultCollapsed={!tasks.expanded}
       delegateRows={delegateRows}
       durableId={durableId}
       runtimeBelongsToRoute={Boolean(actionSessionId)}
@@ -159,10 +158,9 @@ function subagentStatusSections(options: StatusSectionsOptions): StatusSectionNo
   )
 
   if (
-    actionSessionId &&
     tasks.showGroup('subagent') &&
     !groups.some(group => group.type === 'subagent') &&
-    ((subagentsBySession[actionSessionId]?.length ?? 0) > 0 || delegateRows.length > 0)
+    (subagentRows.length > 0 || delegateRows.length > 0)
   ) {
     sections.push({ key: 'subagent', node: subagentNode })
   }

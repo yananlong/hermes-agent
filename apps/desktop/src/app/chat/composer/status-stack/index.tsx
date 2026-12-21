@@ -30,7 +30,7 @@ import { $previewStatusBySession, dismissPreviewArtifact } from '@/store/preview
 import { $sessionControlBySession, refreshSessionControl } from '@/store/session-control'
 import { $sessionSubagentSummaryById } from '@/store/session-subagent-summary'
 import { usePortalShell } from '@/store/shell-variant'
-import { $subagentsBySession } from '@/store/subagents'
+import { $subagentsBySession, subagentsForComposer } from '@/store/subagents'
 import { $threadScrolledUpBySession } from '@/store/thread-scroll'
 import { $retainedTodosBySession } from '@/store/todos'
 import { openSessionInNewWindow } from '@/store/windows'
@@ -50,12 +50,12 @@ import { useSubagentSnapshot } from './use-subagent-snapshot'
 // letting dead URLs pile up. File previews (a real on-disk artifact) stand alone.
 const isLocalhostPreview = (target: string): boolean => /\b(?:localhost|127\.0\.0\.1|0\.0\.0\.0)\b/i.test(target)
 
-// Goals and todos are the plan the user is following; subagents and background
-// processes are how Hermes is executing it. Simple mode shows the plan only.
+// Background processes are tucked behind a disclosure in Simple mode. The
+// subagent roster is part of the conversation and remains available in both modes.
 const GROUP_TIER: Record<StatusGroup['type'], Tiered> = {
   goal: {},
   todo: {},
-  subagent: { tier: 'advanced' },
+  subagent: {},
   background: { tier: 'advanced' }
 }
 
@@ -95,12 +95,6 @@ export function ComposerStatusStack({ onSubmit, queue, sessionId }: ComposerStat
   const location = useLocation()
   const view = useSessionView()
   const messages = useStore(view.$messages)
-  const codexActivities = useMemo(() => codexSubagentActivitiesFromMessages(messages), [messages])
-  const subagentsBySession = useStore($subagentsBySession)
-  const delegateRows = useMemo(
-    () => delegateRowsFromMessages(messages, sessionId ? (subagentsBySession[sessionId] ?? []) : []),
-    [messages, sessionId, subagentsBySession]
-  )
   const storedSessionId = useStore(view.$storedId)
   const transcriptStoredId = useStore(view.$transcriptStoredId)
   const statusTarget = durableStatusTarget(view.kind, location.pathname, storedSessionId, sessionId)
@@ -111,6 +105,17 @@ export function ComposerStatusStack({ onSubmit, queue, sessionId }: ComposerStat
   // sessions' activity, and the durable stored-id projection covers the
   // rebind gap where the route names a chat whose runtime is not bound yet.
   const { actionSessionId, items, seededSubagents } = useDurableStatusItems(sessionId, statusTarget)
+  const liveSubagents = useSessionSlice($subagentsBySession, actionSessionId)
+  const subagentRows = useMemo(() => subagentsForComposer(liveSubagents), [liveSubagents])
+  const transcriptBelongsToRoute = Boolean(actionSessionId || (durableId && transcriptStoredId === durableId))
+  const codexActivities = useMemo(
+    () => (actionSessionId ? codexSubagentActivitiesFromMessages(messages) : []),
+    [actionSessionId, messages]
+  )
+  const delegateRows = useMemo(
+    () => (transcriptBelongsToRoute ? delegateRowsFromMessages(messages, subagentRows) : []),
+    [messages, subagentRows, transcriptBelongsToRoute]
+  )
   const subagentSummary = useStoreSelector($sessionSubagentSummaryById, map => (durableId ? map[durableId] : undefined))
   const retainedTodos = useSessionSlice($retainedTodosBySession, sessionId)
   const busy = useStore(view.$busy)
@@ -225,7 +230,7 @@ export function ComposerStatusStack({ onSubmit, queue, sessionId }: ComposerStat
     sharedMetricsOffer,
     storedSessionId,
     subagentSummary,
-    subagentsBySession,
+    subagentRows,
     tasks,
     t,
     transcriptStoredId

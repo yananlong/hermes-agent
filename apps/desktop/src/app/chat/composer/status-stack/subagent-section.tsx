@@ -1,7 +1,8 @@
 import { useStore } from '@nanostores/react'
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 
 import { SubagentRow } from '@/app/agents'
+import { DelegateRowView } from '@/components/assistant-ui/tool/delegate'
 import { type DelegateRow } from '@/components/assistant-ui/tool/delegate-model'
 import { SubagentDestinationControl } from '@/components/assistant-ui/tool/subagent-destination-control'
 import { StatusSection } from '@/components/chat/status-section'
@@ -12,7 +13,7 @@ import { subagentRouteLabel } from '@/lib/subagent-route'
 import { useSessionSlice } from '@/lib/use-session-slice'
 import type { SubagentPopoverTask } from '@/store/session-subagent-summary'
 import { $subagentDestination, setSubagentDestination } from '@/store/subagent-destination'
-import { $subagentsBySession, type SubagentProgress } from '@/store/subagents'
+import { $subagentsBySession, subagentsForComposer, type SubagentProgress } from '@/store/subagents'
 
 import { SubagentControls } from './subagent-controls'
 import { buildSubagentSectionProjection, type SeedRowModel } from './subagent-section-model'
@@ -79,7 +80,8 @@ export function SubagentSection({
   storedSessionId
 }: SubagentSectionProps) {
   const { t } = useI18n()
-  const items = useSessionSlice($subagentsBySession, sessionId)
+  const liveItems = useSessionSlice($subagentsBySession, sessionId)
+  const items = useMemo(() => subagentsForComposer(liveItems), [liveItems])
   // The branch each child works on, from the conversation's checkout record (`session.worktrees`).
   // Polled here too: the coding row (and its chip) is hidden while the chat's own folder is no checkout.
   const worktrees = useSessionWorktrees(sessionId)
@@ -87,7 +89,7 @@ export function SubagentSection({
   const [drafts, setDrafts] = useState<Record<string, string>>({})
   const destination = useStore($subagentDestination)
   const showRoster = destination !== 'card'
-  const { canOpenPanel, count, hasLive, live, panelRows, rosterSeeds, singleNativeTarget } =
+  const { canOpenPanel, count, delegateOnlyRows, hasLive, live, panelRows, rosterSeeds, singleNativeTarget } =
     buildSubagentSectionProjection({ delegateRows, items, seedCount, seedTasks, sessionId, showRoster })
 
   if (count === 0) {
@@ -172,22 +174,21 @@ export function SubagentSection({
         {destination !== 'panel' && (
           <>
             <div className="max-h-[25vh] overflow-y-auto overscroll-y-auto">
-              {showRoster && items.length > 0
-                ? (
-                    <>
-                      {items.map(item =>
-                        item.status === 'running' || item.status === 'queued' ? (
-                          row(item)
-                        ) : (
-                          <SubagentRow key={item.id} node={{ ...item, children: [] }} nowMs={Date.now()} />
-                        )
-                      )}
-                      {rosterSeeds.map(seedRow)}
-                    </>
-                  )
-                : hasLive
-                  ? live.map(row)
-                  : rosterSeeds.map(seedRow)}
+              {items.map(item =>
+                item.status === 'running' || item.status === 'queued' ? (
+                  row(item)
+                ) : (
+                  <SubagentRow key={item.id} node={{ ...item, children: [] }} nowMs={Date.now()} />
+                )
+              )}
+              {delegateOnlyRows.map(item => (
+                <DelegateRowView
+                  key={item.id}
+                  owner={{ runtimeId: sessionId, storedSessionId: storedSessionId ?? null }}
+                  row={item}
+                />
+              ))}
+              {rosterSeeds.map(seedRow)}
             </div>
             {detail && sessionId && (
               <div
@@ -202,7 +203,11 @@ export function SubagentSection({
                   text={drafts[detail.id] ?? ''}
                 />
                 <LiveSubagentDetailRow detail={detail} />
-                <SubagentTranscript key={`tail:${sessionId}:${detail.id}`} sessionId={sessionId} subagentId={detail.id} />
+                <SubagentTranscript
+                  key={`tail:${sessionId}:${detail.id}`}
+                  sessionId={sessionId}
+                  subagentId={detail.id}
+                />
               </div>
             )}
           </>

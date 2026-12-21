@@ -23,6 +23,7 @@ import {
 } from '@/store/session'
 import { $sessionStates, publishSessionState } from '@/store/session-states'
 import { $unreadFinishedMarkers, noteDesktopAdmission } from '@/store/session-unread'
+import { $subagentsBySession, subagentsForComposer, upsertSubagent } from '@/store/subagents'
 import { makeSessionInfo } from '@/test/session-info'
 
 import { handleMessageStreamEvent } from './message-stream'
@@ -76,6 +77,24 @@ describe('handleMessageStreamEvent session-control integration', () => {
     expect(refreshSupportedSessionControlAfterTurn).toHaveBeenCalledTimes(1)
     expect(refreshSupportedSessionControlAfterTurn).toHaveBeenCalledWith('s1')
   })
+})
+
+it('retains completed and live child records when a new turn starts', () => {
+  $subagentsBySession.set({})
+  upsertSubagent('s1', { goal: 'Previous child', status: 'completed', subagent_id: 'done' })
+  upsertSubagent('s1', { goal: 'Background child', status: 'running', subagent_id: 'live' })
+
+  expect(handleMessageStreamEvent(context('message.start'))).toBe(true)
+  expect(subagentsForComposer($subagentsBySession.get().s1).map(row => [row.id, row.status])).toEqual([
+    ['done', 'completed'],
+    ['live', 'running']
+  ])
+
+  // Replayed live frames must not resurrect a completed child.
+  upsertSubagent('s1', { status: 'running', subagent_id: 'done' }, true, 'subagent.start')
+  expect($subagentsBySession.get().s1.map(row => row.id)).toEqual(['live'])
+  expect(subagentsForComposer($subagentsBySession.get().s1)[0].status).toBe('completed')
+  $subagentsBySession.set({})
 })
 
 describe('unread dot for a messaging turn Desktop sent', () => {

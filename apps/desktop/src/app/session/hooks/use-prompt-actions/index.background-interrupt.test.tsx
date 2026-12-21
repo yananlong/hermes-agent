@@ -7,7 +7,7 @@ import { $backgroundStatusBySession, reconcileBackgroundProcesses } from '@/stor
 import { $gateway } from '@/store/gateway'
 import { clearNotifications } from '@/store/notifications'
 import { $busy, setMessages } from '@/store/session'
-import { $subagentsBySession, upsertSubagent } from '@/store/subagents'
+import { $subagentsBySession, subagentsForComposer, upsertSubagent } from '@/store/subagents'
 
 import { actRender, Harness, type HarnessHandle, RUNTIME_SESSION_ID } from './index-test-utils'
 import { clearSingleFlightSessionResumeState } from './single-flight-resume'
@@ -103,6 +103,12 @@ describe('usePromptActions background processes: interrupt vs rewind', () => {
     await handle.cancelRun()
 
     expect(($subagentsBySession.get()[RUNTIME_SESSION_ID] ?? []).map(row => [row.id, row.status])).toEqual([
+      ['bg-review', 'running']
+    ])
+    expect(
+      subagentsForComposer($subagentsBySession.get()[RUNTIME_SESSION_ID] ?? []).map(row => [row.id, row.status])
+    ).toEqual([
+      ['done-1', 'completed'],
       ['bg-review', 'running']
     ])
 

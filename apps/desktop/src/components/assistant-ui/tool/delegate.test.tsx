@@ -32,6 +32,8 @@ import { DelegateTool } from './delegate'
 import { openNativeSubagentPanel } from './native-subagent-panel'
 import { subagentPaneId } from './subagent-panel'
 
+vi.mock('@/lib/use-enter-animation', () => ({ useEnterAnimation: () => undefined }))
+
 const SESSION = 'sess-delegate-test'
 const CHILD = 'child-transcript-session'
 const OVERVIEW = 'portal-overview'

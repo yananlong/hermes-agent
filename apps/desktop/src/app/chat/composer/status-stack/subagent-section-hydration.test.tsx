@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { PaneVisibleContext } from '@/components/pane-shell/pane-visibility'
+import { delegateRowsFromCall } from '@/components/assistant-ui/tool/delegate-model'
 import { I18nProvider } from '@/i18n'
 import type { SubagentPopoverTask } from '@/store/session-subagent-summary'
 import { $sessionWorktreesBySession } from '@/store/session-worktrees'
@@ -13,7 +14,10 @@ import { SubagentSection } from './subagent-section'
 
 const openDelegatePanel = vi.hoisted(() => vi.fn())
 const openNativePanel = vi.hoisted(() => vi.fn())
-vi.mock('@/components/assistant-ui/tool/delegate', () => ({ openDelegateSubagentPanel: openDelegatePanel }))
+vi.mock('@/components/assistant-ui/tool/delegate', async importOriginal => ({
+  ...(await importOriginal<typeof import('@/components/assistant-ui/tool/delegate')>()),
+  openDelegateSubagentPanel: openDelegatePanel
+}))
 vi.mock('@/components/assistant-ui/tool/native-subagent-panel', () => ({
   openNativeSubagentPanel: openNativePanel
 }))
@@ -57,6 +61,34 @@ afterEach(() => {
 })
 
 describe('SubagentSection partial hydration', () => {
+  it('shows result-only children alongside native history in Card mode and opens their actual transcript', () => {
+    setSubagentDestination('card')
+    const rows = delegateRowsFromCall(
+      { tasks: [{ goal: 'Result-only child' }] },
+      { results: [{ child_session_id: 'actual-child-session', status: 'ok', summary: 'Final result' }] },
+      'call-result-only'
+    )
+    render(
+      <I18nProvider configClient={null} initialLocale="en">
+        <PaneVisibleContext.Provider value={false}>
+          <SubagentSection defaultCollapsed={false} delegateRows={rows} sessionId={RUNTIME} storedSessionId="parent" />
+        </PaneVisibleContext.Provider>
+      </I18nProvider>
+    )
+
+    expect(screen.getByRole('button', { name: /2 Subagents/ })).toBeTruthy()
+    expect(screen.getByText('Stored terminal')).toBeTruthy()
+    expect(screen.getByText('Final result')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Result-only child' }))
+    expect(openNativePanel).toHaveBeenCalledWith(
+      expect.objectContaining({
+        childSessionId: 'actual-child-session',
+        owner: { runtimeId: RUNTIME, storedSessionId: 'parent' }
+      })
+    )
+    expect(screen.queryByRole('textbox')).toBeNull()
+  })
+
   it('does not count durable placeholders above the rows that are actually renderable', () => {
     renderSection(2, [
       { goal: 'Roster task one', id: 's1', startedAt: 1_000, status: 'running' },
