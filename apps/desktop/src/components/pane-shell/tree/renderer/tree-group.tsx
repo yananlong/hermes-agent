@@ -42,6 +42,7 @@ import { usePaneTabKeyboard } from '@/components/ui/pane-tab-keyboard'
 import { ContribBoundary, ContribRender } from '@/contrib/react/boundary'
 import { useContributions } from '@/contrib/react/use-contributions'
 import { useI18n } from '@/i18n'
+import { browserUiScale } from '@/lib/browser-zoom'
 import { useKeybindHint } from '@/lib/keybinds/use-keybind-hint'
 import { isBrowserOwnedTouch } from '@/lib/touch-interaction'
 import { cn } from '@/lib/utils'
@@ -1366,7 +1367,9 @@ function StripDropCaret({ groupId, stripRef }: { groupId: string; stripRef: RefO
 
   const stripRect = strip.getBoundingClientRect()
   const targetRect = target.getBoundingClientRect()
-  const x = (stack.before ? targetRect.left : targetRect.right) - stripRect.left
+  // Rects are in screen pixels; the strip's absolute-positioned caret uses layout pixels.
+  const scale = browserUiScale(strip, stripRect)
+  const x = ((stack.before ? targetRect.left : targetRect.right) - stripRect.left) / scale
 
   // A short centered tick (~60% of the tab), not a full-height wall — reads
   // as an insertion point between labels, browser-tab style.
@@ -1375,9 +1378,9 @@ function StripDropCaret({ groupId, stripRef }: { groupId: string; stripRef: RefO
       aria-hidden
       className="pointer-events-none absolute z-50 w-px -translate-x-1/2 bg-black dark:bg-white"
       style={{
-        height: targetRect.height * 0.6,
+        height: (targetRect.height * 0.6) / scale,
         left: x,
-        top: targetRect.top - stripRect.top + targetRect.height * 0.2
+        top: (targetRect.top - stripRect.top + targetRect.height * 0.2) / scale
       }}
     />
   )

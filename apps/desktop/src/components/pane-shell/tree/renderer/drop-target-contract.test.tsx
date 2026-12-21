@@ -108,8 +108,9 @@ function caretCentre(zone: string) {
   const left = Number.parseFloat(caret!.style.left)
   const top = Number.parseFloat(caret!.style.top)
   const height = Number.parseFloat(caret!.style.height)
+  const zoom = strip.currentCSSZoom ?? 1
 
-  return { x: stripRect.left + left, y: stripRect.top + top + height / 2 }
+  return { x: stripRect.left + left * zoom, y: stripRect.top + (top + height / 2) * zoom }
 }
 
 /** Press the pane's tab, cross the drag threshold inside the strip, then land on `to`. */
@@ -296,6 +297,27 @@ describe('tab-strip insertion caret geometry', () => {
     ).toEqual(expected)
   })
 
+  it.each([0.64, 1.25])('aligns the insertion caret with the tab at %sx UI scale', async zoom => {
+    mountTree(['files', 'notes', 'browser'])
+    const strip = globalThis.document.querySelector<HTMLElement>('[data-zone-tabstrip="tools"]')!
+    Object.defineProperty(strip, 'currentCSSZoom', { value: zoom })
+
+    await dragTab('files', { x: 1000, y: 20 })
+
+    expect($dropHint.get()).toMatchObject({ groupId: 'tools', stack: { before: 'browser' } })
+    const target = tab('tools', 'browser')!.getBoundingClientRect()
+    const caret = caretCentre('tools')
+    expect(caret.x).toBeCloseTo(target.left)
+    expect(caret.y).toBeCloseTo(target.top + target.height / 2)
+    const caretElement = strip.querySelector<HTMLElement>('span[aria-hidden].absolute.z-50.w-px')!
+    expect(Number.parseFloat(caretElement.style.height) * zoom).toBeCloseTo(target.height * 0.6)
+
+    fireEvent.pointerUp(window, { clientX: 1000, clientY: 20, pointerId: 1, pointerType: 'mouse' })
+    await flush()
+
+    expect(findGroup($layoutTree.get()!, 'tools')?.panes).toEqual(['notes', 'files', 'browser'])
+  })
+
   it('places an append caret after the last stationary tab when dragging the current last tab', async () => {
     mountTree(['files', 'notes', 'browser'])
 
@@ -351,13 +373,15 @@ describe('tab-strip insertion caret geometry', () => {
     ).toEqual(expected)
   })
 
-  it('publishes, paints, and commits the live slot after strip scroll without another pointer move', async () => {
+  it.each([0.64, 1, 1.25])('paints and commits a scroll-only slot change at %sx scale', async zoom => {
     mountTree(['files', 'notes', 'browser'])
+    const strip = globalThis.document.querySelector<HTMLElement>('[data-zone-tabstrip="tools"]')!
+    Object.defineProperty(strip, 'currentCSSZoom', { value: zoom })
     await dragTab('browser', { x: 1080, y: 20 })
     expect($dropHint.get()).toMatchObject({ stack: { before: null } })
 
     toolsScrollOffset = 200
-    fireEvent.scroll(globalThis.document.querySelector('[data-zone-tabstrip="tools"] [role="tablist"]')!)
+    fireEvent.scroll(strip.querySelector('[role="tablist"]')!)
     await flush()
 
     expect($dropHint.get()).toMatchObject({ stack: { before: 'notes' } })
