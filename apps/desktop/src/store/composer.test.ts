@@ -7,12 +7,15 @@ import {
   $voiceConversationStartRequest,
   addComposerAttachment,
   adoptGoneSessionDraft,
+  adoptNewSessionDraft,
   announceGoneSessionDraft,
+  announceNewSessionDraftKey,
   clearComposerTerminalSelections,
   clearSessionDraft,
   type ComposerAttachment,
   createComposerAttachmentOccurrenceId,
   createComposerAttachmentScope,
+  draftKey,
   freezeComposerTransportPayload,
   mainComposerScope,
   migrateSessionDraft,
@@ -27,6 +30,7 @@ import {
   undoRestoredDraft,
   updateComposerAttachment
 } from './composer'
+import { DRAFT_STASH_STORAGE_KEY } from './composer-draft-stash'
 
 describe('voice conversation start requests', () => {
   it('latches each request until the main composer consumes it once', () => {
@@ -262,11 +266,22 @@ describe('updateComposerAttachment', () => {
 })
 
 describe('session drafts', () => {
+  const storedText = (scope: string | null | undefined) => {
+    const stored = JSON.parse(window.localStorage.getItem(DRAFT_STASH_STORAGE_KEY) ?? '{}') as {
+      drafts?: Record<string, { text?: string | null }>
+    }
+
+    return stored.drafts?.[draftKey(scope)]?.text
+  }
+
   afterEach(() => {
-    for (const scope of ['session-a', 'session-b', null]) {
+    for (const scope of ['session-a', 'session-b', 'session-created', 'to', null]) {
       clearSessionDraft(scope)
     }
 
+    announceNewSessionDraftKey(null)
+    announceGoneSessionDraft(null)
+    $restoredDraftNotice.set(null)
     window.localStorage.clear()
   })
 
@@ -390,6 +405,196 @@ describe('session drafts', () => {
 
     clearSessionDraft(null)
     clearSessionDraft('to')
+  })
+  it('draft-presence control: migrateSessionDraft still distinguishes empty and attachments-only sources', () => {
+    stashSessionDraft('session-a', '', [])
+
+    expect(migrateSessionDraft('session-a', 'session-b')).toBe(false)
+    expect(takeSessionDraft('session-a')).toEqual({ attachments: [], text: '' })
+    expect(takeSessionDraft('session-b')).toEqual({ attachments: [], text: '' })
+
+    const sourceAttachment = attachment({ id: 'file:source-only' })
+    stashSessionDraft('session-a', '', [sourceAttachment])
+
+    expect(migrateSessionDraft('session-a', 'session-b')).toBe(true)
+    expect(takeSessionDraft('session-b')).toEqual({ attachments: [sourceAttachment], text: '' })
+    expect(takeSessionDraft('session-a')).toEqual({ attachments: [], text: '' })
+  })
+
+  it('draft-presence control: adoptGoneSessionDraft ignores a truly empty source', () => {
+    stashSessionDraft('session-a', '', [])
+    clearSessionDraft(null)
+    announceGoneSessionDraft('session-a')
+
+    expect({
+      adopted: adoptGoneSessionDraft(),
+      notice: $restoredDraftNotice.get(),
+      source: takeSessionDraft('session-a').text,
+      destination: takeSessionDraft(null).text
+    }).toEqual({ adopted: false, notice: null, source: '', destination: '' })
+  })
+
+  it('draft-presence: adoptGoneSessionDraft restores an attachments-only source', () => {
+    const sourceAttachment = attachment({ id: 'file:gone-only' })
+    stashSessionDraft('session-a', '', [sourceAttachment])
+    clearSessionDraft(null)
+    announceGoneSessionDraft('session-a')
+
+    expect({
+      adopted: adoptGoneSessionDraft(),
+      notice: $restoredDraftNotice.get(),
+      source: takeSessionDraft('session-a'),
+      destination: takeSessionDraft(null)
+    }).toEqual({
+      adopted: true,
+      notice: { fromKey: 'session-a', text: '' },
+      source: { attachments: [], text: '' },
+      destination: { attachments: [sourceAttachment], text: '' }
+    })
+  })
+
+  it.each([
+    ['newline-only', '\n'],
+    ['spaces-only', '   ']
+  ] as const)('draft-presence: migrateSessionDraft preserves a %s source', (_label, text) => {
+    stashSessionDraft('session-a', text, [])
+    const migrated = migrateSessionDraft('session-a', 'session-b')
+
+    expect({
+      migrated,
+      source: takeSessionDraft('session-a').text,
+      destination: takeSessionDraft('session-b').text,
+      storedSource: storedText('session-a'),
+      storedDestination: storedText('session-b')
+    }).toEqual({
+      migrated: true,
+      source: '',
+      destination: text,
+      storedSource: undefined,
+      storedDestination: text
+    })
+  })
+
+  it.each([
+    ['newline-only', '\n'],
+    ['spaces-only', '   ']
+  ] as const)('draft-presence: migrateSessionDraft refuses to overwrite a %s destination', (_label, text) => {
+    stashSessionDraft('session-a', 'source text', [])
+    stashSessionDraft('session-b', text, [])
+    const migrated = migrateSessionDraft('session-a', 'session-b')
+
+    expect({
+      migrated,
+      source: takeSessionDraft('session-a').text,
+      destination: takeSessionDraft('session-b').text,
+      storedSource: storedText('session-a'),
+      storedDestination: storedText('session-b')
+    }).toEqual({
+      migrated: false,
+      source: 'source text',
+      destination: text,
+      storedSource: 'source text',
+      storedDestination: text
+    })
+  })
+
+  it.each([
+    ['newline-only', '\n'],
+    ['spaces-only', '   ']
+  ] as const)('draft-presence: adoptNewSessionDraft carries a %s fresh-chat source', (_label, text) => {
+    stashSessionDraft(null, text, [])
+    announceNewSessionDraftKey('session-created')
+    const adopted = adoptNewSessionDraft('session-created')
+
+    expect({
+      adopted,
+      source: takeSessionDraft(null).text,
+      destination: takeSessionDraft('session-created').text,
+      storedSource: storedText(null),
+      storedDestination: storedText('session-created')
+    }).toEqual({
+      adopted: true,
+      source: '',
+      destination: text,
+      storedSource: undefined,
+      storedDestination: text
+    })
+  })
+
+  it.each([
+    ['newline-only', '\n'],
+    ['spaces-only', '   ']
+  ] as const)('draft-presence: adoptNewSessionDraft refuses to overwrite a %s destination', (_label, text) => {
+    stashSessionDraft(null, 'source text', [])
+    stashSessionDraft('session-created', text, [])
+    announceNewSessionDraftKey('session-created')
+    const adopted = adoptNewSessionDraft('session-created')
+
+    expect({
+      adopted,
+      source: takeSessionDraft(null).text,
+      destination: takeSessionDraft('session-created').text,
+      storedSource: storedText(null),
+      storedDestination: storedText('session-created')
+    }).toEqual({
+      adopted: true,
+      source: 'source text',
+      destination: text,
+      storedSource: 'source text',
+      storedDestination: text
+    })
+  })
+
+  it.each([
+    ['newline-only', '\n'],
+    ['spaces-only', '   ']
+  ] as const)('draft-presence: adoptGoneSessionDraft restores a %s source and notice', (_label, text) => {
+    stashSessionDraft('session-a', text, [])
+    clearSessionDraft(null)
+    announceGoneSessionDraft('session-a')
+    const adopted = adoptGoneSessionDraft()
+
+    expect({
+      adopted,
+      notice: $restoredDraftNotice.get(),
+      source: takeSessionDraft('session-a').text,
+      destination: takeSessionDraft(null).text,
+      storedSource: storedText('session-a'),
+      storedDestination: storedText(null)
+    }).toEqual({
+      adopted: true,
+      notice: { fromKey: 'session-a', text },
+      source: '',
+      destination: text,
+      storedSource: undefined,
+      storedDestination: text
+    })
+  })
+
+  it.each([
+    ['newline-only', '\n'],
+    ['spaces-only', '   ']
+  ] as const)('draft-presence: adoptGoneSessionDraft refuses to overwrite a %s fresh destination', (_label, text) => {
+    stashSessionDraft('session-a', 'source text', [])
+    stashSessionDraft(null, text, [])
+    announceGoneSessionDraft('session-a')
+    const adopted = adoptGoneSessionDraft()
+
+    expect({
+      adopted,
+      notice: $restoredDraftNotice.get(),
+      source: takeSessionDraft('session-a').text,
+      destination: takeSessionDraft(null).text,
+      storedSource: storedText('session-a'),
+      storedDestination: storedText(null)
+    }).toEqual({
+      adopted: false,
+      notice: null,
+      source: 'source text',
+      destination: text,
+      storedSource: 'source text',
+      storedDestination: text
+    })
   })
 })
 

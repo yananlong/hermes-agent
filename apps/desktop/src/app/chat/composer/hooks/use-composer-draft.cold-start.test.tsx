@@ -5,14 +5,19 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
   $freshDraftKey,
+  $restoredDraftNotice,
   adoptNewSessionDraft,
+  announceGoneSessionDraft,
   announceNewSessionDraftKey,
   clearSessionDraft,
+  draftKey,
   mainComposerScope,
   NEW_SESSION_DRAFT_KEY,
   rotateFreshDraftKey,
-  stashSessionDraft
+  stashSessionDraft,
+  takeSessionDraft
 } from '@/store/composer'
+import { DRAFT_STASH_STORAGE_KEY } from '@/store/composer-draft-stash'
 
 import { markActiveComposer, requestComposerFocus } from '../focus'
 import { caretOffsetInEditor, composerPlainText } from '../rich-editor'
@@ -30,6 +35,14 @@ vi.mock('@assistant-ui/react', () => ({
 
 /** The live main composer's editor, set by whichever EditableComposer last mounted. */
 let editor: HTMLDivElement | null = null
+
+const storedText = (scope: string | null) => {
+  const stored = JSON.parse(window.localStorage.getItem(DRAFT_STASH_STORAGE_KEY) ?? '{}') as {
+    drafts?: Record<string, { text?: string | null }>
+  }
+
+  return stored.drafts?.[draftKey(scope)]?.text
+}
 
 /** A main composer with a real contenteditable, scoped to `scope` (null = fresh chat). */
 function EditableComposer({ scope }: { scope: string | null }) {
@@ -79,12 +92,21 @@ describe('useComposerDraft — typing across the cold-start resume remount', () 
     editor = null
     mainComposerScope.clear()
 
-    for (const scope of ['session-A', 'session-B', 'session-created', NEW_SESSION_DRAFT_KEY, $freshDraftKey.get()]) {
+    for (const scope of [
+      'session-A',
+      'session-B',
+      'session-created',
+      'session-gone',
+      NEW_SESSION_DRAFT_KEY,
+      $freshDraftKey.get()
+    ]) {
       clearSessionDraft(scope)
     }
 
     // Drop any announcement a test left pending.
     adoptNewSessionDraft(null)
+    announceGoneSessionDraft(null)
+    $restoredDraftNotice.set(null)
     rotateFreshDraftKey()
   })
 
@@ -182,5 +204,56 @@ describe('useComposerDraft — typing across the cold-start resume remount', () 
     render(<EditableComposer scope="session-A" />)
 
     expect(composerPlainText(editor!)).toBe('')
+  })
+
+  it.each([
+    ['newline-only', '\n'],
+    ['spaces-only', '   ']
+  ] as const)('draft-presence: fresh-chat handoff loads a %s draft into the raw editor and v4', (_label, text) => {
+    stashSessionDraft(null, text, [])
+    announceNewSessionDraftKey('session-created')
+    render(<EditableComposer scope="session-created" />)
+
+    expect({
+      rawEditor: editor ? composerPlainText(editor) : null,
+      source: takeSessionDraft(null).text,
+      destination: takeSessionDraft('session-created').text,
+      storedDestination: storedText('session-created')
+    }).toEqual({
+      rawEditor: text,
+      source: '',
+      destination: text,
+      storedDestination: text
+    })
+  })
+
+  it.each([
+    ['newline-only', '\n'],
+    ['spaces-only', '   ']
+  ] as const)('draft-presence: gone-session recovery loads a %s draft, notice, and v4', (_label, text) => {
+    stashSessionDraft('session-gone', text, [])
+    const { rerender } = render(<EditableComposer scope="session-gone" />)
+    expect(composerPlainText(editor!)).toBe(text)
+
+    announceGoneSessionDraft('session-gone')
+    act(() => {
+      rerender(<EditableComposer scope={null} />)
+    })
+
+    expect({
+      rawEditor: editor ? composerPlainText(editor) : null,
+      notice: $restoredDraftNotice.get(),
+      source: takeSessionDraft('session-gone').text,
+      destination: takeSessionDraft(null).text,
+      storedSource: storedText('session-gone'),
+      storedDestination: storedText(null)
+    }).toEqual({
+      rawEditor: text,
+      notice: { fromKey: 'session-gone', text },
+      source: '',
+      destination: text,
+      storedSource: undefined,
+      storedDestination: text
+    })
   })
 })

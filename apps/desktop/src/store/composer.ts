@@ -609,13 +609,13 @@ export function migrateSessionDraft(fromKey: string | null | undefined, toKey: s
 
   const source = draftsBySession.get(from)
 
-  if (!source || (!source.text.trim() && source.attachments.length === 0)) {
+  if (!source || (source.text.length === 0 && source.attachments.length === 0)) {
     return false
   }
 
   const dest = draftsBySession.get(to)
 
-  if (dest && (dest.text.trim() || dest.attachments.length > 0)) {
+  if (dest && (dest.text.length > 0 || dest.attachments.length > 0)) {
     return false
   }
 
@@ -692,7 +692,7 @@ export function announceGoneSessionDraft(fromKey: string | null | undefined): vo
  * Consume the announcement when a composer enters the fresh-draft scope.
  * Moves the dead key's draft into the `__new__` bucket and publishes the
  * notice. Declines (no notice) when nothing was announced, the key holds no
- * text, or the user is already composing a new chat — never clobber what
+ * draft content, or the user is already composing a new chat — never clobber what
  * they are typing. Keyed on the announcement, not on the composer observing
  * an id → fresh transition: the composer can remount across the drop (a
  * loading route mounts no composer), so the dead scope may never have been
@@ -708,13 +708,13 @@ export function adoptGoneSessionDraft(): boolean {
 
   const source = draftsBySession.get(draftKey(announced))
 
-  if (!source?.text.trim()) {
+  if (!source || (source.text.length === 0 && source.attachments.length === 0)) {
     return false
   }
 
   const dest = draftsBySession.get(freshDraftScope())
 
-  if (dest && (dest.text.trim() || dest.attachments.length > 0)) {
+  if (dest && (dest.text.length > 0 || dest.attachments.length > 0)) {
     return false
   }
 

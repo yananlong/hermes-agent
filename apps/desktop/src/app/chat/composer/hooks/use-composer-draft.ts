@@ -834,7 +834,7 @@ export function useComposerDraft({
         // and the send stays journaled for a later load.
         if (
           draftScopeRef.current !== activeQueueSessionKey ||
-          syncDraftFromEditor().trim() ||
+          syncDraftFromEditor().length > 0 ||
           attachmentScope.$attachments.get().length > 0
         ) {
           return false
@@ -883,7 +883,7 @@ export function useComposerDraft({
       }
     })
 
-    if (!text.trim() && attachments.length === 0) {
+    if (text.length === 0 && attachments.length === 0) {
       // A send its page never finished (the window closed or reloaded mid-send) is this draft.
       void restoreInterruptedSend(activeQueueSessionKey, interruptedSend)
     }
