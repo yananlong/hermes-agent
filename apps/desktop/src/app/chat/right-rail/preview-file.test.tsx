@@ -1,10 +1,13 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { setApiRequestConnection, setApiRequestProfile, setSessionOwnerResolver } from '@/api/client'
+import type { HermesApiRequest, HermesConnection } from '@/global'
 import { setAlwaysExternalLinks } from '@/store/external-links'
 import { $previewTabs } from '@/store/preview'
+import { $connection } from '@/store/session'
 
-import { MarkdownPreview } from './preview-file'
+import { LocalFilePreview, MarkdownPreview } from './preview-file'
 
 // Behavior tests for the .md file preview renderer: input markdown goes
 // through normalizeFilePreviewMath -> Streamdown (+ KaTeX math plugin) and must
@@ -115,5 +118,117 @@ describe('MarkdownPreview', () => {
 
     expect(container.querySelector('a[href^="javascript:"]')).toBeNull()
     expect($previewTabs.get()).toEqual([])
+  })
+})
+
+// Regression for audit finding F6: a direct sandbox-alias text preview (e.g.
+// sandbox:/mnt/data/notes.md) reads through the owner-aware route, but no
+// owner-aware sandbox WRITE route exists — writeDesktopFileText fails closed
+// on the raw alias. The preview must therefore be read-only: Edit/Save is not
+// offered. The guard is the shared hasSandboxPreviewScheme check at the
+// canEdit decision, so ordinary local/remote files keep their editing controls
+// (control case below; full edit flows live in preview-file-rename-save.test.tsx
+// and preview-file-save-scope.test.tsx).
+describe('LocalFilePreview sandbox-alias edit gating', () => {
+  const reads: string[] = []
+
+  beforeEach(() => {
+    reads.length = 0
+
+    const files: Record<string, string> = {
+      '/mnt/data/notes.md': '# Sandbox note\n\nsandbox note body',
+      '/workspace/notes.md': '# Workspace note\n\nworkspace note body'
+    }
+
+    vi.stubGlobal('hermesDesktop', {
+      api: async (request: HermesApiRequest) => {
+        if (request.path.startsWith('/api/fs/read-text?')) {
+          const url = new URL(request.path, 'http://localhost')
+          const path = url.searchParams.get('path') || ''
+          const sessionId = url.searchParams.get('session_id')
+
+          reads.push(sessionId ? `${path} (session ${sessionId})` : path)
+
+          const text = files[path]
+
+          if (text === undefined) {
+            throw new Error(`404: Path not found: ${path}`)
+          }
+
+          return { binary: false, path, text, truncated: false }
+        }
+
+        if (request.path.startsWith('/api/fs/git-root?')) {
+          return { root: null }
+        }
+
+        throw new Error(`Unexpected request: ${request.path}`)
+      }
+    })
+
+    const connection = { connectionId: 'gateway-a', mode: 'remote', profile: 'default' } as HermesConnection
+
+    $connection.set(connection)
+    setApiRequestConnection(connection.connectionId ?? null)
+    setApiRequestProfile(connection.profile ?? null)
+    setSessionOwnerResolver(id => (id === 'sess-sandbox' ? { connectionId: 'gateway-a', profile: 'default' } : null))
+  })
+
+  afterEach(() => {
+    cleanup()
+    vi.unstubAllGlobals()
+    setSessionOwnerResolver(null)
+    $connection.set(null)
+    setApiRequestConnection(null)
+    setApiRequestProfile(null)
+  })
+
+  it('offers no Edit action for a direct sandbox-alias text preview read through the owner-aware route', async () => {
+    render(
+      <LocalFilePreview
+        reloadKey={0}
+        sessionId="sess-sandbox"
+        target={{
+          kind: 'file',
+          label: 'notes.md',
+          language: 'markdown',
+          path: 'sandbox:/mnt/data/notes.md',
+          previewKind: 'text',
+          source: 'sandbox:/mnt/data/notes.md',
+          transient: true,
+          url: 'sandbox:/mnt/data/notes.md'
+        }}
+      />
+    )
+
+    // The read side of the finding is intact: the owner-aware route resolves
+    // the alias to the agent-host path and names the owning session.
+    await screen.findByText('sandbox note body')
+    expect(reads).toEqual(['/mnt/data/notes.md (session sess-sandbox)'])
+
+    // Read-only: with no Edit action, Save (which would fail closed on the raw
+    // alias) is unreachable.
+    expect(screen.queryByRole('button', { name: 'Edit' })).toBeNull()
+  })
+
+  it('still offers Edit for an ordinary remote file preview (control)', async () => {
+    render(
+      <LocalFilePreview
+        reloadKey={0}
+        target={{
+          kind: 'file',
+          label: 'notes.md',
+          language: 'markdown',
+          path: '/workspace/notes.md',
+          previewKind: 'text',
+          source: '/workspace/notes.md',
+          url: 'file:///workspace/notes.md'
+        }}
+      />
+    )
+
+    await screen.findByText('workspace note body')
+    expect(reads).toEqual(['/workspace/notes.md'])
+    expect(screen.getByRole('button', { name: 'Edit' })).toBeTruthy()
   })
 })

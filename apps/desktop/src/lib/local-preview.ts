@@ -5,10 +5,13 @@ import {
   type DesktopFsSessionScope,
   isDesktopFsRemoteMode,
   readDesktopFileDataUrl,
-  readDesktopFileText
+  readDesktopFileText,
+  resolveSandboxPreview,
+  scopeReadsThisMachine
 } from '@/lib/desktop-fs'
 import { isWindowsAbsolutePath } from '@/lib/path-compare'
 import { classifyLocalPreviewFile, fileBasename } from '@/lib/preview-file-target'
+import { hasSandboxPreviewScheme, strictSandboxPreviewAlias } from '@/lib/preview-targets'
 import type { PreviewTarget } from '@/store/preview'
 
 // Mirrors `_FS_HTML_DATA_URL_MAX_BYTES` in the backend filesystem endpoint (supports large HTML artifacts with embedded images).
@@ -819,6 +822,23 @@ export function sanitizeRemoteHtml(html: string): string {
   return `<!doctype html>${root.outerHTML}`
 }
 
+function sandboxPreviewTarget(raw: string, resolvedPath: string): PreviewTarget {
+  const classified = classifyLocalPreviewFile(resolvedPath)
+
+  return {
+    kind: 'file',
+    label: classified.label,
+    language: classified.language,
+    // Keep the alias as the file identity. desktop-fs resolves it only at
+    // the owner-checked read boundary, including later preview refreshes.
+    path: raw,
+    previewKind: classified.previewKind,
+    source: raw,
+    transient: true,
+    url: raw
+  }
+}
+
 export async function openPreviewTargetInBrowser(target: PreviewTarget): Promise<void> {
   const bridge = window.hermesDesktop
 
@@ -829,7 +849,7 @@ export async function openPreviewTargetInBrowser(target: PreviewTarget): Promise
   const dataUrl = target.dataUrl && validatedRemoteHtmlDataUrl(target.dataUrl)
 
   if (!dataUrl) {
-    if (target.transient) {
+    if (target.transient || hasSandboxPreviewScheme(target.source)) {
       throw new Error('Remote HTML preview could not be loaded')
     }
 
@@ -854,9 +874,13 @@ export async function openPreviewTargetInBrowser(target: PreviewTarget): Promise
 }
 
 export function localPreviewTarget(rawTarget: string, cwd?: string | null): PreviewTarget | null {
+  const sandboxLike = hasSandboxPreviewScheme(rawTarget)
   const raw = rawTarget.trim().replace(/^`|`$/g, '')
 
-  if (!raw) {
+  if (!raw || sandboxLike || hasSandboxPreviewScheme(raw)) {
+    // Sandbox aliases require an owner-aware resolution in
+    // normalizeOrLocalPreviewTarget; never let another caller cwd-join or
+    // read them on this machine accidentally.
     return null
   }
 
@@ -904,9 +928,12 @@ export async function prepareRemoteHtmlTarget(
   }
 }
 
-async function enrichPreviewTarget(target: PreviewTarget | null, scope?: DesktopFsSessionScope): Promise<PreviewTarget | null> {
+async function enrichPreviewTarget(
+  target: PreviewTarget | null,
+  scope?: DesktopFsSessionScope
+): Promise<PreviewTarget | null> {
   if (
-    !isDesktopFsRemoteMode() ||
+    scopeReadsThisMachine(scope) ||
     !target ||
     target.kind !== 'file' ||
     target.previewKind === 'image' ||
@@ -940,6 +967,29 @@ export async function normalizeOrLocalPreviewTarget(
   cwd?: string | null,
   scope?: DesktopFsSessionScope
 ): Promise<PreviewTarget | null> {
+  const sandboxLike = hasSandboxPreviewScheme(rawTarget)
+  const raw = rawTarget.trim().replace(/^`|`$/g, '')
+
+  if (sandboxLike || hasSandboxPreviewScheme(raw)) {
+    // Detect on the raw spelling before trim/backtick removal can select an
+    // ordinary route. Only the strict canonical alias may reach owner resolution.
+    const alias = strictSandboxPreviewAlias(rawTarget)
+
+    if (!alias) {
+      return null
+    }
+
+    const resolved = resolveSandboxPreview(alias, scope)
+
+    // No local normalization, cwd join, or sessionless fallback is allowed for
+    // an agent-host alias. Invalid and unknown-owner targets fail closed. Drop
+    // any caller-supplied owner before enrichment and keep the atomic trimmed
+    // session so locality checks and reads resolve the same independent owner.
+    return resolved
+      ? enrichPreviewTarget(sandboxPreviewTarget(alias, resolved.path), { sessionId: resolved.sessionId })
+      : null
+  }
+
   try {
     const normalized = await window.hermesDesktop?.normalizePreviewTarget?.(rawTarget, cwd || undefined)
 

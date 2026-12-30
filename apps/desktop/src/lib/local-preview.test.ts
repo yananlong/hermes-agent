@@ -7,6 +7,8 @@ const { readDesktopFileDataUrl } = vi.hoisted(() => ({ readDesktopFileDataUrl: v
 
 vi.mock('@/lib/desktop-fs', () => ({
   isDesktopFsRemoteMode: () => true,
+  resolveSandboxPreview: vi.fn(),
+  scopeReadsThisMachine: () => false,
   readDesktopFileDataUrl,
   readDesktopFileText: vi.fn()
 }))
@@ -463,6 +465,45 @@ describe('remote HTML previews', () => {
 })
 
 describe('preview path resolution', () => {
+  it('does not cwd-join or classify a sandbox alias without an owner-aware resolver', () => {
+    expect(localPreviewTarget('sandbox:/mnt/data/eci-preview.html', '/unrelated/cwd')).toBeNull()
+  })
+
+  it.each([
+    ['embedded tab', 'sand\tbox:/mnt/data/notes.txt'],
+    ['embedded newline', 'sand\nbox:/mnt/data/notes.txt'],
+    ['embedded null', 'sand\0box:/mnt/data/notes.txt'],
+    ['ordinary space inside the scheme', 'sand box:/mnt/data/notes.txt'],
+    ['ordinary space before the colon', 'sandbox :/mnt/data/notes.txt']
+  ])('does not cwd-join an obfuscated sandbox alias with %s', (_label, target) => {
+    expect(localPreviewTarget(target, '/unrelated/cwd')).toBeNull()
+  })
+
+  it.each([
+    ['repeated leading backticks', '\x60\x60sandbox:/../../../etc/passwd'],
+    ['repeated paired backticks', '\x60\x60sandbox:/mnt/data/notes.txt\x60\x60'],
+    ['unpaired leading backtick', '\x60sandbox:/mnt/data/notes.txt'],
+    ['unpaired trailing backtick', 'sandbox:/mnt/data/notes.txt\x60'],
+    ['embedded scheme backtick', 'sand\x60box:/mnt/data/notes.txt'],
+    ['embedded path backtick', 'sandbox:/mnt/data/\x60notes.txt'],
+    ['control-laundered pair', '\x60\nsandbox:/mnt/data/notes.txt\x60']
+  ])('rejects local backtick laundering: %s', (_label, target) => {
+    expect(localPreviewTarget(target, '/home/user')).toBeNull()
+  })
+
+  it('keeps ordinary non-sandbox backtick path behavior', () => {
+    expect(localPreviewTarget('\x60notes.txt\x60', '/repo')?.path).toBe('/repo/notes.txt')
+    expect(localPreviewTarget('\x60\x60notes.txt', '/repo')?.path).toBe('/repo/\x60notes.txt')
+  })
+
+  it('keeps ordinary non-scheme paths containing tabs and spaces', () => {
+    expect(localPreviewTarget('/tmp/report\tfinal draft.txt', '/unrelated/cwd')?.path).toBe(
+      '/tmp/report\tfinal draft.txt'
+    )
+    expect(localPreviewTarget('sand\tbox', '/repo')?.path).toBe('/repo/sand\tbox')
+    expect(localPreviewTarget('sand box', '/repo')?.path).toBe('/repo/sand box')
+  })
+
   // Drive and UNC URLs read back as native Windows paths, so a UNC target
   // keeps its host when re-serialized instead of becoming `file:////server/...`.
   it.each([

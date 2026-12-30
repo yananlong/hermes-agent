@@ -77,4 +77,46 @@ describe('MarkdownLink filesystem hrefs', () => {
     expect(screen.queryByRole('button', { name: 'Open preview' })).toBeNull()
     expect(document.querySelector('a[href="#section-2"]')).not.toBeNull()
   })
+
+  it.each([
+    ['plain', '[Updated HTML preview](sandbox:/mnt/data/eci-preview.html)'],
+    ['strong', '**[Updated HTML preview](sandbox:/mnt/data/eci-preview.html)**'],
+    ['heading', '### [Updated HTML preview](sandbox:/mnt/data/eci-preview.html)'],
+    ['titled', '[Updated HTML preview](sandbox:/mnt/data/eci-preview.html "Preview")']
+  ])('routes a %s sandbox link through one preview attachment', async (_kind, text) => {
+    const { container } = render(<MarkdownTextContent isRunning={false} text={text} />)
+
+    await screen.findByText('eci-preview.html')
+    expect(screen.getAllByRole('button', { name: 'Open preview' })).toHaveLength(1)
+    expect(container.textContent).not.toContain('[blocked]')
+    expect(container.querySelector('[title="sandbox:/mnt/data/eci-preview.html"]')).not.toBeNull()
+    expect(container.querySelector('a[href^="sandbox:"]')).toBeNull()
+  })
+
+  it('does not turn raw HTML sandbox URLs into automatic preview reads', async () => {
+    const { container } = render(
+      <MarkdownTextContent
+        isRunning={false}
+        text={
+          '<a href="sandbox:/mnt/data/eci-preview.html">Raw sandbox</a> <img src="sandbox:/mnt/data/eci-preview.html" />'
+        }
+      />
+    )
+
+    await screen.findByText(/Raw sandbox/)
+    expect(screen.queryByRole('button', { name: 'Open preview' })).toBeNull()
+    expect(container.querySelector('a[href^="sandbox:"], img[src^="sandbox:"]')).toBeNull()
+  })
+
+  it('leaves an unsafe sandbox target out of the preview pipeline', () => {
+    const { container } = render(
+      <MarkdownTextContent
+        isRunning={false}
+        text={'[Unsafe](sandbox:/mnt/data/../../etc/passwd) and [Relative](sandbox:relative)'}
+      />
+    )
+
+    expect(screen.queryByRole('button', { name: 'Open preview' })).toBeNull()
+    expect(container.querySelector('a[href^="sandbox:"]')).toBeNull()
+  })
 })

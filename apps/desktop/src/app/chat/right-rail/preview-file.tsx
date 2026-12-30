@@ -47,7 +47,7 @@ import {
   remarkPreviewFileLinks,
   scrollPreviewHeading
 } from '@/lib/preview-markdown-links'
-import { previewTargetFromMarkdownHref } from '@/lib/preview-targets'
+import { hasSandboxPreviewScheme, previewTargetFromMarkdownHref } from '@/lib/preview-targets'
 import { cn } from '@/lib/utils'
 import { getFileRenameSeq, wasFilePathRenamedSince, withFileSaveLock } from '@/store/file-actions'
 import {
@@ -1187,7 +1187,11 @@ export function LocalFilePreview({ autoReloadKey = 0, initialSource = false, onC
     return () => URL.revokeObjectURL(objectUrl)
   }, [isPdf, state.dataUrl])
 
-  const canEdit = canEditTextPreview(isText, isImage, blockedByTarget, state)
+  // A direct sandbox-alias preview is read-only: the alias reads through the
+  // owner-aware route, but no owner-aware sandbox write route exists
+  // (writeDesktopFileText fails closed on the raw alias), so Edit/Save is
+  // never offered for it. Ordinary local/remote files are unaffected.
+  const canEdit = !hasSandboxPreviewScheme(filePath) && canEditTextPreview(isText, isImage, blockedByTarget, state)
 
   // Per-keystroke: update the draft ref (no render) and only set `dirty` when it
   // actually changes — React bails on an identical value, so a long typing run

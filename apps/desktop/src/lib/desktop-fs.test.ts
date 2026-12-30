@@ -302,6 +302,204 @@ describe('desktop filesystem facade', () => {
     }
   })
 
+  it('resolves sandbox reads at the facade and refuses local or sessionless aliases', async () => {
+    const target = 'sandbox:/mnt/data/eci-preview.html'
+    const resolved = '/mnt/data/eci-preview.html'
+    $connection.set({ mode: 'local', profile: 'default' } as never)
+    setApiRequestConnection('local')
+    setSessionOwnerResolver(id => (id === 'remote-chat' ? { connectionId: 'box-b', profile: 'ops' } : null))
+
+    try {
+      await expect(readDesktopFileDataUrl(target, { sessionId: 'remote-chat' })).resolves.toBe(
+        'data:text/plain;base64,cmVtb3Rl'
+      )
+      await expect(readDesktopFileText(target, { sessionId: 'remote-chat' })).resolves.toMatchObject({ text: 'remote' })
+      expect(api).toHaveBeenCalledWith({
+        connectionId: 'box-b',
+        path: `/api/fs/read-data-url?path=${encodeURIComponent(resolved)}&session_id=remote-chat`,
+        profile: 'ops'
+      })
+      expect(api).toHaveBeenCalledWith({
+        connectionId: 'box-b',
+        path: `/api/fs/read-text?path=${encodeURIComponent(resolved)}&session_id=remote-chat`,
+        profile: 'ops'
+      })
+      expect(readFileDataUrl).not.toHaveBeenCalled()
+      expect(readFileText).not.toHaveBeenCalled()
+
+      api.mockClear()
+      await expect(readDesktopFileDataUrl(target, { sessionId: 'local-chat' })).rejects.toThrow('remote owning session')
+      await expect(readDesktopFileDataUrl(target)).rejects.toThrow('remote owning session')
+      await expect(desktopGitRoot(target)).rejects.toThrow('owner-aware preview resolution')
+      expect(api).not.toHaveBeenCalled()
+      expect(readFileDataUrl).not.toHaveBeenCalled()
+      expect(gitRoot).not.toHaveBeenCalled()
+    } finally {
+      setSessionOwnerResolver(null)
+    }
+  })
+
+  it.each([
+    ['leading newline', '\nsandbox:/mnt/data/notes.txt'],
+    ['trailing newline', 'sandbox:/mnt/data/notes.txt\n'],
+    ['leading tab', '\tsandbox:/mnt/data/notes.txt'],
+    ['trailing carriage return', 'sandbox:/mnt/data/notes.txt\r'],
+    ['leading null', '\u0000sandbox:/mnt/data/notes.txt'],
+    ['trailing delete', 'sandbox:/mnt/data/notes.txt\u007f'],
+    ['embedded tab', 'sand\tbox:/mnt/data/notes.txt'],
+    ['embedded newline', 'sand\nbox:/mnt/data/notes.txt'],
+    ['embedded null', 'sand\0box:/mnt/data/notes.txt'],
+    ['ordinary space inside the scheme', 'sand box:/mnt/data/notes.txt'],
+    ['ordinary space before the colon', 'sandbox :/mnt/data/notes.txt'],
+    ['backtick/control-laundered pair', '\x60\nsandbox:/mnt/data/notes.txt\x60'],
+    ['repeated leading backticks', '\x60\x60sandbox:/../../../etc/passwd'],
+    ['unpaired leading backtick', '\x60sandbox:/mnt/data/notes.txt'],
+    ['unpaired trailing backtick', 'sandbox:/mnt/data/notes.txt\x60'],
+    ['embedded scheme backtick', 'sand\x60box:/mnt/data/notes.txt'],
+    ['embedded path backtick', 'sandbox:/mnt/data/\x60notes.txt']
+  ])('rejects %s for both sandbox reads with zero API or native calls', async (_label, target) => {
+    $connection.set({ mode: 'local', profile: 'default' } as never)
+    setApiRequestConnection('local')
+    setSessionOwnerResolver(id => (id === 'remote-chat' ? { connectionId: 'box-b', profile: 'ops' } : null))
+
+    try {
+      const results = await Promise.allSettled([
+        readDesktopFileText(target, { sessionId: 'remote-chat' }),
+        readDesktopFileDataUrl(target, { sessionId: 'remote-chat' })
+      ])
+
+      expect(results.map(result => result.status)).toEqual(['rejected', 'rejected'])
+      expect(api).not.toHaveBeenCalled()
+      expect(readFileText).not.toHaveBeenCalled()
+      expect(readFileDataUrl).not.toHaveBeenCalled()
+    } finally {
+      setSessionOwnerResolver(null)
+    }
+  })
+
+  it('rejects a backtick/control-laundered read before the ambient fs route', async () => {
+    const laundered = '\x60\nsandbox:/mnt/data/notes.txt\x60'
+    $connection.set({ connectionId: 'box-a', mode: 'remote', profile: 'default' } as never)
+    setApiRequestConnection('box-a')
+    setSessionOwnerResolver(() => null)
+
+    try {
+      const [result] = await Promise.allSettled([
+        readDesktopFileDataUrl(laundered, {
+          owner: { connectionId: 'box-a', profile: 'default' },
+          sessionId: 'unknown-chat'
+        })
+      ])
+
+      expect(api).not.toHaveBeenCalled()
+      expect(readFileDataUrl).not.toHaveBeenCalled()
+      expect(readFileText).not.toHaveBeenCalled()
+      expect(result.status).toBe('rejected')
+    } finally {
+      setSessionOwnerResolver(null)
+    }
+  })
+
+  it('keeps ordinary non-sandbox paths containing tabs and spaces on the existing fs route', async () => {
+    $connection.set({ mode: 'local', profile: 'default' } as never)
+
+    for (const target of ['/work/report\tfinal draft.txt', '/work/sand box:notes.txt']) {
+      await expect(readDesktopFileText(target)).resolves.toMatchObject({ text: 'local' })
+      await expect(readDesktopFileDataUrl(target)).resolves.toBe('data:text/plain;base64,bG9jYWw=')
+      expect(readFileText).toHaveBeenCalledWith(target)
+      expect(readFileDataUrl).toHaveBeenCalledWith(target)
+    }
+
+    expect(api).not.toHaveBeenCalled()
+  })
+
+  it('does not treat an explicit ambient owner as proof for an unknown sandbox session', async () => {
+    const target = 'sandbox:/mnt/data/eci-preview.html'
+    $connection.set({ connectionId: 'box-a', mode: 'remote', profile: 'default' } as never)
+    setApiRequestConnection('box-a')
+    setSessionOwnerResolver(() => null)
+
+    try {
+      await expect(
+        readDesktopFileDataUrl(target, {
+          owner: { connectionId: 'box-a', profile: 'default' },
+          sessionId: 'unknown-chat'
+        })
+      ).rejects.toThrow('remote owning session')
+      expect(api).not.toHaveBeenCalled()
+      expect(readFileDataUrl).not.toHaveBeenCalled()
+    } finally {
+      setSessionOwnerResolver(null)
+    }
+  })
+
+  it('uses the independently resolved profile-only sandbox owner for the actual read', async () => {
+    const target = 'sandbox:/mnt/data/eci-preview.html'
+    const resolved = '/mnt/data/eci-preview.html'
+    $connection.set({ connectionId: 'box-a', mode: 'remote', profile: 'default' } as never)
+    setApiRequestConnection('box-a')
+    setSessionOwnerResolver(id => (id === 'ambient-chat' ? { profile: 'ops' } : null))
+
+    try {
+      await expect(
+        readDesktopFileDataUrl(target, {
+          owner: { connectionId: 'box-a', profile: 'default' },
+          sessionId: 'ambient-chat'
+        })
+      ).resolves.toBe('data:text/plain;base64,cmVtb3Rl')
+      expect(api).toHaveBeenCalledWith({
+        connectionId: 'box-a',
+        path: `/api/fs/read-data-url?path=${encodeURIComponent(resolved)}&session_id=ambient-chat`,
+        profile: 'ops'
+      })
+      expect(readFileDataUrl).not.toHaveBeenCalled()
+    } finally {
+      setSessionOwnerResolver(null)
+    }
+  })
+
+  it('uses the same trimmed session and resolved owner for validation and the actual read', async () => {
+    const target = 'sandbox:/mnt/data/eci-preview.html'
+    const resolved = '/mnt/data/eci-preview.html'
+    $connection.set({ connectionId: 'box-a', mode: 'remote', profile: 'default' } as never)
+    setApiRequestConnection('box-a')
+    setSessionOwnerResolver(id => (id === 'remote-chat' ? { connectionId: 'box-b', profile: 'ops' } : null))
+
+    try {
+      await expect(readDesktopFileDataUrl(target, { sessionId: '  remote-chat  ' })).resolves.toBe(
+        'data:text/plain;base64,cmVtb3Rl'
+      )
+      expect(api).toHaveBeenCalledWith({
+        connectionId: 'box-b',
+        path: `/api/fs/read-data-url?path=${encodeURIComponent(resolved)}&session_id=remote-chat`,
+        profile: 'ops'
+      })
+      expect(readFileDataUrl).not.toHaveBeenCalled()
+    } finally {
+      setSessionOwnerResolver(null)
+    }
+  })
+
+  it('refuses an explicit local sandbox owner even when session resolution names a remote', async () => {
+    const target = 'sandbox:/mnt/data/eci-preview.html'
+    $connection.set({ connectionId: 'box-a', mode: 'remote', profile: 'default' } as never)
+    setApiRequestConnection('box-a')
+    setSessionOwnerResolver(id => (id === 'remote-chat' ? { connectionId: 'box-b', profile: 'ops' } : null))
+
+    try {
+      await expect(
+        readDesktopFileDataUrl(target, {
+          owner: { connectionId: 'local', profile: 'ops' },
+          sessionId: 'remote-chat'
+        })
+      ).rejects.toThrow('remote owning session')
+      expect(api).not.toHaveBeenCalled()
+      expect(readFileDataUrl).not.toHaveBeenCalled()
+    } finally {
+      setSessionOwnerResolver(null)
+    }
+  })
+
   it('pins remote filesystem requests to the active registry connection', async () => {
     $connection.set({ connectionId: 'mr-small', mode: 'remote', profile: 'default' } as never)
     setApiRequestConnection('mr-small')

@@ -6,6 +6,7 @@ import { TranscriptVideo } from '@/components/chat/transcript-video'
 import { useMediaPlaybackSrc } from '@/hooks/use-media-playback-src'
 import { openExternalLink } from '@/lib/external-link'
 import { downloadGatewayMediaFile, isRemoteGateway, mediaExternalUrl, mediaName } from '@/lib/media'
+import { hasSandboxPreviewScheme } from '@/lib/preview-targets'
 
 /** Open a transcript file the way the OS would: locally through the system
  *  handler, on a remote gateway by downloading it over the authenticated API. */
@@ -17,7 +18,16 @@ export function useOpenMediaFile(path: string) {
   const [openFailed, setOpenFailed] = useState(false)
 
   const open = () => {
-    if (window.hermesDesktop && isRemoteGateway()) {
+    const sandbox = hasSandboxPreviewScheme(path)
+
+    if (sandbox && !window.hermesDesktop) {
+      setOpenFailed(true)
+      return
+    }
+
+    if (window.hermesDesktop && (isRemoteGateway() || sandbox)) {
+      // Sandbox aliases always use the independently owner-checked download
+      // facade, even in a local-primary window; never derive a local file URL.
       setOpenFailed(false)
       void downloadGatewayMediaFile(path, sessionId ? { sessionId } : undefined).catch(() => setOpenFailed(true))
     } else {

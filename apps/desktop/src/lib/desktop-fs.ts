@@ -1,6 +1,6 @@
 import { LOCAL_CONNECTION_ID } from '@hermes/shared'
 
-import { getApiRequestConnection, hermesApi, sessionFileOwnerScope } from '@/api/client'
+import { connectionScoped, getApiRequestConnection, hermesApi, sessionFileOwnerScope } from '@/api/client'
 import type {
   HermesConnection,
   HermesReadDirResult,
@@ -10,6 +10,7 @@ import type {
 } from '@/global'
 import { translateNow } from '@/i18n'
 import { hostHas } from '@/lib/host-capabilities'
+import { hasSandboxPreviewScheme, sandboxPreviewPath } from '@/lib/preview-targets'
 import {
   $remoteFsRenameByKey,
   isRemoteFsRenameSupported,
@@ -126,6 +127,66 @@ function readsThisMachine(route: FsRoute): boolean {
   return !isDesktopFsRemoteMode() && (!connectionId || connectionId === LOCAL_CONNECTION_ID)
 }
 
+/** The scoped twin of `isDesktopFsRemoteMode()`: whether a session-scoped file target lives on this
+ *  machine's disk. A remote-owned session in a local-primary window keeps its files on the owning
+ *  gateway rather than on the window primary's disk. */
+export function scopeReadsThisMachine(scope?: DesktopFsSessionScope): boolean {
+  return readsThisMachine(fsRoute(scope))
+}
+
+export interface ResolvedSandboxPreview {
+  owner: { connectionId?: string; profile?: string }
+  path: string
+  sessionId: string
+}
+
+/**
+ * Resolve an agent-host sandbox alias and its owner as one atomic route.
+ * Explicit owners are routing inputs for ordinary files, but are never proof
+ * for a sandbox session: they can be ambient-derived at the call site. Only
+ * the independent session-owner resolver can authorize the alias. An explicit
+ * local pin is rejected even on a remote-primary window; a profile-only owner
+ * independently resolved for the ambient connection remains valid.
+ */
+export function resolveSandboxPreview(filePath: string, scope?: DesktopFsSessionScope): ResolvedSandboxPreview | null {
+  const path = sandboxPreviewPath(filePath)
+  const sessionId = scope?.sessionId?.trim()
+  const explicitConnectionId = scope?.owner?.connectionId?.trim()
+
+  if (!path || !sessionId || explicitConnectionId === LOCAL_CONNECTION_ID) {
+    return null
+  }
+
+  const resolvedOwner = sessionFileOwnerScope(sessionId)
+
+  if (!resolvedOwner) {
+    return null
+  }
+
+  // The independent resolver intentionally omits the ambient connection.
+  // Complete that proven owner with the same request scope hermesApi applies;
+  // this is routing, not ownership proof, and lets reads and saves share it.
+  const connectionId = resolvedOwner.connectionId || connectionScoped().connectionId
+  const owner = { ...resolvedOwner, ...(connectionId ? { connectionId } : {}) }
+
+  if (owner.connectionId?.trim() === LOCAL_CONNECTION_ID) {
+    return null
+  }
+
+  const route = fsRoute({ owner, sessionId })
+
+  if (!route.sessionId || readsThisMachine(route)) {
+    return null
+  }
+
+  return { owner: { ...route.owner }, path, sessionId: route.sessionId }
+}
+
+/** Resolve an agent-host sandbox alias only for a named remote session. */
+export function resolveSandboxPreviewPath(filePath: string, scope?: DesktopFsSessionScope): string | null {
+  return resolveSandboxPreview(filePath, scope)?.path ?? null
+}
+
 /** Canonical key for the exact filesystem backend + profile that a read, write,
  *  or rename request actually targets. Used to coordinate concurrent spot-editor
  *  saves and renames on the same host/profile while keeping genuinely distinct
@@ -161,7 +222,31 @@ export function desktopFsRequestRouteKey(options?: {
   return `remote:${connection?.remoteKind || ''}:${effectiveProfile}:${target}`
 }
 
+function assertResolvedFsPath(filePath: string): void {
+  if (hasSandboxPreviewScheme(filePath)) {
+    throw new Error('Sandbox paths require owner-aware preview resolution')
+  }
+}
+
+function resolveReadRoute(filePath: string, scope?: DesktopFsSessionScope): { path: string; route: FsRoute } {
+  if (!hasSandboxPreviewScheme(filePath)) {
+    return { path: filePath, route: fsRoute(scope) }
+  }
+
+  const resolved = resolveSandboxPreview(filePath, scope)
+
+  if (!resolved) {
+    throw new Error('Sandbox paths require a remote owning session')
+  }
+
+  // Validation and the eventual request must consume the same independently
+  // resolved owner; re-running fsRoute(scope) could reintroduce an ambient pin.
+  return { path: resolved.path, route: { owner: resolved.owner, sessionId: resolved.sessionId } }
+}
+
 function fsPath(endpoint: string, filePath: string, sessionId?: string) {
+  assertResolvedFsPath(filePath)
+
   const session = sessionId ? `&session_id=${encodeURIComponent(sessionId)}` : ''
 
   return `/api/fs/${endpoint}?path=${encodeURIComponent(filePath)}${session}`
@@ -196,6 +281,7 @@ export function desktopFsGatewayApi<T>(
   body?: Record<string, unknown>,
   options?: { timeoutMs: number }
 ): Promise<T> {
+  assertResolvedFsPath(filePath)
   const route = fsRoute(scope)
 
   if (body) {
@@ -236,6 +322,8 @@ export class DesktopFileMissingError extends Error {
 }
 
 export async function readDesktopDir(path: string, scope?: DesktopFsSessionScope): Promise<HermesReadDirResult> {
+  assertResolvedFsPath(path)
+
   if (!routesToGateway(scope)) {
     return bridge().readDir(path)
   }
@@ -248,11 +336,12 @@ export async function readDesktopFileText(
   scope?: DesktopFsSessionScope,
   options?: boolean | { full?: boolean }
 ): Promise<HermesReadFileTextResult> {
-  const route = fsRoute(scope)
+  const sandbox = hasSandboxPreviewScheme(path)
+  const { path: resolvedPath, route } = resolveReadRoute(path, scope)
   const fullHtml = options === true
   const full = fullHtml || Boolean(typeof options === 'object' && options?.full)
 
-  if (readsThisMachine(route)) {
+  if (!sandbox && readsThisMachine(route)) {
     const result = full ? await bridge().readFileText(path, { full: true }) : await bridge().readFileText(path)
 
     if (isReadFileErrorResult(result)) {
@@ -262,7 +351,7 @@ export async function readDesktopFileText(
     return result
   }
 
-  const baseUrl = fsPath('read-text', path, route.sessionId)
+  const baseUrl = fsPath('read-text', resolvedPath, route.sessionId)
   const url = fullHtml ? `${baseUrl}&full_html=true` : full ? `${baseUrl}&full=1` : baseUrl
 
   return remoteFsApi<HermesReadFileTextResult>(url, undefined, route.owner)
@@ -278,6 +367,8 @@ export async function writeDesktopFileText(
   content: string,
   scope?: DesktopFsSessionScope
 ): Promise<{ path: string }> {
+  assertResolvedFsPath(path)
+
   const desktop = bridge()
   const route = fsRoute(scope)
 
@@ -307,9 +398,10 @@ export async function createRemoteDir(path: string, scope?: DesktopFsSessionScop
 }
 
 export async function readDesktopFileDataUrl(path: string, scope?: DesktopFsSessionScope): Promise<string> {
-  const route = fsRoute(scope)
+  const sandbox = hasSandboxPreviewScheme(path)
+  const { path: resolvedPath, route } = resolveReadRoute(path, scope)
 
-  if (readsThisMachine(route)) {
+  if (!sandbox && readsThisMachine(route)) {
     const result = await bridge().readFileDataUrl(path)
 
     if (isReadFileErrorResult(result)) {
@@ -320,7 +412,7 @@ export async function readDesktopFileDataUrl(path: string, scope?: DesktopFsSess
   }
 
   const result = await remoteFsApi<string | { dataUrl?: string }>(
-    fsPath('read-data-url', path, route.sessionId),
+    fsPath('read-data-url', resolvedPath, route.sessionId),
     undefined,
     route.owner
   )
@@ -334,6 +426,8 @@ export async function readDesktopFileDataUrl(path: string, scope?: DesktopFsSess
  * project-tree paths may belong only to the gateway and fall back there.
  */
 export async function readDesktopFileDataUrlLocalFirst(path: string): Promise<string> {
+  assertResolvedFsPath(path)
+
   try {
     const local = await window.hermesDesktop?.readFileDataUrl?.(path)
 
@@ -356,6 +450,8 @@ export async function readDesktopFileDataUrlLocalFirst(path: string): Promise<st
 }
 
 export async function desktopGitRoot(path: string): Promise<string | null> {
+  assertResolvedFsPath(path)
+
   const desktop = bridge()
 
   if (!isDesktopFsRemoteMode()) {
