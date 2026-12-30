@@ -9,9 +9,21 @@ import {
 } from '@/api/client'
 import type { HermesConnection } from '@/global'
 import { translateNow } from '@/i18n'
-import { desktopFsCacheKey, type DesktopFsSessionScope, isReadFileErrorResult, readDesktopFileDataUrl } from '@/lib/desktop-fs'
+import {
+  desktopFsCacheKey,
+  type DesktopFsSessionScope,
+  isReadFileErrorResult,
+  readDesktopFileDataUrl,
+  resolveSandboxPreview
+} from '@/lib/desktop-fs'
 import { hostHas } from '@/lib/host-capabilities'
 import { LruCache } from '@/lib/lru-cache'
+import {
+  hasNestedSandboxPreviewScheme,
+  hasSandboxPreviewScheme,
+  sandboxPreviewPath,
+  strictSandboxPreviewAlias
+} from '@/lib/preview-targets'
 import { capitalize } from '@/lib/text'
 import { notify, notifyError } from '@/store/notifications'
 import { $connection } from '@/store/session'
@@ -117,6 +129,9 @@ export function mediaMarkdownHref(path: string): string {
 }
 
 const MEDIA_IMAGE_HREF_PREFIX = '#media-image:'
+// Distinct from `#media-image:` on purpose: that door stays local-filesystem
+// only, so a hand-authored `#media-image:sandbox%3A…` keeps being rejected.
+const SANDBOX_IMAGE_HREF_PREFIX = '#sandbox-image:'
 const LOCAL_FILESYSTEM_IMAGE_TARGET_RE = /^(?:\/(?!(?:[/\\]|%2f|%5c))|~\/|[a-z]:[\\/])/i
 const REMOTE_UNC_OR_MIXED_PREFIX_RE = /^(?:[\\/]{2}|[\\/](?:%2f|%5c))/i
 
@@ -185,6 +200,13 @@ export function mediaImageMarkdownHref(path: string): string {
     .replace(/\)/g, '%29')}`
 }
 
+/** Internal markdown href for an agent-host sandbox image alias. The raw
+ *  alias stays the identity here; the desktop-fs facade resolves it only at
+ *  the owner-checked read boundary, never during the rewrite. */
+export function sandboxImageMarkdownHref(path: string): string {
+  return `${SANDBOX_IMAGE_HREF_PREFIX}${encodeURIComponent(path)}`
+}
+
 /**
  * Escape only the URL-structural characters in a filesystem path so the
  * WHATWG parser (and Node's `fileURLToPath` in the main process) keeps the
@@ -242,6 +264,19 @@ async function readOwnerMediaDataUrl(path: string, via: OwnerScope, sessionId?: 
 }
 
 export async function resolveMediaDisplaySrc(path: string, owner?: OwnerScope, sessionId?: string): Promise<string> {
+  // An agent-host sandbox alias is read only through the shared owner-aware
+  // desktop-fs boundary, naming ONLY the session — never an ambient-derived
+  // owner — so an unknown session owner fails closed (no local Electron read,
+  // no sessionless or ambient API read) instead of proving a read it cannot
+  // own. The raw alias stays the identity until the facade resolves it.
+  if (hasSandboxPreviewScheme(path)) {
+    if (mediaKind(path) !== 'image') {
+      throw new Error('sandbox automatic media reads require an image')
+    }
+
+    return readDesktopFileDataUrl(path, { sessionId })
+  }
+
   if (isInlineMediaSrc(path) || !isFileMediaPath(path)) {
     return path
   }
@@ -381,6 +416,13 @@ export async function resolveMediaPlaybackSrc(path: string, owner?: OwnerScope, 
     return path
   }
 
+  // Sandbox audio/video is out of scope: the raw alias must never reach the
+  // ambient/token-bearing playback, stream or external-url paths below. Images
+  // use the owner-aware display resolver instead.
+  if (hasSandboxPreviewScheme(path) && ['audio', 'video'].includes(mediaKind(path))) {
+    throw new Error('sandbox audio/video playback is not supported')
+  }
+
   if (window.hermesDesktop && ['audio', 'video'].includes(mediaKind(path))) {
     // A Docker agent's /workspace is its session's own sandbox. The session id goes only with
     // the profile that owns it; with no known owner the clip names no session.
@@ -487,7 +529,19 @@ export function mediaPathFromMarkdownHref(href?: string): string | null {
   }
 
   try {
-    return decodeURIComponent(href.slice('#media:'.length))
+    const decoded = decodeURIComponent(href.slice('#media:'.length))
+
+    // Hand-authored sandbox images/audio/video must never reach MediaAttachment
+    // or its ambient/token-bearing automatic routes. A direct plain file keeps
+    // its explicit-click card; nested/ambiguous aliases are rejected before
+    // either automatic media or PreviewAttachment can reclassify them locally.
+    const alias = strictSandboxPreviewAlias(decoded)
+    const direct = alias !== null
+    const sandboxLike = hasNestedSandboxPreviewScheme(decoded)
+
+    // Classify a clean wrapper by its canonical alias, but preserve the
+    // original once-decoded spelling for an accepted explicit plain-file card.
+    return sandboxLike && (!direct || mediaKind(alias ?? decoded) !== 'file') ? null : decoded
   } catch {
     return null
   }
@@ -506,6 +560,33 @@ export function mediaImagePathFromMarkdownHref(href?: string): string | null {
     // remote-host file:// targets so they cannot bypass Streamdown's hardening
     // or trigger zero-click Windows SMB authentication.
     return isLocalFilesystemImageTarget(decoded) ? decoded.trim() : null
+  } catch {
+    return null
+  }
+}
+
+/** Decode an internal sandbox-image href back to its original once-decoded
+ *  alias. Only a strictly validated single-rooted POSIX sandbox target whose
+ *  canonical alias has image media kind is accepted; anything else — including
+ *  hand-authored unsafe, non-image, or non-sandbox targets — is rejected so it
+ *  cannot reach the media pipeline. Sandbox audio/video stays out of scope:
+ *  it must not be routed through ambient/token-bearing playback or external URLs. */
+export function sandboxImagePathFromMarkdownHref(href?: string): string | null {
+  if (!href?.startsWith(SANDBOX_IMAGE_HREF_PREFIX)) {
+    return null
+  }
+
+  try {
+    const decoded = decodeURIComponent(href.slice(SANDBOX_IMAGE_HREF_PREFIX.length))
+    const alias = strictSandboxPreviewAlias(decoded)
+
+    if (!alias) {
+      return null
+    }
+
+    // Validate the original spelling through the strict helper first; never
+    // pre-trim it, since JS trim() could erase ambiguous Unicode whitespace.
+    return sandboxPreviewPath(alias) && mediaKind(alias) === 'image' ? decoded : null
   } catch {
     return null
   }
@@ -598,23 +679,48 @@ export async function downloadGatewayMediaFile(
   }
 
   const conn = $connection.get()
-  // A session id travels with the profile that owns the session: the gateway looks it up there.
-  // A pinned owner or profile is the caller's answer; an unknown owner keeps the window's profile.
-  const session = origin.sessionId && !origin.owner && !origin.profile ? sessionFileOwnerScope(origin.sessionId) : null
+  const sandbox = hasSandboxPreviewScheme(path)
+  // Ordinary files keep their pinned/ambient routing. Sandbox aliases instead
+  // use the atomic, independently resolved owner below.
+  const session =
+    !sandbox && origin.sessionId && !origin.owner && !origin.profile ? sessionFileOwnerScope(origin.sessionId) : null
+  // This explicit owner is checked for a local pin, never accepted as sandbox
+  // ownership proof: it may have been synthesized from the ambient window.
+  const sandboxOwner = origin.owner
+    ? {
+        connectionId: origin.owner.connectionId ?? undefined,
+        profile: origin.owner.profile ?? undefined
+      }
+    : origin.profile
+      ? { profile: origin.profile }
+      : undefined
+  const sandboxResolution = sandbox
+    ? resolveSandboxPreview(path, { sessionId: origin.sessionId, owner: sandboxOwner })
+    : null
 
-  const owner = origin.owner ?? {
-    connectionId: session?.connectionId || conn?.connectionId,
-    profile: session?.profile ?? origin.profile ?? conn?.profile
+  if (sandbox && !sandboxResolution) {
+    throw new Error('Sandbox download requires a remote owning session')
   }
+
+  // The atomic sandbox route already includes the API request connection for
+  // a profile-only owner. Never reconstruct that route from the window.
+  const owner = sandboxResolution
+    ? { ...sandboxResolution.owner }
+    : (origin.owner ?? {
+        connectionId: session?.connectionId || conn?.connectionId,
+        profile: session?.profile ?? origin.profile ?? conn?.profile
+      })
+  const resolvedPath = sandboxResolution?.path ?? path
+  const sessionId = sandboxResolution?.sessionId ?? origin.sessionId
 
   return window.hermesDesktop.saveGatewayFile({
     ...(owner.connectionId ? { connectionId: owner.connectionId } : {}),
-    path,
+    path: resolvedPath,
     ...(owner.profile ? { profile: owner.profile } : {}),
-    ...(origin.sessionId ? { sessionId: origin.sessionId } : {}),
+    ...(sessionId ? { sessionId } : {}),
     suggestedName:
       origin.suggestedName ||
-      mediaName(path).replace(/(?:%[0-9a-f]{2})+/gi, encoded => {
+      mediaName(resolvedPath).replace(/(?:%[0-9a-f]{2})+/gi, encoded => {
         try {
           return decodeURIComponent(encoded)
         } catch {

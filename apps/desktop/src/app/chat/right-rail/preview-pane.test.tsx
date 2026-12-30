@@ -92,6 +92,87 @@ describe('PreviewPane console state', () => {
     expect(onPreviewFileChanged).not.toHaveBeenCalled()
   })
 
+  // F2: a sandbox: alias target keeps the raw alias as its path/source/url
+  // identity (local-preview's sandboxPreviewTarget). In a local-primary window
+  // hostHas('serverBackedPreviewWatch') is false, so the watch hook would hand
+  // the raw alias straight to the native watch sink's local stat/cwd
+  // normalization, with no owner/session. The hook boundary must fail closed:
+  // no native or server-backed watch and no change subscription for a sandbox
+  // alias target.
+  it('installs no native or server-backed file watch for a sandbox alias target in a local-primary window', async () => {
+    const watchPreviewFile = vi.fn(async () => ({ id: 'watch-sandbox', path: 'sandbox:/tmp/notes.txt' }))
+    const onPreviewFileChanged = vi.fn(() => vi.fn())
+    $connection.set({ mode: 'local' } as never)
+    vi.stubGlobal('window', {
+      ...window,
+      hermesDesktop: {
+        onPreviewFileChanged,
+        readFileText: vi.fn(async () => {
+          throw new Error('Sandbox paths require a remote owning session')
+        }),
+        watchPreviewFile
+      }
+    })
+
+    await act(async () => {
+      render(
+        <PreviewPane
+          target={{
+            kind: 'file',
+            label: 'notes.txt',
+            path: 'sandbox:/tmp/notes.txt',
+            previewKind: 'text',
+            source: 'sandbox:/tmp/notes.txt',
+            transient: true,
+            url: 'sandbox:/tmp/notes.txt'
+          }}
+        />
+      )
+    })
+
+    expect(watchPreviewFile).not.toHaveBeenCalled()
+    expect(onPreviewFileChanged).not.toHaveBeenCalled()
+  })
+
+  // The sandbox-alias guard must stay narrow: an ordinary local file target in
+  // the same local-primary window still installs its native watch.
+  it('keeps watching an ordinary local file target in a local-primary window', async () => {
+    const watchPreviewFile = vi.fn(async () => ({ id: 'watch-local', path: '/tmp/notes.txt' }))
+    const onPreviewFileChanged = vi.fn(() => vi.fn())
+    $connection.set({ mode: 'local' } as never)
+    // Stub only the bridge, not `window` itself: a successful text read mounts
+    // the editor surface, which needs the real window's event methods.
+    vi.stubGlobal('hermesDesktop', {
+      onPreviewFileChanged,
+      readFileText: vi.fn(async () => ({ byteSize: 5, path: '/tmp/notes.txt', text: 'hello' })),
+      watchPreviewFile
+    })
+
+    let rendered!: ReturnType<typeof render>
+    await act(async () => {
+      rendered = render(
+        <PreviewPane
+          target={{
+            kind: 'file',
+            label: 'notes.txt',
+            path: '/tmp/notes.txt',
+            previewKind: 'text',
+            source: '/tmp/notes.txt',
+            url: 'file:///tmp/notes.txt'
+          }}
+        />
+      )
+    })
+
+    // Let the successful read finish rendering inside the test so no suspended
+    // work leaks past the test boundary.
+    await waitFor(() => expect(rendered.container.textContent).toContain('hello'))
+    await waitFor(() => expect(watchPreviewFile).toHaveBeenCalledWith('file:///tmp/notes.txt'))
+    expect(onPreviewFileChanged).toHaveBeenCalled()
+
+    rendered.unmount()
+  })
+
   // The console lives in the TAB's store (the toggles sit on the tab, not in the
   // titlebar), so a streamed log has to land in the store keyed by tabId — that
   // is what both the panel in the pane and the button on the tab read.

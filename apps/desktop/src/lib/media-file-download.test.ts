@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { setApiRequestConnection, setApiRequestProfile } from '@/api/client'
+import { setApiRequestConnection, setApiRequestProfile, setSessionOwnerResolver } from '@/api/client'
 import { $notifications, clearNotifications } from '@/store/notifications'
 import { $connection } from '@/store/session'
 
@@ -16,6 +16,7 @@ beforeEach(() => {
 afterEach(() => {
   setApiRequestConnection(null)
   setApiRequestProfile(null)
+  setSessionOwnerResolver(null)
   $connection.set(null)
   clearNotifications()
   vi.unstubAllGlobals()
@@ -86,5 +87,33 @@ describe('captured gateway file download', () => {
       path: '/persisted/file.md',
       suggestedName: 'file.md'
     })
+  })
+
+  it('does not turn a captured ambient owner into sandbox session proof', async () => {
+    const saveGatewayFile = vi.fn().mockResolvedValue({ saved: true })
+    vi.stubGlobal('hermesDesktop', { saveGatewayFile })
+    setApiRequestConnection('work-ssh')
+    setApiRequestProfile('docker-gw')
+    setSessionOwnerResolver(() => null)
+    const download = captureGatewayFileDownload()
+
+    await download('sandbox:/mnt/data/eci-preview.html', 'eci-preview.html')
+
+    expect(saveGatewayFile).not.toHaveBeenCalled()
+    expect(lastToast()?.message).toContain('remote owning session')
+  })
+
+  it('rejects a backtick/control-laundered path before the captured ambient save', async () => {
+    const saveGatewayFile = vi.fn().mockResolvedValue({ saved: true })
+    vi.stubGlobal('hermesDesktop', { saveGatewayFile })
+    setApiRequestConnection('work-ssh')
+    setApiRequestProfile('docker-gw')
+    setSessionOwnerResolver(() => null)
+    const download = captureGatewayFileDownload()
+
+    await download('\x60\nsandbox:/mnt/data/notes.txt\x60', 'notes.txt')
+
+    expect(saveGatewayFile).not.toHaveBeenCalled()
+    expect(lastToast()?.message).toContain('remote owning session')
   })
 })

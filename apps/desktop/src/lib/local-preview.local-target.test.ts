@@ -13,6 +13,8 @@ const { isDesktopFsRemoteMode } = vi.hoisted(() => ({
 
 vi.mock('@/lib/desktop-fs', () => ({
   isDesktopFsRemoteMode,
+  resolveSandboxPreview: vi.fn(),
+  scopeReadsThisMachine: () => !isDesktopFsRemoteMode(),
   readDesktopDir: vi.fn(),
   readDesktopFileDataUrl: vi.fn(),
   readDesktopFileText: vi.fn()

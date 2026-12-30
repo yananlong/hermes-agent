@@ -7,6 +7,7 @@ import type { Translations } from '@/i18n'
 import { desktopFsCacheKey, isDesktopFsRemoteMode, isReadFileErrorResult, readDesktopFileDataUrl, readDesktopFileText } from '@/lib/desktop-fs'
 import { hostHas } from '@/lib/host-capabilities'
 import { composeRemotePreview, decodeRemoteHtml, validatedRemoteHtmlDataUrl } from '@/lib/local-preview'
+import { hasSandboxPreviewScheme } from '@/lib/preview-targets'
 import type { PreviewTarget } from '@/store/preview'
 import { $connection } from '@/store/session'
 
@@ -29,8 +30,17 @@ export function usePreviewFileWatch(
   useEffect(() => {
     const serverBacked = hostHas('serverBackedPreviewWatch')
 
+    // A sandbox: alias is an agent-host identity, not a path on this machine.
+    // sandboxPreviewTarget keeps the raw alias in url/path/source, and the read
+    // boundary resolves it only with an independent owner proof. The watch sink
+    // has no such resolution: handing it the raw alias would reach local
+    // stat/cwd normalization (native) or an unowned poll (server-backed). Fail
+    // closed here for every raw identity field; ordinary files are unaffected.
     if (
       target.kind !== 'file' ||
+      hasSandboxPreviewScheme(target.url) ||
+      hasSandboxPreviewScheme(target.source) ||
+      hasSandboxPreviewScheme(target.path ?? '') ||
       (!serverBacked && isDesktopFsRemoteMode()) ||
       !window.hermesDesktop?.watchPreviewFile ||
       !window.hermesDesktop?.onPreviewFileChanged
@@ -132,7 +142,17 @@ export function usePreviewFileWatch(
         void window.hermesDesktop?.stopPreviewFileWatch?.(watchId)
       }
     }
-  }, [appendConsoleEntry, copy, fsScopeKey, reloadPreview, sessionId, target.kind, target.url])
+  }, [
+    appendConsoleEntry,
+    copy,
+    fsScopeKey,
+    reloadPreview,
+    sessionId,
+    target.kind,
+    target.path,
+    target.source,
+    target.url
+  ])
 }
 
 // Transient targets start in source mode. Only an explicit Preview selection

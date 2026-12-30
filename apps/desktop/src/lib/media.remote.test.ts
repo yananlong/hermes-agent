@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { setSessionOwnerResolver } from '@/api/client'
+import { setApiRequestConnection, setSessionOwnerResolver } from '@/api/client'
 import { $connection } from '@/store/session'
 
+import { readDesktopFileDataUrl } from './desktop-fs'
 import {
   downloadGatewayMediaFile,
   filePathFromMediaPath,
@@ -12,9 +13,166 @@ import {
   isInlineMediaSrc,
   mediaExternalUrl,
   mediaGatewayStreamUrl,
+  mediaPathFromMarkdownHref,
   resolveMediaDisplaySrc,
-  resolveMediaPlaybackSrc
+  resolveMediaPlaybackSrc,
+  sandboxImagePathFromMarkdownHref
 } from './media'
+
+const OBFUSCATED_SANDBOX_MEDIA_TARGETS = [
+  ['embedded tab', 'sand\tbox:/../clip.mp3'],
+  ['embedded newline', 'sand\nbox:/../clip.mp3'],
+  ['embedded null', 'sand\0box:/../clip.mp3'],
+  ['ordinary space inside the scheme', 'sand box:/mnt/data/clip.mp3'],
+  ['ordinary space before the colon', 'sandbox :/mnt/data/clip.mp3']
+] as const
+
+const BACKTICK_LAUNDERED_MEDIA_TARGET = '\x60\nsandbox:/mnt/data/notes.txt\x60'
+const BACKTICK_LAUNDERED_CLIP = '\x60\nsandbox:/mnt/data/clip.mp3'
+const JS_TRIM_UNICODE_WHITESPACE = [
+  ['NBSP', '\u00a0'],
+  ['BOM', '\ufeff'],
+  ['ogham space', '\u1680'],
+  ['en quad', '\u2000'],
+  ['hair space', '\u200a'],
+  ['line separator', '\u2028'],
+  ['paragraph separator', '\u2029'],
+  ['narrow NBSP', '\u202f'],
+  ['medium mathematical space', '\u205f'],
+  ['ideographic space', '\u3000']
+] as const
+const INVALID_BACKTICK_MEDIA_TARGETS = [
+  ['control-laundered pair', BACKTICK_LAUNDERED_MEDIA_TARGET],
+  ['repeated leading backticks', '\x60\x60sandbox:/../../../etc/passwd'],
+  ['repeated paired backticks', '\x60\x60sandbox:/mnt/data/notes.txt\x60\x60'],
+  ['unpaired leading backtick', '\x60sandbox:/mnt/data/notes.txt'],
+  ['unpaired trailing backtick', 'sandbox:/mnt/data/notes.txt\x60'],
+  ['embedded scheme backtick', 'sand\x60box:/mnt/data/notes.txt'],
+  ['embedded path backtick', 'sandbox:/mnt/data/\x60notes.txt']
+] as const
+
+describe('sandbox markdown href control characters', () => {
+  it('rejects the exact embedded-tab media href', () => {
+    expect(mediaPathFromMarkdownHref('#media:sand%09box%3A%2F..%2Fpackage.json')).toBeNull()
+  })
+
+  it.each(OBFUSCATED_SANDBOX_MEDIA_TARGETS)('rejects an obfuscated media scheme with %s', (_label, target) => {
+    expect(mediaPathFromMarkdownHref(`#media:${encodeURIComponent(target)}`)).toBeNull()
+  })
+
+  it('rejects the exact backtick/control-laundered media target and clip', () => {
+    expect(mediaPathFromMarkdownHref(`#media:${encodeURIComponent(BACKTICK_LAUNDERED_MEDIA_TARGET)}`)).toBeNull()
+    expect(mediaPathFromMarkdownHref(`#media:${encodeURIComponent(BACKTICK_LAUNDERED_CLIP)}`)).toBeNull()
+  })
+
+  it.each(INVALID_BACKTICK_MEDIA_TARGETS)('rejects a backtick-obfuscated media target: %s', (_label, target) => {
+    expect(mediaPathFromMarkdownHref(`#media:${encodeURIComponent(target)}`)).toBeNull()
+  })
+
+  it('preserves one clean paired-backtick plain-file card and ordinary backtick paths', () => {
+    const wrapped = '\x60sandbox:/mnt/data/notes.txt\x60'
+
+    expect(mediaPathFromMarkdownHref(`#media:${encodeURIComponent(wrapped)}`)).toBe(wrapped)
+    for (const target of ['\x60notes.txt\x60', '\x60\x60notes.txt', '/tmp/\x60report final.txt']) {
+      expect(mediaPathFromMarkdownHref(`#media:${encodeURIComponent(target)}`)).toBe(target)
+    }
+  })
+
+  it('preserves ordinary non-sandbox media paths containing tabs and spaces', () => {
+    for (const target of ['sand\tbox', 'sand box', '/tmp/report\tfinal draft.mp3', '/tmp/sand box:notes.txt']) {
+      expect(mediaPathFromMarkdownHref(`#media:${encodeURIComponent(target)}`)).toBe(target)
+    }
+  })
+
+  it.each([
+    ['leading newline', '#media:%0Asandbox%3A%2Fmnt%2Fdata%2Fnotes.txt'],
+    ['trailing newline', '#media:sandbox%3A%2Fmnt%2Fdata%2Fnotes.txt%0A'],
+    ['leading tab', '#media:%09sandbox%3A%2Fmnt%2Fdata%2Fnotes.txt'],
+    ['trailing carriage return', '#media:sandbox%3A%2Fmnt%2Fdata%2Fnotes.txt%0D']
+  ])('rejects a plain-file alias with %s', (_label, href) => {
+    expect(mediaPathFromMarkdownHref(href)).toBeNull()
+  })
+
+  it.each([
+    ['leading newline', '#sandbox-image:%0Asandbox%3A%2Fmnt%2Fdata%2Fdiagram.png'],
+    ['trailing newline', '#sandbox-image:sandbox%3A%2Fmnt%2Fdata%2Fdiagram.png%0A'],
+    ['leading tab', '#sandbox-image:%09sandbox%3A%2Fmnt%2Fdata%2Fdiagram.png'],
+    ['trailing carriage return', '#sandbox-image:sandbox%3A%2Fmnt%2Fdata%2Fdiagram.png%0D']
+  ])('rejects a sandbox image alias with %s', (_label, href) => {
+    expect(sandboxImagePathFromMarkdownHref(href)).toBeNull()
+  })
+
+  it('keeps valid direct aliases and ordinary non-sandbox hrefs accepted', () => {
+    expect(mediaPathFromMarkdownHref('#media:sandbox%3A%2Fmnt%2Fdata%2Fnotes.txt')).toBe('sandbox:/mnt/data/notes.txt')
+    expect(mediaPathFromMarkdownHref('#media:%2Ftmp%2Fnotes.txt')).toBe('/tmp/notes.txt')
+    expect(mediaPathFromMarkdownHref('#media:%20%20sandbox%3A%2Fmnt%2Fdata%2Fmy%20notes.txt%20%20')).toBe(
+      '  sandbox:/mnt/data/my notes.txt  '
+    )
+    expect(sandboxImagePathFromMarkdownHref('#sandbox-image:sandbox%3A%2Fmnt%2Fdata%2Fdiagram.png')).toBe(
+      'sandbox:/mnt/data/diagram.png'
+    )
+  })
+
+  it.each(JS_TRIM_UNICODE_WHITESPACE)('rejects direct media and image aliases containing %s', (_label, char) => {
+    for (const target of [
+      `${char}sandbox:/mnt/data/notes.txt`,
+      `sandbox:/mnt/data/notes.txt${char}`,
+      `sand${char}box:/mnt/data/notes.txt`,
+      `sandbox${char}:/mnt/data/notes.txt`
+    ]) {
+      expect(mediaPathFromMarkdownHref(`#media:${encodeURIComponent(target)}`)).toBeNull()
+    }
+
+    for (const target of [
+      `${char}sandbox:/mnt/data/diagram.png`,
+      `sandbox:/mnt/data/diagram.png${char}`,
+      `sand${char}box:/mnt/data/diagram.png`,
+      `sandbox${char}:/mnt/data/diagram.png`
+    ]) {
+      expect(sandboxImagePathFromMarkdownHref(`#sandbox-image:${encodeURIComponent(target)}`)).toBeNull()
+    }
+  })
+
+  it.each([
+    ['NBSP', '\u00a0'],
+    ['BOM', '\ufeff'],
+    ['ideographic space', '\u3000']
+  ])('rejects nested UTF-8 media and image encodings for %s', (_label, char) => {
+    const once = encodeURIComponent(`${char}sandbox:/mnt/data/diagram.png`)
+    const twice = encodeURIComponent(once)
+
+    for (const encoded of [once, twice, encodeURIComponent(twice)]) {
+      expect(mediaPathFromMarkdownHref(`#media:${encoded}`)).toBeNull()
+      expect(sandboxImagePathFromMarkdownHref(`#sandbox-image:${encoded}`)).toBeNull()
+    }
+  })
+
+  it.each([
+    ['image', 'diagram.png'],
+    ['audio', 'clip.mp3'],
+    ['video', 'clip.mp4']
+  ])('does not classify a clean wrapped sandbox %s as a plain file', (_label, name) => {
+    const wrapped = `\x60sandbox:/mnt/data/${name}\x60`
+
+    expect(mediaPathFromMarkdownHref(`#media:${encodeURIComponent(wrapped)}`)).toBeNull()
+  })
+
+  it('accepts a clean wrapped image decoder without changing its once-decoded spelling', () => {
+    const wrapped = '\x60sandbox:/mnt/data/diagram.png\x60'
+
+    expect(sandboxImagePathFromMarkdownHref(`#sandbox-image:${encodeURIComponent(wrapped)}`)).toBe(wrapped)
+  })
+
+  it.each(JS_TRIM_UNICODE_WHITESPACE)('rejects encoded image path whitespace for %s', (_label, char) => {
+    for (const target of [
+      `sandbox:/mnt/data/${encodeURIComponent(char)}diagram.png`,
+      `sandbox:/mnt/data/diagram.png${encodeURIComponent(char)}`
+    ]) {
+      expect(sandboxImagePathFromMarkdownHref(`#sandbox-image:${encodeURIComponent(target)}`)).toBeNull()
+      expect(mediaPathFromMarkdownHref(`#media:${encodeURIComponent(target)}`)).toBeNull()
+    }
+  })
+})
 
 describe('filePathFromMediaPath', () => {
   it('passes through a plain path', () => {
@@ -342,6 +500,80 @@ describe('resolveMediaPlaybackSrc', () => {
 
 })
 
+describe('resolveMediaPlaybackSrc embedded scheme obfuscation', () => {
+  afterEach(() => {
+    setSessionOwnerResolver(null)
+    vi.unstubAllGlobals()
+    $connection.set(null)
+  })
+
+  it.each(OBFUSCATED_SANDBOX_MEDIA_TARGETS)(
+    'rejects %s before any ambient stream, token, API or native route',
+    async (_label, target) => {
+      const api = vi.fn()
+      const getGatewayFileStreamUrl = vi.fn(async () => 'hermes-media://remote/ambient')
+      const normalizePreviewTarget = vi.fn()
+      const readFileDataUrl = vi.fn()
+      const readFileText = vi.fn()
+      vi.stubGlobal('window', {
+        hermesDesktop: { api, getGatewayFileStreamUrl, normalizePreviewTarget, readFileDataUrl, readFileText }
+      })
+      $connection.set({
+        connectionId: 'box-a',
+        baseUrl: 'https://ambient.test',
+        mode: 'remote',
+        profile: 'default',
+        token: 'ambient-secret'
+      } as never)
+
+      const pending = resolveMediaPlaybackSrc(target)
+
+      // Observe the current native call first so RED records the actual bypass.
+      expect(getGatewayFileStreamUrl).not.toHaveBeenCalled()
+      await expect(pending).rejects.toThrow(/sandbox/i)
+      expect(api).not.toHaveBeenCalled()
+      expect(normalizePreviewTarget).not.toHaveBeenCalled()
+      expect(readFileDataUrl).not.toHaveBeenCalled()
+      expect(readFileText).not.toHaveBeenCalled()
+    }
+  )
+})
+
+describe('resolveMediaPlaybackSrc backtick laundering', () => {
+  afterEach(() => {
+    setSessionOwnerResolver(null)
+    vi.unstubAllGlobals()
+    $connection.set(null)
+  })
+
+  it('rejects the exact backtick/control-laundered clip instead of returning an ambient stream URL', async () => {
+    const api = vi.fn()
+    const normalizePreviewTarget = vi.fn()
+    const readFileDataUrl = vi.fn()
+    const readFileText = vi.fn()
+    vi.stubGlobal('window', { hermesDesktop: { api, normalizePreviewTarget, readFileDataUrl, readFileText } })
+    $connection.set({
+      connectionId: 'box-a',
+      baseUrl: 'https://ambient.test',
+      mode: 'remote',
+      profile: 'default',
+      token: 'ambient-secret'
+    } as never)
+
+    const outcome = await resolveMediaPlaybackSrc(BACKTICK_LAUNDERED_CLIP).then(
+      value => ({ status: 'fulfilled' as const, value }),
+      error => ({ status: 'rejected' as const, error })
+    )
+
+    expect(api).not.toHaveBeenCalled()
+    expect(normalizePreviewTarget).not.toHaveBeenCalled()
+    expect(readFileDataUrl).not.toHaveBeenCalled()
+    expect(readFileText).not.toHaveBeenCalled()
+    expect(outcome.status === 'fulfilled' ? outcome.value : null).toBeNull()
+    expect(outcome.status).toBe('rejected')
+  })
+})
+
 describe('gatewayMediaDataUrl', () => {
   const api = vi.fn(async ({ path }: { path: string }) => {
     if (path.startsWith('/api/fs/read-data-url?')) {
@@ -429,11 +661,14 @@ describe('downloadGatewayMediaFile', () => {
     saveGatewayFile.mockClear()
     vi.stubGlobal('window', { hermesDesktop: { saveGatewayFile } })
     $connection.set({ connectionId: 'work-ssh', mode: 'remote', profile: 'docker-gw' } as never)
+    setApiRequestConnection('work-ssh')
   })
 
   afterEach(() => {
     vi.unstubAllGlobals()
     $connection.set(null)
+    setApiRequestConnection(null)
+    setSessionOwnerResolver(null)
   })
 
   it('downloads gateway files through the native desktop save bridge', async () => {
@@ -502,6 +737,166 @@ describe('downloadGatewayMediaFile', () => {
         sessionId: 'sess-a',
         suggestedName: 'report.zip'
       })
+    })
+  })
+
+  describe('sandbox aliases', () => {
+    afterEach(() => setSessionOwnerResolver(null))
+
+    it('rejects a backtick/control-laundered alias before an ambient save', async () => {
+      setSessionOwnerResolver(() => null)
+
+      const outcome = await downloadGatewayMediaFile(BACKTICK_LAUNDERED_MEDIA_TARGET, {
+        sessionId: 'unknown-chat'
+      }).then(
+        value => ({ status: 'fulfilled' as const, value }),
+        error => ({ status: 'rejected' as const, error })
+      )
+
+      expect(saveGatewayFile).not.toHaveBeenCalled()
+      expect(outcome).toMatchObject({ status: 'rejected' })
+    })
+
+    it('fails closed for one valid paired-backtick wrapper with an unknown session', async () => {
+      const wrapped = '\x60sandbox:/mnt/data/eci-preview.html\x60'
+      setSessionOwnerResolver(() => null)
+      $connection.set({ connectionId: 'box-a', mode: 'remote', profile: 'default' } as never)
+      setApiRequestConnection('box-a')
+
+      const outcome = await downloadGatewayMediaFile(wrapped, { sessionId: 'unknown-chat' }).then(
+        value => ({ status: 'fulfilled' as const, value }),
+        error => ({ status: 'rejected' as const, error })
+      )
+
+      expect(saveGatewayFile).not.toHaveBeenCalled()
+      expect(outcome).toMatchObject({ status: 'rejected' })
+    })
+
+    it('does not treat an explicit ambient owner as proof for an unknown session', async () => {
+      setSessionOwnerResolver(() => null)
+
+      await expect(
+        downloadGatewayMediaFile('sandbox:/mnt/data/eci-preview.html', {
+          owner: { connectionId: 'work-ssh', profile: 'docker-gw' },
+          sessionId: 'unknown-chat'
+        })
+      ).rejects.toThrow('remote owning session')
+      expect(saveGatewayFile).not.toHaveBeenCalled()
+    })
+
+    it('saves through the independently resolved profile-only owner, not a conflicting ambient owner', async () => {
+      setSessionOwnerResolver(id => (id === 'ambient-chat' ? { profile: 'ops' } : null))
+
+      await downloadGatewayMediaFile('sandbox:/mnt/data/eci-preview.html', {
+        owner: { connectionId: 'work-ssh', profile: 'docker-gw' },
+        sessionId: 'ambient-chat'
+      })
+
+      expect(saveGatewayFile).toHaveBeenCalledWith({
+        connectionId: 'work-ssh',
+        path: '/mnt/data/eci-preview.html',
+        profile: 'ops',
+        sessionId: 'ambient-chat',
+        suggestedName: 'eci-preview.html'
+      })
+    })
+
+    it('keeps a profile-only read and save untagged when the API request connection is omitted', async () => {
+      const dataUrl = 'data:image/png;base64,c2FuZGJveA=='
+      const api = vi.fn(async () => ({ dataUrl }))
+      vi.stubGlobal('window', { hermesDesktop: { api, saveGatewayFile } })
+      $connection.set({ connectionId: 'window-a', mode: 'remote', profile: 'default' } as never)
+      setApiRequestConnection(null)
+      setSessionOwnerResolver(id => (id === 'legacy-chat' ? { profile: 'ops' } : null))
+      const target = 'sandbox:/mnt/data/diagram.png'
+
+      await expect(readDesktopFileDataUrl(target, { sessionId: 'legacy-chat' })).resolves.toBe(dataUrl)
+      await downloadGatewayMediaFile(target, { sessionId: 'legacy-chat' })
+
+      expect(api).toHaveBeenCalledWith({
+        path: `/api/fs/read-data-url?path=${encodeURIComponent('/mnt/data/diagram.png')}&session_id=legacy-chat`,
+        profile: 'ops'
+      })
+      expect(saveGatewayFile).toHaveBeenCalledWith({
+        path: '/mnt/data/diagram.png',
+        profile: 'ops',
+        sessionId: 'legacy-chat',
+        suggestedName: 'diagram.png'
+      })
+    })
+
+    it('uses the same effective API connection for a profile-only read and save when the window differs', async () => {
+      const dataUrl = 'data:image/png;base64,c2FuZGJveA=='
+      const api = vi.fn(async ({ path }: { path: string }) => {
+        if (path.startsWith('/api/fs/read-data-url?')) {
+          return { dataUrl }
+        }
+
+        throw new Error(`unexpected path ${path}`)
+      })
+      vi.stubGlobal('window', { hermesDesktop: { api, saveGatewayFile } })
+      $connection.set({ connectionId: 'window-a', mode: 'remote', profile: 'default' } as never)
+      setApiRequestConnection('api-b')
+      setSessionOwnerResolver(id => (id === 'padded-chat' ? { connectionId: 'api-b', profile: 'ops' } : null))
+      const target = 'sandbox:/mnt/data/diagram.png'
+
+      await expect(readDesktopFileDataUrl(target, { sessionId: '  padded-chat  ' })).resolves.toBe(dataUrl)
+      await downloadGatewayMediaFile(target, { sessionId: '  padded-chat  ' })
+
+      expect(api).toHaveBeenCalledWith({
+        connectionId: 'api-b',
+        path: `/api/fs/read-data-url?path=${encodeURIComponent('/mnt/data/diagram.png')}&session_id=padded-chat`,
+        profile: 'ops'
+      })
+      expect(saveGatewayFile).toHaveBeenCalledWith({
+        connectionId: 'api-b',
+        path: '/mnt/data/diagram.png',
+        profile: 'ops',
+        sessionId: 'padded-chat',
+        suggestedName: 'diagram.png'
+      })
+    })
+
+    it('refuses an independently resolved local owner on a remote-primary window', async () => {
+      const api = vi.fn(async () => ({ dataUrl: 'data:image/png;base64,c2FuZGJveA==' }))
+      vi.stubGlobal('window', { hermesDesktop: { api, saveGatewayFile } })
+      $connection.set({ connectionId: 'window-a', mode: 'remote', profile: 'default' } as never)
+      setApiRequestConnection('local')
+      setSessionOwnerResolver(id => (id === 'local-chat' ? { connectionId: 'local', profile: 'ops' } : null))
+      const target = 'sandbox:/mnt/data/diagram.png'
+
+      await expect(readDesktopFileDataUrl(target, { sessionId: 'local-chat' })).rejects.toThrow('remote owning session')
+      await expect(downloadGatewayMediaFile(target, { sessionId: 'local-chat' })).rejects.toThrow(
+        'remote owning session'
+      )
+      expect(api).not.toHaveBeenCalled()
+      expect(saveGatewayFile).not.toHaveBeenCalled()
+    })
+
+    it('uses the same trimmed session and resolved owner for validation and save', async () => {
+      setSessionOwnerResolver(id => (id === 'remote-chat' ? { connectionId: 'box-b', profile: 'ops' } : null))
+
+      await downloadGatewayMediaFile('sandbox:/mnt/data/eci-preview.html', { sessionId: '  remote-chat  ' })
+
+      expect(saveGatewayFile).toHaveBeenCalledWith({
+        connectionId: 'box-b',
+        path: '/mnt/data/eci-preview.html',
+        profile: 'ops',
+        sessionId: 'remote-chat',
+        suggestedName: 'eci-preview.html'
+      })
+    })
+
+    it('refuses an explicit local owner even when session resolution names a remote', async () => {
+      setSessionOwnerResolver(id => (id === 'remote-chat' ? { connectionId: 'box-b', profile: 'ops' } : null))
+
+      await expect(
+        downloadGatewayMediaFile('sandbox:/mnt/data/eci-preview.html', {
+          owner: { connectionId: 'local', profile: 'ops' },
+          sessionId: 'remote-chat'
+        })
+      ).rejects.toThrow('remote owning session')
+      expect(saveGatewayFile).not.toHaveBeenCalled()
     })
   })
 })

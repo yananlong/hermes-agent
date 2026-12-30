@@ -7,6 +7,7 @@ import {
   type SyntaxHighlighterProps,
   tailBoundedRemend
 } from '@assistant-ui/react-streamdown'
+import type { Element, Root } from 'hast'
 import {
   Children,
   type ComponentProps,
@@ -18,7 +19,9 @@ import {
   useDeferredValue,
   useMemo
 } from 'react'
-import { defaultRemarkPlugins } from 'streamdown'
+import { defaultRehypePlugins, defaultRemarkPlugins } from 'streamdown'
+import { visitParents } from 'unist-util-visit-parents'
+import type { VFile } from 'vfile'
 
 import { ExpandableBlock } from '@/components/chat/expandable-block'
 import {
@@ -50,9 +53,16 @@ import {
   mediaKind,
   mediaName,
   mediaPathFromMarkdownHref,
+  sandboxImageMarkdownHref,
+  sandboxImagePathFromMarkdownHref,
   validImageDimensions
 } from '@/lib/media'
-import { previewTargetFromMarkdownHref } from '@/lib/preview-targets'
+import {
+  previewMarkdownHref,
+  previewTargetFromMarkdownHref,
+  sandboxPreviewPath,
+  strictSandboxPreviewAlias
+} from '@/lib/preview-targets'
 import { remarkSoftBreaks } from '@/lib/remark-soft-breaks'
 import { remarkWrittenListNumbers } from '@/lib/remark-written-list-numbers'
 import { sessionRefFromMarkdownHref } from '@/lib/session-refs'
@@ -89,8 +99,172 @@ const mathPlugin = createMemoizedMathPlugin({ singleDollarTextMath: true })
 // highlighter (shiki-highlighter.tsx) and a plugin would be dead weight.
 const PLUGINS = { math: mathPlugin }
 
+interface SourcePositionedNode {
+  position?: { start: { offset?: number } }
+}
+
+interface MarkdownNode extends SourcePositionedNode {
+  alt?: string
+  children?: MarkdownNode[]
+  type: string
+  url?: string
+}
+
+function neutralizeRawHtmlSandboxImageHrefs(node: Element): void {
+  const href = node.properties.href
+
+  if (typeof href !== 'string' || !sandboxImagePathFromMarkdownHref(href)) {
+    return
+  }
+
+  // rehype-raw has already applied HTML attribute and entity semantics. Rename
+  // only the parsed door attribute, preserving the raw element and its ancestry.
+  // This runs before generated image links are created; those alone may retain
+  // the internal door after this gate.
+  node.properties.dataHermesBlockedHref = href
+  delete node.properties.href
+}
+
+const SANDBOX_IMAGE_HREFS_DATA_KEY = 'hermesDesktopSandboxImageHrefs'
+const SANDBOX_IMAGE_RAW_HTML_DATA_KEY = 'hermesDesktopSandboxImageRawHtml'
+type SandboxImageHrefMap = Map<number, string>
+
+function sourceOffset(node: SourcePositionedNode): number | null {
+  const offset = node.position?.start.offset
+  return typeof offset === 'number' ? offset : null
+}
+
+function sandboxImageHrefMap(file: VFile): SandboxImageHrefMap {
+  const existing = file.data[SANDBOX_IMAGE_HREFS_DATA_KEY] as SandboxImageHrefMap | undefined
+
+  if (existing) {
+    return existing
+  }
+
+  const created: SandboxImageHrefMap = new Map()
+  file.data[SANDBOX_IMAGE_HREFS_DATA_KEY] = created
+  return created
+}
+
+function rehypeSandboxImageLinks() {
+  return (tree: Root, file: VFile): void => {
+    const hrefs = file.data[SANDBOX_IMAGE_HREFS_DATA_KEY] as SandboxImageHrefMap | undefined
+
+    if (file.data[SANDBOX_IMAGE_RAW_HTML_DATA_KEY] === true) {
+      // Neutralize parsed raw doors before creating any generated image door.
+      // Unlike source regexes, this uses the same HTML semantics and ancestry
+      // as rehype-raw and never removes the containing raw node.
+      visitParents(tree, 'element', node => {
+        neutralizeRawHtmlSandboxImageHrefs(node)
+      })
+    }
+
+    if (!hrefs?.size) {
+      return
+    }
+
+    const source = String(file)
+
+    visitParents(tree, 'element', (node, ancestors) => {
+      if (node.tagName !== 'img') {
+        return
+      }
+
+      const offset = sourceOffset(node)
+      const href = offset === null ? undefined : hrefs.get(offset)
+
+      if (offset === null || !href) {
+        return
+      }
+
+      // Consume each provenance record once. Ambiguous post-raw positions and
+      // linked images stay as ordinary images for sanitize to strip, and cannot
+      // be reconsidered through a duplicate node later in the tree.
+      hrefs.delete(offset)
+
+      if (!source.startsWith('![', offset) || !sandboxImagePathFromMarkdownHref(href)) {
+        return
+      }
+
+      if (ancestors.some(ancestor => ancestor.type === 'element' && ancestor.tagName === 'a')) {
+        return
+      }
+
+      const alt = typeof node.properties.alt === 'string' ? node.properties.alt : ''
+      const title = node.properties.title
+
+      node.tagName = 'a'
+      node.properties = { href, ...(typeof title === 'string' ? { title } : {}) }
+      node.children = [{ type: 'text', value: alt }]
+    })
+  }
+}
+
+// Passing rehypePlugins replaces Streamdown's defaults. Keep every default in
+// its original order and insert only the post-raw provenance/ancestor gate.
+const REHYPE_PLUGINS = [
+  defaultRehypePlugins.raw,
+  rehypeSandboxImageLinks,
+  defaultRehypePlugins.sanitize,
+  defaultRehypePlugins.harden
+]
+
+// The text preprocessor cannot match every CommonMark link form (for example,
+// a destination with a title). Rewrite parsed sandbox links before
+// Streamdown's sanitize/harden passes strip their hrefs and turn them into
+// inert "[blocked]" spans. The raw alias stays intact until the owning remote
+// session is known; other file and remote URL schemes keep their existing handling.
+function remarkSandboxLinks() {
+  function visit(node: MarkdownNode, insideLink: boolean, hrefs: SandboxImageHrefMap, file: VFile): void {
+    const childInsideLink = insideLink || node.type === 'link' || node.type === 'linkReference'
+
+    if (node.type === 'html') {
+      // Keep the source untouched until rehype-raw has parsed its actual
+      // attributes and ancestry; the custom rehype gate then neutralizes doors.
+      file.data[SANDBOX_IMAGE_RAW_HTML_DATA_KEY] = true
+    }
+
+    if (node.type === 'link' && node.url) {
+      if (sandboxImagePathFromMarkdownHref(node.url)) {
+        // Only the generated image branch below may open this internal door.
+        // Any valid internal href already present on a link was author-written.
+        node.url = '#'
+      } else if (sandboxPreviewPath(node.url)) {
+        // Keep the raw alias in the preview target. Its absolute path is
+        // resolved only after the owning remote session is known.
+        node.url = previewMarkdownHref(node.url)
+      }
+    } else if (node.type === 'definition' && node.url && sandboxImagePathFromMarkdownHref(node.url)) {
+      // Reference definitions are resolved after this remark pass. Generated
+      // images use direct links, so an internal-door definition is always
+      // author-written and must stay inert just like a direct internal href.
+      node.url = '#'
+    } else if (node.type === 'image' && node.url && !insideLink) {
+      const alias = strictSandboxPreviewAlias(node.url)
+
+      if (alias && sandboxPreviewPath(alias) && mediaKind(alias) === 'image') {
+        // Keep the image intact until rehype-raw has established real HTML
+        // ancestry. This per-file record is the only provenance that may open the
+        // generated internal door after raw parsing; linked/non-image media and
+        // images without a source offset never receive it. Classify and create
+        // the door from the canonical alias, not a raw trailing backtick.
+        const offset = sourceOffset(node)
+
+        if (offset !== null) {
+          hrefs.set(offset, sandboxImageMarkdownHref(alias))
+        }
+      }
+    }
+
+    node.children?.forEach(child => visit(child, childInsideLink, hrefs, file))
+  }
+
+  return (tree: MarkdownNode, file: VFile) => visit(tree, false, sandboxImageHrefMap(file), file)
+}
+
 const REMARK_PLUGINS = [
   ...Object.values(defaultRemarkPlugins),
+  remarkSandboxLinks,
   remarkTranscriptDirectives,
   remarkSoftBreaks,
   remarkWrittenListNumbers
@@ -245,6 +419,14 @@ function renderInternalMarkdownLink(href: string | undefined, children: ReactNod
 
   if (mediaImagePath) {
     return <MarkdownImage alt={childrenToText(children) || mediaName(mediaImagePath)} src={mediaImagePath} />
+  }
+
+  const sandboxImagePath = sandboxImagePathFromMarkdownHref(href)
+
+  if (sandboxImagePath) {
+    // The raw alias stays the identity; MarkdownImage's resolver reads it
+    // through the owner-aware desktop-fs boundary for the owning session.
+    return <MarkdownImage alt={childrenToText(children) || mediaName(sandboxImagePath)} src={sandboxImagePath} />
   }
 
   const mediaPath = mediaPathFromMarkdownHref(href)
@@ -863,6 +1045,7 @@ function MarkdownTextSurface({
             }
             plugins={PLUGINS}
             preprocess={preprocessWithTailRepair}
+            rehypePlugins={REHYPE_PLUGINS}
             remarkPlugins={REMARK_PLUGINS}
           />
         </TextMessagePartProvider>

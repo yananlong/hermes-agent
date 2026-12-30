@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { registry } from '@/contrib/registry'
+import { mediaPathFromMarkdownHref } from '@/lib/media'
 import { TRANSCRIPT_DIRECTIVE_AREA, type TranscriptDirectiveContribution } from '@/lib/transcript-directives'
 import { $connection } from '@/store/session'
 
@@ -74,7 +75,7 @@ describe('MarkdownTextContent remote images', () => {
         <MessageTextContent
           media={false}
           previewOnly
-          text={`![Foreign image](${REMOTE_IMAGE_PATH})\n\n[Owner notes](/home/user/project/notes.md)\n\n::foreign-history\n\nMEDIA:/home/user/project/private.mp3\n\n[Relative notes](notes.md) [File URI](file:///home/peer/private.md) [Credential URL](https://user:secret@example.com/private) [Unsafe script](javascript:alert(1))`}
+          text={`![Foreign image](${REMOTE_IMAGE_PATH})\n\n[Owner notes](/home/user/project/notes.md)\n\n::foreign-history\n\nMEDIA:/home/user/project/private.mp3\n\n[Relative notes](notes.md) [File URI](file:///home/peer/private.md) [Sandbox](sandbox:/mnt/data/eci-preview.html) [Hand preview](#preview:sandbox%3A%2Fmnt%2Fdata%2Feci-preview.html) ![Hand image](#media-image:sandbox%3A%2Fmnt%2Fdata%2Feci-preview.html) <a href="sandbox:/mnt/data/eci-preview.html">Raw sandbox</a> <img src="sandbox:/mnt/data/eci-preview.html" /> [Credential URL](https://user:secret@example.com/private) [Unsafe script](javascript:alert(1))`}
         />
       )
 
@@ -392,6 +393,220 @@ describe('MessageTextContent filesystem markdown images', () => {
 
     await waitFor(() => expect(container.textContent).toContain('Sneaky'))
     expect(container.querySelector('img')).toBeNull()
+    expect(api).not.toHaveBeenCalled()
+  })
+})
+
+describe('MessageTextContent sandbox media links', () => {
+  const api = vi.fn()
+  const mint = vi.fn()
+  const normalizePreviewTarget = vi.fn()
+  const readFileDataUrl = vi.fn()
+  const readFileText = vi.fn()
+  const saveGatewayFile = vi.fn()
+  let originalDesktop: typeof window.hermesDesktop
+
+  beforeEach(() => {
+    api.mockReset()
+    mint.mockReset().mockResolvedValue('https://hermes.test/api/files/stream?ticket=media-test')
+    normalizePreviewTarget.mockReset()
+    readFileDataUrl.mockReset()
+    readFileText.mockReset()
+    saveGatewayFile.mockReset()
+    originalDesktop = window.hermesDesktop
+    Object.defineProperty(window, 'hermesDesktop', {
+      configurable: true,
+      value: {
+        api,
+        getGatewayFileStreamUrl: mint,
+        normalizePreviewTarget,
+        readFileDataUrl,
+        readFileText,
+        saveGatewayFile
+      }
+    })
+    $connection.set({ mode: 'remote', profile: 'remote-work' } as never)
+  })
+
+  afterEach(() => {
+    cleanup()
+    $connection.set(null)
+    Object.defineProperty(window, 'hermesDesktop', {
+      configurable: true,
+      value: originalDesktop
+    })
+  })
+
+  it('keeps sandbox audio and video aliases away from automatic playback routes', async () => {
+    const positive = render(<MessageTextContent text={'[Local](#media:%2Ftmp%2F100%25.mp3)'} />)
+    await waitFor(() => expect(mint).toHaveBeenCalled())
+    positive.unmount()
+    mint.mockClear()
+    api.mockClear()
+
+    const { container } = render(
+      <MessageTextContent
+        text={
+          '[Audio](#media:sandbox%3A%2Fmnt%2Fdata%2Fclip.mp3) [Video](#media:sandbox%3A%2Fmnt%2Fdata%2Fmovie.mp4) [Traversal](#media:sandbox%3A%2Fmnt%2Fdata%2F..%2F..%2Fetc%2Fpasswd.mp3) [Nested](#media:%2573andbox%253A%252Fmnt%252Fdata%252Fnested.mp3) ![Markdown audio](sandbox:/mnt/data/markdown.mp3) <a href="#media:sandbox%3A%2Fmnt%2Fdata%2Fraw.mp3">Raw audio</a> <img src="sandbox:/mnt/data/raw.mp3" alt="Raw image" />'
+        }
+      />
+    )
+
+    await new Promise(resolve => setTimeout(resolve, 50))
+    expect(container.querySelector('audio, video, img[src], [src^="hermes-media:"], [src^="sandbox:"]')).toBeNull()
+    expect(container.textContent).toContain('Nested')
+    expect(container.textContent).toContain('Raw audio')
+    expect(mint).not.toHaveBeenCalled()
+    expect(api).not.toHaveBeenCalled()
+  })
+
+  it('rejects the exact embedded-tab preview href before mount-time local normalization', async () => {
+    $connection.set({ mode: 'local', profile: 'default' } as never)
+    const { container } = render(<MessageTextContent text={'[Report](#preview:sand%09box%3A%2F..%2Fpackage.json)'} />)
+
+    await new Promise(resolve => setTimeout(resolve, 50))
+
+    expect(normalizePreviewTarget).not.toHaveBeenCalled()
+    expect(api).not.toHaveBeenCalled()
+    expect(mint).not.toHaveBeenCalled()
+    expect(readFileDataUrl).not.toHaveBeenCalled()
+    expect(readFileText).not.toHaveBeenCalled()
+    expect(saveGatewayFile).not.toHaveBeenCalled()
+    expect(container.querySelector('button, audio, video, img[src]')).toBeNull()
+  })
+
+  it.each([
+    ['media NBSP', '[X](#media:%C2%A0sandbox%3A%2Fmnt%2Fdata%2Fdiagram.png)'],
+    ['preview NBSP', '[X](#preview:%C2%A0sandbox%3A%2Fmnt%2Fdata%2Freport.zip)'],
+    ['media BOM', '[X](#media:%EF%BB%BFsandbox%3A%2Fmnt%2Fdata%2Fdiagram.png)'],
+    ['preview ideographic space', '[X](#preview:%E3%80%80sandbox%3A%2Fmnt%2Fdata%2Freport.zip)'],
+    ['nested media NBSP', '[X](#media:%25C2%25A0sandbox%253A%252Fmnt%252Fdata%252Fdiagram.png)'],
+    ['nested preview NBSP', '[X](#preview:%25C2%25A0sandbox%253A%252Fmnt%252Fdata%252Freport.zip)']
+  ])('rejects %s before any mount-time normalization or file route', async (_label, markdown) => {
+    $connection.set({ mode: 'local', profile: 'default' } as never)
+    const { container } = render(<MessageTextContent text={markdown} />)
+
+    await new Promise(resolve => setTimeout(resolve, 100))
+
+    expect(normalizePreviewTarget).not.toHaveBeenCalled()
+    expect(api).not.toHaveBeenCalled()
+    expect(mint).not.toHaveBeenCalled()
+    expect(readFileDataUrl).not.toHaveBeenCalled()
+    expect(readFileText).not.toHaveBeenCalled()
+    expect(saveGatewayFile).not.toHaveBeenCalled()
+    expect(
+      container.querySelector('button, audio, video, img[src], [src^="hermes-media:"], [src^="sandbox:"]')
+    ).toBeNull()
+    expect(container.textContent).toContain('X')
+  })
+
+  it.each([
+    ['plain-file', '#media:sand%09box%3A%2F..%2Fpackage.json'],
+    ['audio', '#media:sand%09box%3A%2F..%2Fclip.mp3']
+  ])('rejects an embedded-tab #media %s sibling before cards or playback', async (_label, href) => {
+    $connection.set({ mode: 'local', profile: 'default' } as never)
+    const { container } = render(<MessageTextContent text={`[Report](${href})`} />)
+
+    await new Promise(resolve => setTimeout(resolve, 50))
+
+    expect(normalizePreviewTarget).not.toHaveBeenCalled()
+    expect(mint).not.toHaveBeenCalled()
+    expect(api).not.toHaveBeenCalled()
+    expect(readFileDataUrl).not.toHaveBeenCalled()
+    expect(readFileText).not.toHaveBeenCalled()
+    expect(saveGatewayFile).not.toHaveBeenCalled()
+    expect(container.querySelector('button, audio, video, img[src]')).toBeNull()
+  })
+
+  it('rejects nested plain-file aliases before cards or local filesystem probes', async () => {
+    $connection.set({ mode: 'local', profile: 'default' } as never)
+    const markdownHref = '#media:sandbox%253A%252Fmnt%252Fdata%252Fnested.zip'
+    const rawHref = '#media:sandbox%253A%252Fmnt%252Fdata%252Fraw.zip'
+    const { container } = render(
+      <MessageTextContent text={`[Nested](${markdownHref}) <a href="${rawHref}">Raw nested</a>`} />
+    )
+
+    await new Promise(resolve => setTimeout(resolve, 50))
+
+    expect(normalizePreviewTarget).not.toHaveBeenCalled()
+    expect(container.querySelector('button')).toBeNull()
+    expect(mint).not.toHaveBeenCalled()
+    expect(api).not.toHaveBeenCalled()
+    expect(saveGatewayFile).not.toHaveBeenCalled()
+  })
+
+  it('preserves a direct plain-file sandbox media href as an explicit-click card only', async () => {
+    $connection.set({ mode: 'local', profile: 'default' } as never)
+    render(<MessageTextContent text={'[Report](#media:sandbox%3A%2Fmnt%2Fdata%2Freport.zip)'} />)
+
+    expect(await screen.findByRole('button', { name: 'Open preview' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Download' })).toBeTruthy()
+    await new Promise(resolve => setTimeout(resolve, 50))
+
+    expect(normalizePreviewTarget).not.toHaveBeenCalled()
+    expect(mint).not.toHaveBeenCalled()
+    expect(api).not.toHaveBeenCalled()
+    expect(saveGatewayFile).not.toHaveBeenCalled()
+  })
+
+  it.each(['mp3', 'mp4', 'png'])('fails closed for malformed nested sandbox .%s media', async extension => {
+    const href = `#media:sandbox%253A%252FDIR%252Fbad%25Gname%252Fclip.${extension}`
+    const { container } = render(<MessageTextContent text={`[Malformed](${href})`} />)
+
+    await new Promise(resolve => setTimeout(resolve, 50))
+
+    expect(container.querySelector('audio, video, img[src], [src^="hermes-media:"], [src^="sandbox:"]')).toBeNull()
+    expect(mint).not.toHaveBeenCalled()
+    expect(api).not.toHaveBeenCalled()
+    expect(normalizePreviewTarget).not.toHaveBeenCalled()
+    expect(saveGatewayFile).not.toHaveBeenCalled()
+    expect(mediaPathFromMarkdownHref(href)).toBeNull()
+  })
+
+  it('preserves a clean wrapped plain-file explicit-click card without automatic reads', async () => {
+    const wrapped = '\x60sandbox:/mnt/data/report.zip\x60'
+    const { container } = render(
+      <MessageTextContent text={`[Wrapped report](#media:${encodeURIComponent(wrapped)})`} />
+    )
+
+    expect(await screen.findByRole('button', { name: 'Open preview' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Download' })).toBeTruthy()
+    await new Promise(resolve => setTimeout(resolve, 50))
+
+    expect(container.querySelector('audio, video, img[src]')).toBeNull()
+    expect(normalizePreviewTarget).not.toHaveBeenCalled()
+    expect(mint).not.toHaveBeenCalled()
+    expect(api).not.toHaveBeenCalled()
+    expect(readFileDataUrl).not.toHaveBeenCalled()
+    expect(readFileText).not.toHaveBeenCalled()
+    expect(saveGatewayFile).not.toHaveBeenCalled()
+  })
+
+  it.each(['mp3', 'mp4', 'png'])('rejects a clean wrapped automatic sandbox .%s route', async extension => {
+    const wrapped = `\x60sandbox:/mnt/data/clip.${extension}\x60`
+    const { container } = render(<MessageTextContent text={`[Wrapped media](#media:${encodeURIComponent(wrapped)})`} />)
+
+    await new Promise(resolve => setTimeout(resolve, 100))
+
+    expect(
+      container.querySelector('button, audio, video, img[src], [src^="hermes-media:"], [src^="sandbox:"]')
+    ).toBeNull()
+    expect(normalizePreviewTarget).not.toHaveBeenCalled()
+    expect(mint).not.toHaveBeenCalled()
+    expect(api).not.toHaveBeenCalled()
+    expect(readFileDataUrl).not.toHaveBeenCalled()
+    expect(readFileText).not.toHaveBeenCalled()
+    expect(saveGatewayFile).not.toHaveBeenCalled()
+  })
+
+  it('preserves an explicit-click sandbox file card without automatic playback or reads', async () => {
+    const { container } = render(<MessageTextContent text={'[Linked audio](sandbox:/mnt/data/linked.mp3)'} />)
+
+    expect(await screen.findByRole('button', { name: 'Open preview' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Download' })).toBeTruthy()
+    await new Promise(resolve => setTimeout(resolve, 50))
+    expect(container.querySelector('audio, video, img[src]')).toBeNull()
+    expect(mint).not.toHaveBeenCalled()
     expect(api).not.toHaveBeenCalled()
   })
 })

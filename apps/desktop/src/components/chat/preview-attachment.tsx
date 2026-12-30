@@ -7,7 +7,7 @@ import { isDesktopFsRemoteMode } from '@/lib/desktop-fs'
 import { Download, FolderOpen, MonitorPlay } from '@/lib/icons'
 import { normalizeOrLocalPreviewTarget } from '@/lib/local-preview'
 import { downloadGatewayMediaFile } from '@/lib/media'
-import { previewName } from '@/lib/preview-targets'
+import { hasSandboxPreviewScheme, previewName } from '@/lib/preview-targets'
 import { notifyError } from '@/store/notifications'
 import { $previewTabSources, closePreviewForSource, openPreview } from '@/store/preview'
 
@@ -18,6 +18,11 @@ type LocalTargetState = { path: string; type: 'directory' | 'file' } | { type: '
 
 async function classifyLocalTarget(rawTarget: string, cwd?: string | null): Promise<LocalTargetState> {
   const bridge = window.hermesDesktop
+
+  // A sandbox alias belongs to the agent host, never to Electron's disk.
+  if (hasSandboxPreviewScheme(rawTarget)) {
+    return null
+  }
 
   // Only the Electron host's filesystem is knowable here; a remote backend's
   // paths are not on this machine, so they keep the gateway-backed actions.
@@ -84,7 +89,7 @@ export function PreviewAttachment({ target }: { target: string }) {
   useEffect(() => {
     requestTokenRef.current += 1
     setOpening(false)
-  }, [cwd, target])
+  }, [cwd, runtimeId, storedId, target])
 
   // Classify the target against the local filesystem so the card offers the
   // native action instead of a Download this machine already has (#101683).
@@ -157,17 +162,24 @@ export function PreviewAttachment({ target }: { target: string }) {
     const requestToken = ++requestTokenRef.current
     const requestTarget = target
     const requestCwd = cwd
+    const requestStoredId = view.$storedId.get()
+    const requestRuntimeId = view.$runtimeId.get()
+    const requestSessionId = requestStoredId || requestRuntimeId || ''
 
     setOpening(true)
 
     try {
-      const preview = await normalizeOrLocalPreviewTarget(requestTarget, requestCwd || undefined, { sessionId })
+      const preview = await normalizeOrLocalPreviewTarget(requestTarget, requestCwd || undefined, {
+        sessionId: requestSessionId
+      })
 
       if (
         !mountedRef.current ||
         requestTokenRef.current !== requestToken ||
         targetRef.current !== requestTarget ||
-        cwdRef.current !== requestCwd
+        cwdRef.current !== requestCwd ||
+        view.$storedId.get() !== requestStoredId ||
+        view.$runtimeId.get() !== requestRuntimeId
       ) {
         return
       }
@@ -176,13 +188,15 @@ export function PreviewAttachment({ target }: { target: string }) {
         throw new Error(`Could not open preview target: ${requestTarget}`)
       }
 
-      openPreview(preview)
+      openPreview(preview, requestStoredId, requestRuntimeId)
     } catch (error) {
       if (
         !mountedRef.current ||
         requestTokenRef.current !== requestToken ||
         targetRef.current !== requestTarget ||
-        cwdRef.current !== requestCwd
+        cwdRef.current !== requestCwd ||
+        view.$storedId.get() !== requestStoredId ||
+        view.$runtimeId.get() !== requestRuntimeId
       ) {
         return
       }
@@ -205,7 +219,8 @@ export function PreviewAttachment({ target }: { target: string }) {
     try {
       // Works in both modes: the Electron main process fetches the bytes
       // through the session's backend connection (local gateway or remote)
-      // and prompts for a save location.
+      // and prompts for a save location. The download facade resolves a
+      // sandbox alias only after checking its remote owning session.
       const result = await downloadGatewayMediaFile(target, sessionId ? { sessionId } : undefined)
 
       if (mountedRef.current && result.saved) {
